@@ -12,6 +12,7 @@ pub(crate) struct Palette {
     pub secondary: Color,
     pub muted: Color,
     pub accent: Color,
+    pub cursor: Color,
     pub prompt_background: Color,
     pub success: Color,
     pub warning: Color,
@@ -27,6 +28,7 @@ impl Palette {
         secondary: Color::Rgb(133, 133, 133),
         muted: Color::Rgb(96, 96, 96),
         accent: Color::Rgb(217, 130, 54),
+        cursor: Color::Rgb(217, 130, 54),
         prompt_background: Color::Rgb(56, 32, 13),
         success: Color::Rgb(143, 175, 131),
         warning: Color::Rgb(214, 182, 108),
@@ -41,6 +43,7 @@ impl Palette {
         secondary: Color::Rgb(150, 158, 176),
         muted: Color::Rgb(102, 110, 126),
         accent: Color::Rgb(129, 160, 255),
+        cursor: Color::Rgb(129, 160, 255),
         prompt_background: Color::Rgb(30, 37, 64),
         success: Color::Rgb(143, 175, 131),
         warning: Color::Rgb(214, 182, 108),
@@ -55,6 +58,7 @@ impl Palette {
         secondary: Color::Rgb(111, 116, 125),
         muted: Color::Rgb(145, 148, 154),
         accent: Color::Rgb(190, 82, 38),
+        cursor: Color::Rgb(190, 82, 38),
         prompt_background: Color::Rgb(242, 228, 210),
         success: Color::Rgb(70, 120, 70),
         warning: Color::Rgb(160, 120, 30),
@@ -142,7 +146,12 @@ fn apply_overrides(palette: &mut Palette, settings: &ThemeSettings) -> Result<bo
         &mut palette.secondary,
     )?;
     changed |= override_color("muted", settings.muted.as_deref(), &mut palette.muted)?;
-    changed |= override_color("accent", settings.accent.as_deref(), &mut palette.accent)?;
+    let accent_changed = override_color("accent", settings.accent.as_deref(), &mut palette.accent)?;
+    if accent_changed {
+        palette.cursor = palette.accent;
+    }
+    changed |= accent_changed;
+    changed |= override_color("cursor", settings.cursor.as_deref(), &mut palette.cursor)?;
     changed |= override_color(
         "prompt_background",
         settings.prompt_background.as_deref(),
@@ -235,7 +244,18 @@ mod tests {
         let theme = Theme::from_settings(&settings)?;
         assert_eq!(theme.name, "Custom");
         assert_eq!(theme.palette.accent, Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(theme.palette.cursor, Color::Rgb(0x11, 0x22, 0x33));
         assert_eq!(theme.palette.background, Color::Black);
+
+        let custom_cursor = ThemeSettings {
+            preset: "dark".into(),
+            accent: Some("#112233".into()),
+            cursor: Some("#445566".into()),
+            ..ThemeSettings::default()
+        };
+        let theme = Theme::from_settings(&custom_cursor)?;
+        assert_eq!(theme.palette.accent, Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(theme.palette.cursor, Color::Rgb(0x44, 0x55, 0x66));
         Ok(())
     }
 

@@ -1498,9 +1498,33 @@ fn format_context_limit(limit: u32) -> String {
     }
 }
 
+fn osc_cursor_color(color: ratatui::style::Color) -> Option<String> {
+    use ratatui::style::Color;
+    match color {
+        Color::Rgb(red, green, blue) => Some(format!("#{red:02x}{green:02x}{blue:02x}")),
+        Color::Black => Some("black".into()),
+        Color::Red => Some("red".into()),
+        Color::Green => Some("green".into()),
+        Color::Yellow => Some("yellow".into()),
+        Color::Blue => Some("blue".into()),
+        Color::Magenta => Some("magenta".into()),
+        Color::Cyan => Some("cyan".into()),
+        Color::Gray => Some("gray".into()),
+        Color::DarkGray => Some("darkgray".into()),
+        Color::LightRed => Some("#ff5555".into()),
+        Color::LightGreen => Some("#55ff55".into()),
+        Color::LightYellow => Some("#ffff55".into()),
+        Color::LightBlue => Some("#5555ff".into()),
+        Color::LightMagenta => Some("#ff55ff".into()),
+        Color::LightCyan => Some("#55ffff".into()),
+        Color::White => Some("white".into()),
+        _ => None,
+    }
+}
+
 fn apply_cursor_theme(theme: &Theme) -> std::io::Result<()> {
     execute!(std::io::stdout(), SetCursorStyle::SteadyBar)?;
-    match theme.palette.accent {
+    match theme.palette.cursor {
         ratatui::style::Color::Rgb(red, green, blue) => execute!(
             std::io::stdout(),
             Print(format!(
@@ -1508,7 +1532,10 @@ fn apply_cursor_theme(theme: &Theme) -> std::io::Result<()> {
             )),
             Print(format!("\x1b]12;#{red:02x}{green:02x}{blue:02x}\x1b\\"))
         )?,
-        _ => execute!(std::io::stdout(), Print("\x1b]112\x1b\\"))?,
+        other => match osc_cursor_color(other) {
+            Some(name) => execute!(std::io::stdout(), Print(format!("\x1b]12;{name}\x1b\\")))?,
+            None => execute!(std::io::stdout(), Print("\x1b]112\x1b\\"))?,
+        },
     }
     Ok(())
 }
@@ -1732,7 +1759,8 @@ mod tests {
         assert!(first.starts_with("❯ one"));
         assert!(second.starts_with("two"));
         assert_eq!(buffer[(3, 9)].bg, Theme::dark().palette.prompt_background);
-        assert_eq!(buffer[(6, 9)].bg, Theme::dark().palette.prompt_background);
+        assert_eq!(buffer[(5, 9)].bg, Theme::dark().palette.prompt_background);
+        assert_eq!(buffer[(6, 9)].bg, Theme::dark().palette.cursor);
         assert_ne!(buffer[(7, 9)].bg, Theme::dark().palette.prompt_background);
         assert_ne!(buffer[(3, 8)].bg, Theme::dark().palette.prompt_background);
         Ok(())
@@ -1752,8 +1780,33 @@ mod tests {
         let cursor = &buffer[(7, 7)];
         assert_eq!(prompt.symbol(), "❯");
         assert_eq!(cursor.symbol(), " ");
-        assert_eq!(cursor.fg, prompt.fg);
-        assert_eq!(cursor.bg, Theme::dark().palette.prompt_background);
+        assert_eq!(cursor.bg, prompt.fg);
+        assert_eq!(cursor.fg, Theme::dark().palette.background);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_cell_uses_configured_theme_cursor_color() -> Result<()> {
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend)?;
+        let mut settings = Settings::default();
+        settings.theme.accent = Some("#112233".into());
+        settings.theme.cursor = Some("#44aa88".into());
+        let mut app = App::new(
+            Path::new("/tmp/project"),
+            &settings,
+            SessionRequest::default(),
+        );
+        app.input = "hi".into();
+        app.cursor = app.input.len();
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let prompt = &buffer[(3, 7)];
+        let cursor = &buffer[(7, 7)];
+        assert_eq!(prompt.fg, ratatui::style::Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(cursor.bg, ratatui::style::Color::Rgb(0x44, 0xaa, 0x88));
+        assert_eq!(cursor.fg, Theme::dark().palette.background);
         Ok(())
     }
 

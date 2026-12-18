@@ -78,6 +78,7 @@ colors with `#RRGGBB` values or terminal color names:
 [theme]
 preset = "dark" # dark, midnight, or light
 # accent = "#d98236"
+# cursor = "#d98236"
 # prompt_background = "#38200d"
 ```
 

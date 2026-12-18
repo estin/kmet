@@ -59,8 +59,8 @@ impl Styles {
 
     pub(crate) fn prompt_cursor(self) -> Style {
         Style::new()
-            .fg(self.palette.accent)
-            .bg(self.palette.prompt_background)
+            .fg(self.palette.background)
+            .bg(self.palette.cursor)
     }
 
     pub(crate) fn user_prefix(self) -> Style {

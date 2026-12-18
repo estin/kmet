@@ -99,6 +99,7 @@ pub struct ThemeSettings {
     pub secondary: Option<String>,
     pub muted: Option<String>,
     pub accent: Option<String>,
+    pub cursor: Option<String>,
     pub prompt_background: Option<String>,
     pub success: Option<String>,
     pub warning: Option<String>,
@@ -197,10 +198,11 @@ mod tests {
     #[test]
     fn theme_overrides_are_loaded_from_nested_config() -> bonfig::Result<()> {
         let settings = Settings::from_toml(
-            "model = \"m\"\n[theme]\npreset = \"light\"\naccent = \"#112233\"",
+            "model = \"m\"\n[theme]\npreset = \"light\"\naccent = \"#112233\"\ncursor = \"#445566\"",
         )?;
         assert_eq!(settings.theme.preset, "light");
         assert_eq!(settings.theme.accent.as_deref(), Some("#112233"));
+        assert_eq!(settings.theme.cursor.as_deref(), Some("#445566"));
         Ok(())
     }
 
