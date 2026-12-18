@@ -39,9 +39,12 @@ Supported providers are `openai`, `anthropic`, `gemini`, and
 provider environment variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 `GEMINI_API_KEY`, or `LLM_API_KEY` for `openai-compatible`.
 
-Other settings include `effort`, `max_steps`, `prompt_symbol`,
-`ascii_symbols`, `herdr`, `bash_timeout_secs`, `bash_output_bytes`,
-`transcript_limit_bytes`, and `system_prompt`. `prompt_symbol` sets the prompt
+Other settings include `effort`, `max_steps`, `context_limit`,
+`prompt_symbol`, `ascii_symbols`, `herdr`, `bash_timeout_secs`,
+`bash_output_bytes`, `transcript_limit_bytes`, and `system_prompt`.
+`context_limit` sets the fallback model context window used for the status
+line percentage, defaulting to `200000`. At startup Kmet also asks the current
+provider's `list_models` endpoint for the model's context limit when available. `prompt_symbol` sets the prompt
 shown before input and user messages, defaulting to `❯`. It uses the active
 theme accent color.
 

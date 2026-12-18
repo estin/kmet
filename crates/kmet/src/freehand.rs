@@ -24,8 +24,8 @@ use ante_llm::{
     },
 };
 use ante_protocol_shape::{
-    EventMsg, Evt, Id, Op, OpMsg, SessionInfo, SessionRequest, ToolEnd, ToolEndStatus,
-    TurnEndStatus, event_msg,
+    ContextWindow, EventMsg, Evt, Id, Op, OpMsg, SessionInfo, SessionRequest, ToolEnd,
+    ToolEndStatus, TurnEndStatus, event_msg,
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
@@ -117,6 +117,7 @@ pub fn start(
     info.provider.id = id.into();
     info.model.id = model;
     info.model.effort = request.effort;
+    info.model.context_limit = Some(settings.context_limit).filter(|limit| *limit > 0);
     info.cwd = request
         .cwd
         .clone()
@@ -148,6 +149,8 @@ async fn serve_session(
     mut ops: mpsc::Receiver<OpMsg>,
     store: Option<Arc<SessionStore>>,
 ) {
+    info.model.context_limit =
+        resolve_context_limit(backend.as_ref(), &info.model.id, info.model.context_limit).await;
     let mut session_persisted = false;
     'session: while let Some(msg) = ops.recv().await {
         let id = msg.id;
@@ -459,6 +462,40 @@ struct TurnContext<'a> {
     store: Option<&'a SessionStore>,
 }
 
+async fn resolve_context_limit(
+    client: &dyn ChatClient,
+    model_id: &str,
+    fallback: Option<u32>,
+) -> Option<u32> {
+    let Ok(Ok(models)) = tokio::time::timeout(Duration::from_secs(3), client.list_models()).await
+    else {
+        return fallback;
+    };
+    pick_context_limit(model_id, &models, fallback)
+}
+
+fn pick_context_limit(
+    model_id: &str,
+    models: &[ante_llm::types::ModelSpec],
+    fallback: Option<u32>,
+) -> Option<u32> {
+    models
+        .iter()
+        .find(|model| model.id == model_id)
+        .and_then(|model| model.context_limit)
+        .filter(|limit| *limit > 0)
+        .or(fallback)
+}
+
+fn context_window(limit_tokens: Option<u32>, used_tokens: u32) -> Option<ContextWindow> {
+    limit_tokens
+        .filter(|limit| *limit > 0)
+        .map(|limit_tokens| ContextWindow {
+            used_tokens,
+            limit_tokens,
+        })
+}
+
 fn turn_base_request(
     info: &SessionInfo,
     transcript: &Transcript,
@@ -590,14 +627,9 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
             })
             .await
             .into_result()?;
-        emit(
-            events,
-            id,
-            Evt::UsageUpdate {
-                usage: response.usage,
-                context: None,
-            },
-        );
+        let usage = response.usage;
+        let context = context_window(info.model.context_limit, usage.total());
+        emit(events, id, Evt::UsageUpdate { usage, context });
         let reply = response.message;
         let text = reply.content.as_text();
         emit(events, id, Evt::AgentMessage(text));
@@ -870,6 +902,84 @@ mod tests {
         assert!(raw.contains("\"type\":\"append\""));
         assert!(!raw.contains("\"type\":\"replace\""));
         Ok(())
+    }
+
+    struct ModelCatalogClient {
+        models: Vec<ante_llm::types::ModelSpec>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatClient for ModelCatalogClient {
+        async fn stream_chat(&self, _: ChatRequest) -> Result<ChatResponseStream, LlmError> {
+            Err(LlmError::message(
+                ante_llm::error::LlmErrorKind::InvalidRequest,
+                "not used",
+            ))
+        }
+
+        async fn list_models(&self) -> Result<Vec<ante_llm::types::ModelSpec>, LlmError> {
+            Ok(self.models.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn fetches_context_limit_from_provider_list_models() {
+        let client = ModelCatalogClient {
+            models: vec![ante_llm::types::ModelSpec {
+                id: "chosen".into(),
+                context_limit: Some(1_000_000),
+                ..Default::default()
+            }],
+        };
+        assert_eq!(
+            resolve_context_limit(&client, "chosen", Some(200_000)).await,
+            Some(1_000_000)
+        );
+        assert_eq!(
+            resolve_context_limit(&client, "missing", Some(200_000)).await,
+            Some(200_000)
+        );
+    }
+
+    #[test]
+    fn context_limit_prefers_provider_model_listing() {
+        let models = vec![
+            ante_llm::types::ModelSpec {
+                id: "other".into(),
+                context_limit: Some(64_000),
+                ..Default::default()
+            },
+            ante_llm::types::ModelSpec {
+                id: "chosen".into(),
+                context_limit: Some(1_000_000),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            pick_context_limit("chosen", &models, Some(200_000)),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            pick_context_limit("missing", &models, Some(200_000)),
+            Some(200_000)
+        );
+        assert_eq!(
+            pick_context_limit("other", &models, Some(200_000)),
+            Some(64_000)
+        );
+    }
+
+    #[test]
+    fn context_window_uses_usage_and_model_limit() {
+        assert_eq!(
+            context_window(Some(200_000), 42_000),
+            Some(ContextWindow {
+                used_tokens: 42_000,
+                limit_tokens: 200_000,
+            })
+        );
+        assert!(context_window(None, 42_000).is_none());
+        assert!(context_window(Some(0), 42_000).is_none());
     }
 
     #[test]
