@@ -1,7 +1,62 @@
 # Kmet (Кмет)
 
-Kmet is named for a historical Slavic term for a member of the warrior or noble-retainer class. Its meaning varied by region and period. This project uses the name for a loyal worker who executes difficult assignments.
+Kmet is named for a historical Slavic term for a member of the warrior or
+noble-retainer class. Its meaning varied by region and period. This project
+uses the name for a loyal worker who executes difficult assignments.
 
-Run the terminal interface with `cargo run`. The screen is a UI mockup. It does not connect to a model or run commands.
+Kmet runs a local FreeHand coding agent in a terminal interface. The model has
+one tool, Bash, and manages its own conversation context. The conversation is
+stored in a temporary JSON transcript. The model can edit it through Bash to
+shorten, reorder, or remove past messages before the next request. The system
+prompt and the Bash tool definition stay outside the transcript.
 
-Press `Ctrl+T` to cycle through the Ante dark, Midnight, and Light themes. Ante dark is the default. Press `Ctrl+C` to exit.
+## Settings
+
+Settings use the `bonfig` layers: defaults, the kmet config file, then `KMET__*`
+environment variables. The config file is
+`$XDG_CONFIG_HOME/kmet/config.toml` or `~/.config/kmet/config.toml`. Set
+`KMET_CONFIG_FILE` to use another path.
+
+Example config for a local OpenAI-compatible server such as CLIProxyAPI:
+
+```toml
+provider = "openai-compatible"
+base_url = "http://127.0.0.1:8317/v1"
+model = "a6api-free:gpt-6.2-sol"
+```
+
+Or use environment variables:
+
+```sh
+KMET__PROVIDER=openai-compatible \
+KMET__BASE_URL=http://127.0.0.1:8317/v1 \
+KMET__MODEL=a6api-free:gpt-6.2-sol \
+cargo run
+```
+
+Supported providers are `openai`, `anthropic`, `gemini`, and
+`openai-compatible`. The provider key comes from `KMET__API_KEY` or the
+provider environment variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY`, or `LLM_API_KEY` for `openai-compatible`.
+
+Other settings include `effort`, `max_steps`, `bash_timeout_secs`,
+`bash_output_bytes`, `transcript_limit_bytes`, and `system_prompt`.
+
+## Bash
+
+Kmet runs Bash directly without approval prompts. Bash runs with your account
+access and environment, not in a sandbox.
+
+## Controls
+
+- `Enter`: send the prompt
+- `Shift+Enter` or `Alt+Enter`: insert a newline
+- `Esc`: interrupt a running turn or clear the draft
+- `Ctrl+C`: interrupt a running turn, or exit when idle
+- `Ctrl+T`: cycle Ante dark, Midnight, and Light themes
+- `PgUp` / `PgDn`: scroll the conversation
+- `/clear`: start a fresh conversation
+- `/help`: show commands
+- `/quit`: exit
+
+Quitting removes the temporary transcript.

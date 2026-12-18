@@ -1,0 +1,42 @@
+[package]
+name = "kmet"
+version.workspace = true
+edition.workspace = true
+description = "A loyal worker who executes difficult assignments."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "kmet"
+path = "src/main.rs"
+
+[dependencies]
+ante-exec.workspace = true
+ante-llm.workspace = true
+ante-protocol-shape.workspace = true
+anyhow.workspace = true
+bonfig.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+missing_errors_doc = { level = "allow", priority = 1 }
+missing_panics_doc = { level = "allow", priority = 1 }

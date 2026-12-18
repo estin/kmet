@@ -1,10 +1,23 @@
-[package]
-name = "kmet"
+[workspace]
+resolver = "3"
+members = ["crates/kmet"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "A loyal worker who executes difficult assignments."
 
-[dependencies]
+[workspace.dependencies]
+ante-exec = "0.3.9"
+ante-llm = "0.4.11"
+ante-protocol-shape = "0.4.11"
+anyhow = "1"
+async-trait = "0.1"
+bonfig = "0.1"
 crossterm = "0.29"
+futures-util = "0.3"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+reqwest = { version = "0.13", default-features = false }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 unicode-width = "0.2"

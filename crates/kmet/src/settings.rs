@@ -1,0 +1,108 @@
+//! Kmet settings, loaded in layers by `bonfig`: defaults, the user config
+//! file, then `KMET__*` environment variables.
+
+use ante_protocol_shape::Effort;
+use anyhow::{Result, bail};
+use bonfig::{Loader, Secret};
+
+/// The prefix the settings' environment variables share.
+pub const ENV_PREFIX: &str = "KMET";
+
+/// The default system prompt for the `FreeHand` agent.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "\
+You are a coding agent working in the user's current directory. \
+You have one tool: Bash. Use it to inspect files, search code, edit files, \
+run builds and tests, and check git status. Prefer small, focused commands. \
+Verify your changes before finishing and keep answers concise.";
+
+/// Settings loaded from defaults, the kmet config file, and `KMET__*` vars.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// Provider: `openai`, `anthropic`, `gemini`, or `openai-compatible`.
+    #[builder(default = "openai")]
+    pub provider: String,
+    /// Model id. Required.
+    #[builder(default = "")]
+    pub model: String,
+    /// Reasoning effort: `min`, `low`, `medium`, `high`, `xhigh`, or `max`.
+    pub effort: Option<String>,
+    /// Maximum model calls in one turn.
+    #[builder(default = 30)]
+    pub max_steps: usize,
+    /// Bash timeout in seconds.
+    #[builder(default = 120)]
+    pub bash_timeout_secs: u64,
+    /// Maximum bytes of Bash output kept.
+    #[builder(default = 32768)]
+    pub bash_output_bytes: usize,
+    /// Maximum transcript JSON size in bytes.
+    #[builder(default = 16 * 1024 * 1024)]
+    pub transcript_limit_bytes: u64,
+    /// Shared API key. Unset uses the provider's own environment variable.
+    pub api_key: Option<Secret<String>>,
+    /// Base URL for the `openai-compatible` provider.
+    pub base_url: Option<String>,
+    /// System prompt sent to the model.
+    #[builder(default = DEFAULT_SYSTEM_PROMPT)]
+    pub system_prompt: String,
+}
+
+impl Settings {
+    /// Load settings from defaults, the kmet config file, and `KMET__*` vars.
+    pub fn load() -> bonfig::Result<Self> {
+        Loader::builder()
+            .env_prefix(ENV_PREFIX)
+            .files(bonfig::xdg_config_file("kmet"))
+            .build()
+            .load()
+    }
+
+    /// Return the required model id.
+    pub fn model_id(&self) -> Result<String> {
+        let model = self.model.trim();
+        if model.is_empty() {
+            bail!("Set KMET__MODEL or add model = \"...\" to the kmet config file.");
+        }
+        Ok(model.to_string())
+    }
+
+    /// Parse the optional reasoning effort setting.
+    pub fn effort_level(&self) -> Result<Option<Effort>> {
+        let Some(raw) = self
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        else {
+            return Ok(None);
+        };
+        raw.parse::<Effort>()
+            .map(Some)
+            .map_err(|err| anyhow::anyhow!("invalid KMET__EFFORT: {err}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bonfig::FromSource as _;
+
+    #[test]
+    fn toml_overrides_defaults() -> bonfig::Result<()> {
+        let settings =
+            Settings::from_toml("provider = \"anthropic\"\nmodel = \"claude\"\nmax_steps = 5")?;
+        assert_eq!(settings.provider, "anthropic");
+        assert_eq!(settings.model, "claude");
+        assert_eq!(settings.max_steps, 5);
+        assert_eq!(settings.bash_timeout_secs, 120);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_model_is_rejected() {
+        let settings = Settings::default();
+        assert!(settings.model_id().is_err());
+    }
+}
