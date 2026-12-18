@@ -9,6 +9,7 @@ use crate::{Entry, EntryKind};
 pub(crate) mod action_line;
 pub(crate) mod browser;
 pub(crate) mod composer;
+pub(crate) mod context_edit;
 pub(crate) mod message;
 pub(crate) mod picker;
 pub(crate) mod popup;
@@ -40,6 +41,9 @@ pub(crate) fn entry_paragraph(
             thinking::text(text, effective, expanded, styles, symbols)
         }
         EntryKind::Tool(tool) => tool_execution::text(tool, expanded, styles, symbols),
+        EntryKind::ContextEdit { summary, details } => {
+            context_edit::text(summary, details, expanded, styles, symbols)
+        }
         EntryKind::Info(text) => message::info_text(text, styles),
         EntryKind::Error(text) => message::error_text(text, styles),
     };

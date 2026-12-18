@@ -18,7 +18,7 @@ use ante_llm::{
     openai::OpenAi,
     openai_compatible::OpenAiCompatible,
     streaming,
-    types::{Content, ContentPart, Message, StreamEvent, ToolResult, ToolUse},
+    types::{Content, ContentPart, Message, Role, StreamEvent, ToolResult, ToolUse},
 };
 use ante_protocol_shape::{
     ContextWindow, EventMsg, Evt, Id, Op, OpMsg, SessionInfo, SessionRequest, SessionUpdate,
@@ -838,6 +838,14 @@ fn apply_edited_transcript(
 ) -> Option<Vec<Message>> {
     match transcript.load_editable() {
         Ok(mut edited) if !messages_equal(&edited, prior_editable) => {
+            let summary = format_context_edit_summary(prior_editable, &edited, prior_recent.len());
+            emit(
+                events,
+                id,
+                Evt::CompactEnd {
+                    summary: Some(summary),
+                },
+            );
             edited.extend(prior_recent.iter().cloned());
             Some(edited)
         }
@@ -856,6 +864,117 @@ fn apply_edited_transcript(
             }
             None
         }
+    }
+}
+
+const MAX_EDIT_PREVIEW_MESSAGES: usize = 8;
+const MAX_EDIT_PREVIEW_CHARS: usize = 120;
+
+fn format_context_edit_summary(
+    before: &[Message],
+    after: &[Message],
+    recent_count: usize,
+) -> String {
+    let before_bytes = transcript_json_len(before);
+    let after_bytes = transcript_json_len(after);
+    let verb = if after_bytes < before_bytes || after.len() < before.len() {
+        "Context compacted"
+    } else {
+        "Context edited"
+    };
+    let delta = format_size_delta(before_bytes, after_bytes);
+    let mut lines = vec![format!(
+        "{verb}: {} -> {} msgs ({} -> {}, {delta})",
+        before.len(),
+        after.len(),
+        format_bytes(before_bytes),
+        format_bytes(after_bytes),
+    )];
+
+    if recent_count > 0 {
+        let label = if recent_count == 1 {
+            "message"
+        } else {
+            "messages"
+        };
+        lines.push(format!(
+            "Protected recent context: {recent_count} {label} kept"
+        ));
+    }
+
+    if after.is_empty() {
+        lines.push("Editable history cleared".to_string());
+    } else {
+        for message in after.iter().take(MAX_EDIT_PREVIEW_MESSAGES) {
+            let role = match &message.role {
+                Role::User => "user",
+                Role::Model => "model",
+                Role::System => "system",
+                Role::Custom(name) => name.as_str(),
+            };
+            let preview = message_preview(message);
+            lines.push(format!("[{role}] {preview}"));
+        }
+        if after.len() > MAX_EDIT_PREVIEW_MESSAGES {
+            let remaining = after.len() - MAX_EDIT_PREVIEW_MESSAGES;
+            lines.push(format!("... and {remaining} more messages"));
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn transcript_json_len(messages: &[Message]) -> usize {
+    serde_json::to_vec(messages).map_or(0, |bytes| bytes.len())
+}
+
+fn format_bytes(bytes: usize) -> String {
+    const KB: usize = 1024;
+    const MB: usize = 1024 * 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < MB {
+        let tenths = (bytes.saturating_mul(10) + KB / 2) / KB;
+        format!("{}.{} KB", tenths / 10, tenths % 10)
+    } else {
+        let tenths = (bytes.saturating_mul(10) + MB / 2) / MB;
+        format!("{}.{} MB", tenths / 10, tenths % 10)
+    }
+}
+
+fn format_size_delta(before: usize, after: usize) -> String {
+    if before == 0 {
+        return if after == 0 {
+            "0%".to_string()
+        } else {
+            "+100%".to_string()
+        };
+    }
+    let diff = after.abs_diff(before);
+    let pct = (diff.saturating_mul(100) + before / 2) / before;
+    match after.cmp(&before) {
+        std::cmp::Ordering::Less => format!("-{pct}%"),
+        std::cmp::Ordering::Greater => format!("+{pct}%"),
+        std::cmp::Ordering::Equal => "0%".to_string(),
+    }
+}
+
+fn message_preview(message: &Message) -> String {
+    let collapsed = message
+        .content
+        .as_text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return "(non-text message)".to_string();
+    }
+    let mut chars = collapsed.chars();
+    let preview: String = chars.by_ref().take(MAX_EDIT_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{preview}...")
+    } else {
+        preview
     }
 }
 
@@ -968,7 +1087,7 @@ mod tests {
         }
     }
 
-    async fn simulate(command: String) -> Result<ChatRequest> {
+    async fn simulate_with_events(command: String) -> Result<(ChatRequest, Vec<EventMsg>)> {
         let client = FakeModel {
             command,
             requests: Mutex::default(),
@@ -976,7 +1095,7 @@ mod tests {
         let info = SessionInfo::default();
         let transcript = Transcript::new(1024 * 1024, 0)?;
         transcript.save(&[Message::model("obsolete history".into())])?;
-        let (events, _rx) = mpsc::unbounded_channel();
+        let (events, mut rx) = mpsc::unbounded_channel();
         let (settings, prefix) = test_agent_settings(&transcript, 0)?;
         let context = TurnContext {
             client: &client,
@@ -988,6 +1107,11 @@ mod tests {
             store: None,
         };
         run_turn(&context, "task".into(), Id::op()).await?;
+        drop(events);
+        let mut emitted = Vec::new();
+        while let Some(msg) = rx.recv().await {
+            emitted.push(msg);
+        }
         let saved = transcript.load()?;
         let last = saved.last().context("transcript has a last message")?;
         assert_eq!(last.content.as_text(), "done");
@@ -995,7 +1119,39 @@ mod tests {
             .requests
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        requests.pop().context("model sent a request")
+        let last_request = requests.pop().context("model sent a request")?;
+        Ok((last_request, emitted))
+    }
+
+    async fn simulate(command: String) -> Result<ChatRequest> {
+        let (request, _) = simulate_with_events(command).await?;
+        Ok(request)
+    }
+
+    #[tokio::test]
+    async fn model_edit_emits_compact_end_only_when_transcript_changes() -> Result<()> {
+        let replacement = Message::user_text("short".into());
+        let json = serde_json::to_string(&[&replacement])?;
+        let (_, emitted) =
+            simulate_with_events(format!("printf '%s' '{json}' > \"$FREEHAND_TRANSCRIPT\""))
+                .await?;
+        let summary = emitted.iter().find_map(|msg| match &msg.event {
+            Evt::CompactEnd { summary } => summary.as_deref(),
+            _ => None,
+        });
+        let Some(summary) = summary else {
+            bail!("expected CompactEnd event after transcript edit");
+        };
+        assert!(summary.starts_with("Context compacted: 2 -> 1 msgs"));
+        assert!(summary.contains("[user] short"));
+
+        let (_, untouched) = simulate_with_events("true".into()).await?;
+        assert!(
+            !untouched
+                .iter()
+                .any(|msg| matches!(msg.event, Evt::CompactEnd { .. }))
+        );
+        Ok(())
     }
 
     #[tokio::test]
