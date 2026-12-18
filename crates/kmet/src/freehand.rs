@@ -18,10 +18,7 @@ use ante_llm::{
     openai::OpenAi,
     openai_compatible::OpenAiCompatible,
     streaming,
-    types::{
-        ChatRequest, Content, ContentPart, Message, StreamEvent, ToolDefinition, ToolResult,
-        ToolUse, normalize_tool_schema,
-    },
+    types::{Content, ContentPart, Message, StreamEvent, ToolResult, ToolUse},
 };
 use ante_protocol_shape::{
     ContextWindow, EventMsg, Evt, Id, Op, OpMsg, SessionInfo, SessionRequest, SessionUpdate,
@@ -35,6 +32,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     client::{Client, OpSender},
+    context::{PrefixInputs, StablePrefix, assemble_request, split_editable_and_recent},
     session_store::{ReplaceReason, SessionMeta, SessionStore, validate_messages},
     settings::Settings,
 };
@@ -43,7 +41,8 @@ type Events = mpsc::UnboundedSender<EventMsg>;
 
 #[derive(Clone)]
 struct AgentSettings {
-    system_prompt: String,
+    prefix: StablePrefix,
+    recent_messages: usize,
     max_steps: usize,
     bash_timeout: Duration,
     bash_output_bytes: usize,
@@ -123,12 +122,23 @@ pub fn start(
         .cwd
         .clone()
         .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let transcript = Transcript::new(settings.transcript_limit_bytes)?;
+    let transcript = Transcript::new(
+        settings.transcript_limit_bytes,
+        settings.context.recent_messages,
+    )?;
+    let fallback_system_prompt = request
+        .system_prompt
+        .as_deref()
+        .unwrap_or(&settings.system_prompt);
+    let prefix = StablePrefix::build(&PrefixInputs {
+        cwd: &info.cwd,
+        transcript_path: &transcript.path(),
+        fallback_system_prompt,
+        context: &settings.context,
+    })?;
     let agent = AgentSettings {
-        system_prompt: request
-            .system_prompt
-            .clone()
-            .unwrap_or_else(|| settings.system_prompt.clone()),
+        prefix,
+        recent_messages: settings.context.recent_messages,
         max_steps: request.max_steps_per_turn.unwrap_or(settings.max_steps),
         bash_timeout: Duration::from_secs(settings.bash_timeout_secs),
         bash_output_bytes: settings.bash_output_bytes,
@@ -174,6 +184,8 @@ async fn serve_session(
                     update,
                     backend.as_ref(),
                     default_context_limit,
+                    store.as_deref(),
+                    session_persisted,
                     &mut info,
                     &events,
                     id,
@@ -287,7 +299,7 @@ fn prepare_user_turn(
             provider: info.provider.id.clone(),
             model: info.model.id.clone(),
             effort: info.model.effort,
-            title: None,
+            title: info.title.clone(),
         };
         match store.create_session(meta) {
             Ok(_) => *persisted = true,
@@ -308,10 +320,13 @@ fn prepare_user_turn(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn update_session(
     update: SessionUpdate,
     backend: &dyn ChatClient,
     default_context_limit: Option<u32>,
+    store: Option<&SessionStore>,
+    session_persisted: bool,
     info: &mut SessionInfo,
     events: &Events,
     id: Id,
@@ -331,6 +346,20 @@ async fn update_session(
             Some(limit) => Some(limit),
             None => resolve_context_limit(backend, &info.model.id, default_context_limit).await,
         };
+        changed = true;
+    }
+    if let Some(raw_title) = update.title {
+        let trimmed = raw_title.trim();
+        let next_title = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        if let Some(title) = &next_title
+            && session_persisted
+            && let Some(store) = store
+            && let Err(error) = store.set_title(&info.session_id, title)
+        {
+            emit(events, id, Evt::Error(error.to_string().into()));
+            return;
+        }
+        info.title = next_title;
         changed = true;
     }
     if changed {
@@ -406,10 +435,11 @@ fn resume_session(
 struct Transcript {
     dir: TempDir,
     limit: u64,
+    recent_messages: usize,
 }
 
 impl Transcript {
-    fn new(limit: u64) -> Result<Self> {
+    fn new(limit: u64, recent_messages: usize) -> Result<Self> {
         let mut dir = tempfile::Builder::new();
         dir.prefix("kmet-");
         #[cfg(unix)]
@@ -420,6 +450,7 @@ impl Transcript {
         Ok(Self {
             dir: dir.tempdir()?,
             limit,
+            recent_messages,
         })
     }
 
@@ -431,6 +462,14 @@ impl Transcript {
         self.dir.path().join("transcript.backup.json")
     }
 
+    fn recent_path(&self) -> PathBuf {
+        self.dir.path().join("recent.json")
+    }
+
+    fn recent_backup_path(&self) -> PathBuf {
+        self.dir.path().join("recent.backup.json")
+    }
+
     fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let mut file = NamedTempFile::new_in(self.dir.path())?;
         file.write_all(bytes)?;
@@ -440,30 +479,39 @@ impl Transcript {
     }
 
     fn save(&self, messages: &[Message]) -> Result<()> {
-        let mut bytes = Vec::new();
-        serde_json::to_writer_pretty(&mut bytes, messages)?;
-        ensure!(
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= self.limit,
-            "Transcript size limit reached"
-        );
-        self.write_bytes(&self.path(), &bytes)?;
-        self.write_bytes(&self.backup_path(), &bytes)?;
+        let (editable, recent) = split_editable_and_recent(messages, self.recent_messages);
+        let mut editable_bytes = Vec::new();
+        serde_json::to_writer_pretty(&mut editable_bytes, editable)?;
+        let mut recent_bytes = Vec::new();
+        serde_json::to_writer_pretty(&mut recent_bytes, recent)?;
+        let total = u64::try_from(editable_bytes.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(recent_bytes.len()).unwrap_or(u64::MAX));
+        ensure!(total <= self.limit, "Transcript size limit reached");
+        self.write_bytes(&self.path(), &editable_bytes)?;
+        self.write_bytes(&self.backup_path(), &editable_bytes)?;
+        self.write_bytes(&self.recent_path(), &recent_bytes)?;
+        self.write_bytes(&self.recent_backup_path(), &recent_bytes)?;
         Ok(())
     }
 
     fn restore(&self) -> Result<()> {
         let backup = self.backup_path();
-        if !backup.is_file() {
-            return Ok(());
+        if backup.is_file() {
+            let bytes = fs::read(backup)?;
+            self.write_bytes(&self.path(), &bytes)?;
         }
-        let bytes = fs::read(backup)?;
-        self.write_bytes(&self.path(), &bytes)?;
+        let recent_backup = self.recent_backup_path();
+        if recent_backup.is_file() {
+            let bytes = fs::read(recent_backup)?;
+            self.write_bytes(&self.recent_path(), &bytes)?;
+        }
         Ok(())
     }
 
-    fn load(&self) -> Result<Vec<Message>> {
+    fn read_messages(&self, path: &Path) -> Result<Vec<Message>> {
         let mut bytes = Vec::new();
-        fs::File::open(self.path())?
+        fs::File::open(path)?
             .take(self.limit.saturating_add(1))
             .read_to_end(&mut bytes)?;
         ensure!(
@@ -471,6 +519,25 @@ impl Transcript {
             "Transcript is too large"
         );
         let messages: Vec<Message> = serde_json::from_slice(&bytes)?;
+        validate_messages(&messages)?;
+        Ok(messages)
+    }
+
+    fn load_editable(&self) -> Result<Vec<Message>> {
+        self.read_messages(&self.path())
+    }
+
+    fn load_recent(&self) -> Result<Vec<Message>> {
+        let path = self.recent_path();
+        if !path.is_file() {
+            return Ok(Vec::new());
+        }
+        self.read_messages(&path)
+    }
+
+    fn load(&self) -> Result<Vec<Message>> {
+        let mut messages = self.load_editable()?;
+        messages.extend(self.load_recent()?);
         validate_messages(&messages)?;
         Ok(messages)
     }
@@ -549,27 +616,6 @@ fn context_window(limit_tokens: Option<u32>, used_tokens: u32) -> Option<Context
             used_tokens,
             limit_tokens,
         })
-}
-
-fn turn_base_request(
-    info: &SessionInfo,
-    transcript: &Transcript,
-    settings: &AgentSettings,
-) -> ChatRequest {
-    let tool = ToolDefinition {
-        name: "Bash".into(),
-        description: Some("Run a Bash command in the working directory.".into()),
-        input_schema: normalize_tool_schema(
-            &json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
-        ),
-    };
-    ChatRequest::for_model(&info.model)
-        .with_tools(vec![tool])
-        .with_system(format!(
-            "{} Your editable conversation is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. You can shorten, remove, or reorder past messages. Keep tool calls with their results. After Bash finishes, I reload the file and append this step before the next model call.",
-            settings.system_prompt,
-            transcript.path().display()
-        ))
 }
 
 fn save_step(
@@ -654,7 +700,6 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
         events,
         store,
     } = context;
-    let base = turn_base_request(info, transcript, settings);
     let mut messages = transcript.load()?;
     let user_message = Message::user_text(text);
     messages.push(user_message.clone());
@@ -663,10 +708,8 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
         store.append_messages(&info.session_id, &[user_message])?;
     }
     for step in 1..=settings.max_steps {
-        let request = messages
-            .iter()
-            .cloned()
-            .fold(base.clone(), ChatRequest::with_message);
+        let (editable, recent) = split_editable_and_recent(&messages, settings.recent_messages);
+        let request = assemble_request(&settings.prefix, &info.model, editable, recent);
         let response =
             streaming::collect(client.stream_chat(request).await?, |event| match event {
                 StreamEvent::TextDelta(text) => emit(events, id, Evt::MessageDelta(text.clone())),
@@ -690,9 +733,9 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
         emit(events, id, Evt::AgentMessage(text));
         let (mut results, ran_tool) =
             run_tool_calls(&reply, transcript, id, events, settings).await;
-        // Accept only complete history. Keep the current call/result batch together.
+        // Accept only complete editable history. Keep recent context and the current step intact.
         let edited = if ran_tool {
-            apply_edited_transcript(transcript, id, events, &messages, &mut results)
+            apply_edited_transcript(transcript, id, events, editable, recent, &mut results)
         } else {
             None
         };
@@ -729,11 +772,15 @@ fn apply_edited_transcript(
     transcript: &Transcript,
     id: Id,
     events: &Events,
-    prior: &[Message],
+    prior_editable: &[Message],
+    prior_recent: &[Message],
     results: &mut [ContentPart],
 ) -> Option<Vec<Message>> {
-    match transcript.load() {
-        Ok(edited) if !messages_equal(&edited, prior) => Some(edited),
+    match transcript.load_editable() {
+        Ok(mut edited) if !messages_equal(&edited, prior_editable) => {
+            edited.extend(prior_recent.iter().cloned());
+            Some(edited)
+        }
         Ok(_) => None,
         Err(error) => {
             emit(
@@ -793,9 +840,44 @@ async fn bash(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ante_llm::{error::LlmError, types::ChatResponseStream};
+    use ante_llm::{
+        error::LlmError,
+        types::{ChatRequest, ChatResponseStream},
+    };
     use anyhow::bail;
     use std::sync::Mutex;
+
+    fn test_agent_settings(
+        transcript: &Transcript,
+        recent_messages: usize,
+    ) -> Result<AgentSettings> {
+        let context = crate::settings::ContextSettings::builder()
+            .recent_messages(recent_messages)
+            .global_agents(
+                crate::settings::GlobalAgentsSettings::builder()
+                    .enabled(false)
+                    .build(),
+            )
+            .project_agents(
+                crate::settings::ProjectAgentsSettings::builder()
+                    .enabled(false)
+                    .build(),
+            )
+            .build();
+        let prefix = StablePrefix::build(&PrefixInputs {
+            cwd: Path::new("."),
+            transcript_path: &transcript.path(),
+            fallback_system_prompt: "test",
+            context: &context,
+        })?;
+        Ok(AgentSettings {
+            prefix,
+            recent_messages,
+            max_steps: 4,
+            bash_timeout: Duration::from_secs(30),
+            bash_output_bytes: 32 * 1024,
+        })
+    }
 
     struct FakeModel {
         command: String,
@@ -831,15 +913,10 @@ mod tests {
             requests: Mutex::default(),
         };
         let info = SessionInfo::default();
-        let transcript = Transcript::new(1024 * 1024)?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
         transcript.save(&[Message::model("obsolete history".into())])?;
         let (events, _rx) = mpsc::unbounded_channel();
-        let settings = AgentSettings {
-            system_prompt: "test".into(),
-            max_steps: 4,
-            bash_timeout: Duration::from_secs(30),
-            bash_output_bytes: 32 * 1024,
-        };
+        let settings = test_agent_settings(&transcript, 0)?;
         let context = TurnContext {
             client: &client,
             info: &info,
@@ -918,19 +995,14 @@ mod tests {
             effort: None,
             title: None,
         })?;
-        let transcript = Transcript::new(1024 * 1024)?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
         transcript.save(&[])?;
         let client = FakeModel {
             command: "echo hi".into(),
             requests: Mutex::default(),
         };
         let (events, _rx) = mpsc::unbounded_channel();
-        let settings = AgentSettings {
-            system_prompt: "test".into(),
-            max_steps: 4,
-            bash_timeout: Duration::from_secs(30),
-            bash_output_bytes: 32 * 1024,
-        };
+        let settings = test_agent_settings(&transcript, 0)?;
         let context = TurnContext {
             client: &client,
             info: &info,
@@ -1051,7 +1123,7 @@ mod tests {
             cwd: PathBuf::from("."),
             ..SessionInfo::default()
         };
-        let transcript = Transcript::new(1024 * 1024)?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
         let (events, _rx) = mpsc::unbounded_channel();
         start_session(&mut info, &transcript, &events, Id::op());
         assert!(store.list_sessions(&ListFilter::default())?.is_empty());
@@ -1105,7 +1177,7 @@ mod tests {
         };
         info.provider.id = "active-provider".into();
         info.model.id = "active-model".into();
-        let transcript = Transcript::new(1024 * 1024)?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
         transcript.save(&[])?;
         let (events, _rx) = mpsc::unbounded_channel();
         let resumed = resume_session(
@@ -1151,7 +1223,7 @@ mod tests {
             effort: None,
             title: None,
         })?;
-        let transcript = Transcript::new(1024 * 1024)?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
         transcript.save(&[])?;
         let replacement = Message::user_text("short version".into());
         let json = serde_json::to_string(&[&replacement])?;
@@ -1160,12 +1232,7 @@ mod tests {
             requests: Mutex::default(),
         };
         let (events, _rx) = mpsc::unbounded_channel();
-        let settings = AgentSettings {
-            system_prompt: "test".into(),
-            max_steps: 4,
-            bash_timeout: Duration::from_secs(30),
-            bash_output_bytes: 32 * 1024,
-        };
+        let settings = test_agent_settings(&transcript, 0)?;
         let context = TurnContext {
             client: &client,
             info: &info,
@@ -1189,7 +1256,7 @@ mod tests {
 
     #[test]
     fn interrupt_restores_last_good_transcript() -> Result<()> {
-        let transcript = Transcript::new(1024 * 1024)?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
         let good = vec![Message::user_text("keep me".into())];
         transcript.save(&good)?;
         fs::write(transcript.path(), b"{broken")?;
@@ -1222,6 +1289,8 @@ mod tests {
             },
             &client,
             Some(200_000),
+            None,
+            false,
             &mut info,
             &events,
             Id::op(),
@@ -1238,5 +1307,142 @@ mod tests {
                 ..
             }) if updated.model.id == "new-model" && updated.model.context_limit == Some(256_000)
         ));
+    }
+
+    #[tokio::test]
+    async fn update_session_renames_persisted_session_and_preserves_pre_turn_title() -> Result<()> {
+        use crate::session_store::SessionStoreConfig;
+
+        let dir = tempfile::tempdir()?;
+        let store = SessionStore::open(SessionStoreConfig {
+            dir: Some(dir.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1_048_576,
+        })?;
+        let client = FakeModel {
+            command: String::new(),
+            requests: Mutex::default(),
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let session_id = Id::ses();
+        let mut info = SessionInfo {
+            session_id,
+            cwd: PathBuf::from("/tmp/project"),
+            ..SessionInfo::default()
+        };
+        let mut persisted = false;
+
+        // Rename before the first prompt.
+        update_session(
+            SessionUpdate {
+                title: Some("  its very useful conversation  ".into()),
+                ..Default::default()
+            },
+            &client,
+            None,
+            Some(&store),
+            persisted,
+            &mut info,
+            &events,
+            Id::op(),
+        )
+        .await;
+        assert_eq!(info.title.as_deref(), Some("its very useful conversation"));
+        let received = rx.try_recv();
+        assert!(matches!(
+            received,
+            Ok(EventMsg {
+                event: Evt::SessionUpdated(updated),
+                ..
+            }) if updated.title.as_deref() == Some("its very useful conversation")
+        ));
+
+        // First prompt persists the session and keeps the custom title.
+        prepare_user_turn(
+            Some(&store),
+            &mut info,
+            &mut persisted,
+            "first prompt text",
+            &events,
+            Id::op(),
+        );
+        assert!(persisted);
+        assert_eq!(info.title.as_deref(), Some("its very useful conversation"));
+        assert_eq!(
+            store.load_transcript(&session_id)?.title.as_deref(),
+            Some("its very useful conversation")
+        );
+
+        // Rename again after persistence.
+        update_session(
+            SessionUpdate {
+                title: Some("renamed after turn".into()),
+                ..Default::default()
+            },
+            &client,
+            None,
+            Some(&store),
+            persisted,
+            &mut info,
+            &events,
+            Id::op(),
+        )
+        .await;
+        assert_eq!(
+            store.load_transcript(&session_id)?.title.as_deref(),
+            Some("renamed after turn")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recent_context_is_preserved_when_model_edits_editable_history() -> Result<()> {
+        let replacement = Message::user_text("compacted".into());
+        let json = serde_json::to_string(&[&replacement])?;
+        let client = FakeModel {
+            command: format!("printf '%s' '{json}' > \"$FREEHAND_TRANSCRIPT\""),
+            requests: Mutex::default(),
+        };
+        let info = SessionInfo::default();
+        let transcript = Transcript::new(1024 * 1024, 2)?;
+        transcript.save(&[
+            Message::user_text("old task".into()),
+            Message::model("old answer".into()),
+            Message::user_text("recent question".into()),
+        ])?;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let settings = test_agent_settings(&transcript, 2)?;
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            settings: &settings,
+            events: &events,
+            store: None,
+        };
+
+        run_turn(&context, "latest task".into(), Id::op()).await?;
+        let requests = client
+            .requests
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(requests.len(), 2);
+        // Stable prefix stays identical across steps.
+        assert_eq!(requests[0].system, requests[1].system);
+        assert_eq!(requests[0].tools.len(), requests[1].tools.len());
+        assert_eq!(requests[0].cache_ttl, requests[1].cache_ttl);
+
+        // Second request keeps edited history + preserved recent context + latest tool call/result.
+        let next = &requests[1];
+        assert_eq!(next.messages.len(), 5);
+        assert_eq!(next.messages[0].content.as_text(), "compacted");
+        assert_eq!(next.messages[1].content.as_text(), "recent question");
+        assert_eq!(next.messages[2].content.as_text(), "latest task");
+        assert!(next.messages[3].content.tool_uses().next().is_some());
+        assert!(matches!(
+            next.messages[4].content.parts().first(),
+            Some(ContentPart::ToolResult(_))
+        ));
+        Ok(())
     }
 }

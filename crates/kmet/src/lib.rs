@@ -25,9 +25,11 @@ use crossterm::{
 use ratatui::DefaultTerminal;
 
 mod client;
+mod context;
 mod editor;
 mod freehand;
 mod herdr;
+mod keybindings;
 pub mod session_store;
 mod settings;
 mod ui;
@@ -35,6 +37,7 @@ mod widget;
 
 use chrono::{DateTime, Local, Utc};
 use client::Client;
+use keybindings::{KeyBindings, KeyCommand};
 use session_store::{
     ExportFormat, ListFilter, LoadedSession, SearchHit, SearchQuery, SessionStore,
     SessionStoreConfig, SessionSummary,
@@ -43,8 +46,8 @@ use settings::Settings;
 use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
 use widget::{
-    Browser, BrowserColumn, BrowserItem, InteractiveWidget, Picker, PickerItem, WidgetEvent,
-    WidgetLoad, WidgetTarget, WidgetUpdate,
+    Browser, BrowserColumn, BrowserItem, InteractiveWidget, Picker, PickerItem, Popup, PopupRow,
+    WidgetEvent, WidgetLoad, WidgetTarget, WidgetUpdate,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +140,7 @@ pub(crate) struct App {
     active_session: Option<Id>,
     pub(crate) widget: Option<InteractiveWidget>,
     available_models: Vec<ModelSpec>,
+    keybindings: KeyBindings,
 }
 
 impl App {
@@ -147,12 +151,16 @@ impl App {
             .and_then(|name| name.to_str())
             .unwrap_or("-")
             .to_string();
-        let (themes, startup_error) = match theme::available_themes(&settings.theme) {
+        let (themes, theme_error) = match theme::available_themes(&settings.theme) {
             Ok(themes) => (themes, None),
             Err(error) => (
                 vec![Theme::dark(), Theme::midnight(), Theme::light()],
                 Some(error),
             ),
+        };
+        let (keybindings, keybindings_error) = match KeyBindings::from_settings(&settings.keys) {
+            Ok(bindings) => (bindings, None),
+            Err(error) => (KeyBindings::defaults(), Some(error)),
         };
         let mut app = Self {
             base_request,
@@ -183,9 +191,15 @@ impl App {
             active_session: None,
             widget: None,
             available_models: Vec::new(),
+            keybindings,
         };
-        if let Some(error) = startup_error {
+        if let Some(error) = theme_error {
             app.push_entry(EntryKind::Error(format!("Theme configuration: {error}")));
+        }
+        if let Some(error) = keybindings_error {
+            app.push_entry(EntryKind::Error(format!(
+                "Keybindings configuration: {error}"
+            )));
         }
         app
     }
@@ -493,60 +507,84 @@ impl App {
                 }
             };
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            return if self.is_busy() {
-                Action::send(Op::Interrupt)
-            } else {
-                Action::Quit
-            };
-        }
-        if key.code == KeyCode::Esc {
-            if self.is_busy() {
-                return Action::send(Op::Interrupt);
-            }
-            self.input.clear();
-            self.cursor = 0;
-            return Action::None;
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('g') => return Action::OpenEditor,
-                KeyCode::Char('o') => self.expanded_output = !self.expanded_output,
-                KeyCode::Char('t') => self.next_theme(),
-                KeyCode::Char('a') => self.cursor = 0,
-                KeyCode::Char('e') => self.cursor = self.input.len(),
-                KeyCode::Char('j') => self.insert('\n'),
-                KeyCode::Char('d') if self.input.is_empty() && !self.is_busy() => {
-                    return Action::Quit;
+        if let Some(commands) = self.keybindings.lookup(key).map(<[KeyCommand]>::to_vec) {
+            let mut action = Action::None;
+            for command in commands {
+                let next = self.execute_key_command(&command);
+                if !matches!(next, Action::None) {
+                    action = next;
+                    if matches!(action, Action::Quit) {
+                        return action;
+                    }
                 }
-                _ => {}
             }
-            return Action::None;
+            return action;
         }
+        if !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && let KeyCode::Char(ch) = key.code
+        {
+            self.insert(ch);
+        }
+        Action::None
+    }
 
-        match (key.modifiers, key.code) {
-            (modifiers, KeyCode::Enter)
-                if modifiers.contains(KeyModifiers::SHIFT)
-                    || modifiers.contains(KeyModifiers::ALT) =>
-            {
-                self.insert('\n');
+    fn execute_key_command(&mut self, command: &KeyCommand) -> Action {
+        match command {
+            KeyCommand::Submit => return self.submit_input(),
+            KeyCommand::InsertNewline => self.insert('\n'),
+            KeyCommand::InterruptOrQuit => {
+                return if self.is_busy() {
+                    Action::send(Op::Interrupt)
+                } else {
+                    Action::Quit
+                };
             }
-            (_, KeyCode::Enter) => return self.submit_input(),
-            (_, KeyCode::Char(ch)) => self.insert(ch),
-            (_, KeyCode::Backspace) => self.delete_before_cursor(),
-            (_, KeyCode::Delete) => self.delete_at_cursor(),
-            (_, KeyCode::Left) => self.move_left(),
-            (_, KeyCode::Right) => self.move_right(),
-            (_, KeyCode::Up) if self.input.contains('\n') => self.move_vertical(true),
-            (_, KeyCode::Down) if self.input.contains('\n') => self.move_vertical(false),
-            (_, KeyCode::Home) => self.cursor = 0,
-            (_, KeyCode::End) => self.cursor = self.input.len(),
-            (_, KeyCode::PageUp) => self.scroll_up(4),
-            (_, KeyCode::PageDown) => self.scroll_down(4),
-            (_, KeyCode::Up) => self.scroll_up(1),
-            (_, KeyCode::Down) => self.scroll_down(1),
-            _ => {}
+            KeyCommand::InterruptOrClear => {
+                if self.is_busy() {
+                    return Action::send(Op::Interrupt);
+                }
+                self.input.clear();
+                self.cursor = 0;
+            }
+            KeyCommand::Quit => return Action::Quit,
+            KeyCommand::QuitIfEmpty if self.input.is_empty() && !self.is_busy() => {
+                return Action::Quit;
+            }
+            KeyCommand::QuitIfEmpty | KeyCommand::NoOp => {}
+            KeyCommand::OpenEditor => return Action::OpenEditor,
+            KeyCommand::ToggleOutput => self.expanded_output = !self.expanded_output,
+            KeyCommand::NextTheme => self.next_theme(),
+            KeyCommand::MoveLineStart => self.cursor = 0,
+            KeyCommand::MoveLineEnd => self.cursor = self.input.len(),
+            KeyCommand::MoveLeft => self.move_left(),
+            KeyCommand::MoveRight => self.move_right(),
+            KeyCommand::MoveUpOrScrollUp => {
+                if self.input.contains('\n') {
+                    self.move_vertical(true);
+                } else {
+                    self.scroll_up(1);
+                }
+            }
+            KeyCommand::MoveDownOrScrollDown => {
+                if self.input.contains('\n') {
+                    self.move_vertical(false);
+                } else {
+                    self.scroll_down(1);
+                }
+            }
+            KeyCommand::DeleteCharBackward => self.delete_before_cursor(),
+            KeyCommand::DeleteCharForward => self.delete_at_cursor(),
+            KeyCommand::ScrollUpPage => self.scroll_up(4),
+            KeyCommand::ScrollDownPage => self.scroll_down(4),
+            KeyCommand::ScrollUp => self.scroll_up(1),
+            KeyCommand::ScrollDown => self.scroll_down(1),
+            KeyCommand::ClearInput => {
+                self.input.clear();
+                self.cursor = 0;
+            }
+            KeyCommand::ShowKeybindings => self.command_keybindings(),
+            KeyCommand::Slash(cmd) => return self.handle_slash_command(cmd),
         }
         Action::None
     }
@@ -610,6 +648,7 @@ impl App {
                 self.command_sessions(rest);
                 Action::None
             }
+            "rename" => self.command_rename(rest),
             "resume" => self.command_resume(rest),
             "search" => {
                 self.command_search(rest);
@@ -623,9 +662,13 @@ impl App {
                 self.command_export(rest);
                 Action::None
             }
+            "keybindings" | "keys" => {
+                self.command_keybindings();
+                Action::None
+            }
             "help" => {
                 self.push_entry(EntryKind::Info(
-                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Ctrl+O expands thinking and tool output, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /model (or /models) chooses a model. /session (or /sessions) browses, searches, and switches sessions. /resume <id> resumes a session. /search <query> searches sessions. /delete <id> deletes a session. /export <id> <md|json|jsonl> [path] exports a session. /quit exits."
+                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Ctrl+O expands thinking and tool output, Esc interrupts, Ctrl+T changes the theme. /keybindings shows active keybindings in a read-only popup. /clear starts a fresh conversation. /model (or /models) chooses a model. /session (or /sessions) browses, searches, and switches sessions. /rename <name> renames the current session. /resume <id> resumes a session. /search <query> searches sessions. /delete <id> deletes a session. /export <id> <md|json|jsonl> [path] exports a session. /quit exits."
                         .into(),
                 ));
                 Action::None
@@ -793,6 +836,52 @@ impl App {
             }
             Err(error) => self.push_entry(EntryKind::Error(error.to_string())),
         }
+    }
+
+    fn command_keybindings(&mut self) {
+        let rows = self
+            .keybindings
+            .entries()
+            .into_iter()
+            .map(|entry| PopupRow {
+                cells: vec![
+                    entry.key,
+                    if entry.custom {
+                        format!("{} *", entry.command)
+                    } else {
+                        entry.command
+                    },
+                    entry.description,
+                ],
+                custom: entry.custom,
+            })
+            .collect();
+        let columns = vec![
+            BrowserColumn::fixed("Key", 12),
+            BrowserColumn::fixed("Command", 24),
+            BrowserColumn::fill("Description"),
+        ];
+        self.widget = Some(InteractiveWidget::Popup(Popup::new(
+            "Keybindings",
+            "No active keybindings.",
+            columns,
+            rows,
+        )));
+    }
+
+    fn command_rename(&mut self, rest: &str) -> Action {
+        let title = rest.trim().replace(['\r', '\n'], " ");
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            self.push_entry(EntryKind::Info("Usage: /rename <name>".into()));
+            return Action::None;
+        }
+        self.session_name = Some(title.clone());
+        self.push_entry(EntryKind::Info(format!("Session renamed to {title}")));
+        Action::send(Op::UpdateSession(SessionUpdate {
+            title: Some(title),
+            ..Default::default()
+        }))
     }
 
     fn command_resume(&mut self, rest: &str) -> Action {
@@ -1038,6 +1127,13 @@ impl App {
     fn apply_session_info(&mut self, info: &SessionInfo) {
         if info.session_id != Id::default() {
             self.active_session = Some(info.session_id);
+        }
+        if let Some(title) = info
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+        {
+            self.session_name = Some(title.to_string());
         }
         if !info.provider.id.is_empty() {
             self.provider_id.clone_from(&info.provider.id);
@@ -2680,5 +2776,115 @@ mod tests {
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.widget.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn slash_rename_updates_session_name_and_emits_update_session() {
+        let mut app = test_app();
+        app.input = "/rename its very useful conversation".into();
+        app.cursor = app.input.len();
+        let action = app.submit_input();
+        assert_eq!(
+            app.session_name.as_deref(),
+            Some("its very useful conversation")
+        );
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    title: Some(ref title),
+                    ..
+                }) if title == "its very useful conversation"
+            )
+        ));
+
+        app.input = "/rename   ".into();
+        app.cursor = app.input.len();
+        let empty = app.submit_input();
+        assert!(matches!(empty, Action::None));
+        assert_eq!(
+            app.session_name.as_deref(),
+            Some("its very useful conversation")
+        );
+    }
+
+    #[test]
+    fn custom_helix_keybindings_remap_and_unbind_defaults() {
+        let mut settings = Settings::default();
+        settings
+            .keys
+            .insert("C-t".into(), settings::KeyActionSpec::One("no_op".into()));
+        settings.keys.insert(
+            "A-t".into(),
+            settings::KeyActionSpec::One("next_theme".into()),
+        );
+        settings.keys.insert(
+            "C-p".into(),
+            settings::KeyActionSpec::One(":keybindings".into()),
+        );
+
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        let initial_theme = app.theme().name.clone();
+
+        // C-t is unbound via no_op.
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(app.theme().name, initial_theme);
+
+        // A-t cycles theme.
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT));
+        assert_ne!(app.theme().name, initial_theme);
+
+        // C-p runs :keybindings and opens the read-only popup.
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+    }
+
+    #[test]
+    fn slash_keybindings_opens_read_only_popup_and_closes_on_esc() -> Result<()> {
+        let settings = Settings::default();
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+
+        app.input = "/keybindings".into();
+        app.cursor = app.input.len();
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+
+        // Render into a test terminal to verify the popup draws cleanly.
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer().clone();
+        let rendered: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Keybindings"));
+        assert!(rendered.contains("Read-only"));
+        assert!(rendered.contains("open_editor"));
+
+        // Pressing Esc closes the read-only popup.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.widget.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_keybindings_config_shows_startup_error_and_keeps_defaults() {
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "C-bogus".into(),
+            settings::KeyActionSpec::One("next_theme".into()),
+        );
+        let app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Error(msg) if msg.contains("Keybindings configuration")
+        )));
     }
 }

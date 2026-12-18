@@ -51,10 +51,13 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
             InteractiveWidget::Picker(picker) => {
                 components::picker::draw(frame, area, picker, styles, symbols);
             }
-            InteractiveWidget::Browser(_) => {}
+            InteractiveWidget::Browser(_) | InteractiveWidget::Popup(_) => {}
         }
     }
     components::status_line::draw(frame, regions.status, app, styles);
+    if let Some(InteractiveWidget::Popup(popup)) = app.widget.as_mut() {
+        components::popup::draw(frame, frame.area(), popup, styles);
+    }
 }
 
 fn draw_conversation(

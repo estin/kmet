@@ -52,6 +52,53 @@ When Kmet runs inside a Herdr pane (`HERDR_ENV=1`), it reports idle and
 working state to Herdr and releases the pane on exit. This is enabled by
 default; set `herdr = false` in the config or `KMET__HERDR=false` to disable it.
 
+## Context
+
+Kmet splits each model request into three zones:
+
+1. Stable prefix: system prompt, global and project `AGENTS.md`, tool definitions, and stable project instructions. Built once per session and marked for prompt caching (`cache_ttl`).
+2. Editable context: older conversation history in `$FREEHAND_TRANSCRIPT`.
+3. Recent context: latest messages and tool results kept outside `$FREEHAND_TRANSCRIPT` so edits to older history cannot drop them.
+
+Configure each part under `[context]` (or with `KMET__CONTEXT__*` environment variables):
+
+```toml
+[context]
+cache_ttl = "short" # short, long, or off
+recent_messages = 2
+project_instructions = ["Run just ci before finishing."]
+project_instruction_files = ["docs/conventions.md"]
+
+[context.system_prompt]
+# text = "Custom inline system prompt"
+# file = "~/.config/kmet/system.md"
+# append = "Extra instructions"
+# append_files = ["~/.config/kmet/extra.md"]
+
+[context.global_agents]
+enabled = true
+# paths = ["~/.config/kmet/AGENTS.md", "~/.agents/AGENTS.md"]
+
+[context.project_agents]
+enabled = true
+# paths = ["AGENTS.md"]
+filenames = ["AGENTS.md"]
+walk_ancestors = true
+
+[context.tools]
+include_bash = true
+# bash_description = "Run a Bash command in the working directory."
+# bash_schema = '{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}'
+# files = ["tools.json"]
+
+# [[context.tools.definitions]]
+# name = "CustomTool"
+# description = "Tool description"
+# input_schema = '{"type":"object","properties":{}}'
+```
+
+When `global_agents.paths` is empty, Kmet checks `$XDG_CONFIG_HOME/kmet/AGENTS.md` (or `~/.config/kmet/AGENTS.md`) and `~/.agents/AGENTS.md`. When `project_agents.paths` is empty, Kmet searches from the Git root down to the current directory for each name in `project_agents.filenames`.
+
 ## Sessions
 
 Kmet saves conversations as JSONL files under `~/.local/share/kmet/sessions`
@@ -82,6 +129,21 @@ preset = "dark" # dark, midnight, or light
 # prompt_background = "#38200d"
 ```
 
+## Keybindings
+
+Customize keys in `[keys]` using Helix notation (`C-` for Ctrl, `A-` for Alt, `S-` for Shift). Bind a key to a command name, a sequence of commands, `no_op` to unbind a default, or `:command` to run a slash command:
+
+```toml
+[keys]
+"C-t" = "no_op"
+"A-t" = "next_theme"
+"C-p" = ":model"
+"C-s" = ":sessions"
+"C-k" = ["clear_input", ":clear"]
+```
+
+Run `/keybindings` (or `/keys`) in Kmet to inspect all active keybindings in a read-only popup.
+
 ## Bash
 
 Kmet runs Bash directly without approval prompts. Bash runs with your account
@@ -101,10 +163,12 @@ access and environment, not in a sandbox.
 - `/clear`: start a fresh conversation
 - `/model` (or `/models`): choose a model interactively, or `/model <id>` to set it directly
 - `/session` (or `/sessions`): open the session browser to filter, search content, and switch sessions
+- `/rename <name>`: rename the current session
 - `/resume <id>`: resume a saved session
 - `/search <query>`: search session content
 - `/delete <id>`: delete a saved session
 - `/export <id> <md|json|jsonl> [path]`: export a session
+- `/keybindings` (or `/keys`): view all active keybindings in a read-only popup
 - `/help`: show commands
 - `/quit`: exit
 

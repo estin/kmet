@@ -1,0 +1,636 @@
+//! Three-zone context assembly for `FreeHand`:
+//! - `[Stable prefix]`: system prompt, global and project `AGENTS.md`, tool definitions,
+//!   and stable project instructions (built once per session for prompt caching).
+//! - `[Editable context]`: conversation history stored in `$FREEHAND_TRANSCRIPT`.
+//! - `[Recent context]`: latest messages and tool results kept outside the editable file.
+
+use std::{
+    collections::HashSet,
+    env, fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use ante_llm::types::{
+    CacheTtl, ChatRequest, ContentPart, Message, ModelSpec, ToolDefinition, normalize_tool_schema,
+};
+use anyhow::{Context as _, Result, bail, ensure};
+use serde_json::json;
+
+use crate::settings::{
+    ContextSettings, DEFAULT_BASH_DESCRIPTION, GlobalAgentsSettings, ProjectAgentsSettings,
+    SystemPromptSettings, ToolDefinitionSettings, ToolsSettings,
+};
+
+/// Default built-in Bash tool name.
+pub const BASH_TOOL_NAME: &str = "Bash";
+
+/// Immutable session prefix shared across every model call in a session.
+#[derive(Debug, Clone)]
+pub struct StablePrefix {
+    /// Ordered system prompt blocks (system prompt, `AGENTS.md`, project instructions).
+    pub system_blocks: Vec<Arc<str>>,
+    /// Deterministic tool definitions offered to the model.
+    pub tools: Vec<ToolDefinition>,
+    /// Prompt-cache lifetime applied to the stable prefix.
+    pub cache_ttl: Option<CacheTtl>,
+}
+
+/// Inputs used to assemble a [`StablePrefix`].
+pub struct PrefixInputs<'a> {
+    pub cwd: &'a Path,
+    pub transcript_path: &'a Path,
+    pub fallback_system_prompt: &'a str,
+    pub context: &'a ContextSettings,
+}
+
+impl StablePrefix {
+    /// Build a deterministic stable prefix from configuration and workspace files.
+    pub fn build(inputs: &PrefixInputs<'_>) -> Result<Self> {
+        let cache_ttl = parse_cache_ttl(&inputs.context.cache_ttl)?;
+        let tools = build_tools(&inputs.context.tools, inputs.cwd)?;
+
+        let mut system_blocks = Vec::new();
+        let system_prompt = build_system_prompt(
+            &inputs.context.system_prompt,
+            inputs.fallback_system_prompt,
+            inputs.cwd,
+            inputs.transcript_path,
+            inputs.context.recent_messages,
+        )?;
+        if !system_prompt.is_empty() {
+            system_blocks.push(Arc::from(system_prompt));
+        }
+
+        let mut seen_files = HashSet::new();
+        for (path, content) in load_global_agents(&inputs.context.global_agents, &mut seen_files)? {
+            system_blocks.push(Arc::from(format!(
+                "# Global AGENTS.md ({})\n\n{content}",
+                path.display()
+            )));
+        }
+
+        for (path, content) in
+            load_project_agents(&inputs.context.project_agents, inputs.cwd, &mut seen_files)?
+        {
+            let label = display_relative(inputs.cwd, &path);
+            system_blocks.push(Arc::from(format!(
+                "# Project AGENTS.md ({label})\n\n{content}"
+            )));
+        }
+
+        let instructions = build_project_instructions(
+            &inputs.context.project_instructions,
+            &inputs.context.project_instruction_files,
+            inputs.cwd,
+        )?;
+        if !instructions.is_empty() {
+            system_blocks.push(Arc::from(format!(
+                "# Stable Project Instructions\n\n{instructions}"
+            )));
+        }
+
+        Ok(Self {
+            system_blocks,
+            tools,
+            cache_ttl,
+        })
+    }
+
+    /// Build a base [`ChatRequest`] containing the stable prefix for `model`.
+    #[must_use]
+    pub fn base_request(&self, model: &ModelSpec) -> ChatRequest {
+        let mut request = ChatRequest::for_model(model).with_tools(self.tools.clone());
+        for block in &self.system_blocks {
+            request = request.with_system(Arc::clone(block));
+        }
+        request.cache_ttl = self.cache_ttl;
+        request
+    }
+}
+
+/// Split `messages` into `[Editable context]` and `[Recent context]`.
+///
+/// The boundary never separates a tool-call message from its following tool-result message.
+#[must_use]
+pub fn split_editable_and_recent(
+    messages: &[Message],
+    recent_messages: usize,
+) -> (&[Message], &[Message]) {
+    if recent_messages == 0 || messages.is_empty() {
+        return (messages, &[]);
+    }
+    let mut split = messages.len().saturating_sub(recent_messages);
+    while split > 0 && has_tool_result(&messages[split]) {
+        split -= 1;
+    }
+    messages.split_at(split)
+}
+
+/// Assemble a full request from `[Stable prefix]`, `[Editable context]`, and `[Recent context]`.
+#[must_use]
+pub fn assemble_request(
+    prefix: &StablePrefix,
+    model: &ModelSpec,
+    editable: &[Message],
+    recent: &[Message],
+) -> ChatRequest {
+    editable
+        .iter()
+        .chain(recent.iter())
+        .cloned()
+        .fold(prefix.base_request(model), ChatRequest::with_message)
+}
+
+fn has_tool_result(message: &Message) -> bool {
+    message
+        .content
+        .parts()
+        .iter()
+        .any(|part| matches!(part, ContentPart::ToolResult(_)))
+}
+
+/// Parse `context.cache_ttl` into an `ante_llm` cache lifetime.
+pub fn parse_cache_ttl(raw: &str) -> Result<Option<CacheTtl>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "short" => Ok(Some(CacheTtl::Short)),
+        "long" => Ok(Some(CacheTtl::Long)),
+        "off" | "none" | "" => Ok(None),
+        other => bail!("invalid context.cache_ttl '{other}': choose short, long, or off"),
+    }
+}
+
+fn build_system_prompt(
+    config: &SystemPromptSettings,
+    fallback: &str,
+    cwd: &Path,
+    transcript_path: &Path,
+    recent_messages: usize,
+) -> Result<String> {
+    let base = if let Some(path) = &config.file {
+        read_required_text(&resolve_path(cwd, path), "system prompt file")?
+    } else if let Some(text) = &config.text {
+        text.trim().to_string()
+    } else {
+        fallback.trim().to_string()
+    };
+
+    let mut sections = Vec::new();
+    if !base.is_empty() {
+        sections.push(base);
+    }
+    if let Some(extra) = config
+        .append
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sections.push(extra.to_string());
+    }
+    for path in &config.append_files {
+        let content = read_required_text(&resolve_path(cwd, path), "system prompt append file")?;
+        if !content.is_empty() {
+            sections.push(content);
+        }
+    }
+    sections.push(transcript_contract(transcript_path, recent_messages));
+    Ok(sections.join("\n\n"))
+}
+
+fn transcript_contract(transcript_path: &Path, recent_messages: usize) -> String {
+    if recent_messages == 0 {
+        format!(
+            "Your editable conversation is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. You can shorten, remove, or reorder past messages. Keep tool calls with their results. After Bash finishes, I reload the file and append this step before the next model call.",
+            transcript_path.display()
+        )
+    } else {
+        format!(
+            "Your editable conversation history is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. The latest {recent_messages} messages and their tool results stay in recent context outside the file so they are never lost during edits. You can shorten, remove, or reorder older messages in the file while keeping tool calls paired with their results. After Bash finishes, I reload the editable file and append recent context and this step before the next model call.",
+            transcript_path.display()
+        )
+    }
+}
+
+fn load_global_agents(
+    config: &GlobalAgentsSettings,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<Vec<(PathBuf, String)>> {
+    if !config.enabled {
+        return Ok(Vec::new());
+    }
+    let mut loaded = Vec::new();
+    if config.paths.is_empty() {
+        for candidate in default_global_agents_paths() {
+            if let Some(entry) = read_optional_unique(&candidate, seen)? {
+                loaded.push(entry);
+            }
+        }
+    } else {
+        for raw in &config.paths {
+            let resolved = expand_tilde(raw);
+            let content = read_required_text(&resolved, "global AGENTS.md")?;
+            let canonical = canonical_or_self(&resolved);
+            if seen.insert(canonical) && !content.is_empty() {
+                loaded.push((resolved, content));
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+fn default_global_agents_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(xdg).join("kmet").join("AGENTS.md"));
+    } else if let Some(home) = home_dir() {
+        paths.push(home.join(".config").join("kmet").join("AGENTS.md"));
+    }
+    if let Some(home) = home_dir() {
+        paths.push(home.join(".agents").join("AGENTS.md"));
+    }
+    paths
+}
+
+fn load_project_agents(
+    config: &ProjectAgentsSettings,
+    cwd: &Path,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<Vec<(PathBuf, String)>> {
+    if !config.enabled {
+        return Ok(Vec::new());
+    }
+    let mut loaded = Vec::new();
+    if !config.paths.is_empty() {
+        for raw in &config.paths {
+            let resolved = resolve_path(cwd, raw);
+            let content = read_required_text(&resolved, "project AGENTS.md")?;
+            let canonical = canonical_or_self(&resolved);
+            if seen.insert(canonical) && !content.is_empty() {
+                loaded.push((resolved, content));
+            }
+        }
+        return Ok(loaded);
+    }
+
+    let dirs = if config.walk_ancestors {
+        project_search_dirs(cwd)
+    } else {
+        vec![cwd.to_path_buf()]
+    };
+    for dir in dirs {
+        for name in &config.filenames {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let candidate = dir.join(trimmed);
+            if let Some(entry) = read_optional_unique(&candidate, seen)? {
+                loaded.push(entry);
+            }
+        }
+    }
+    Ok(loaded)
+}
+
+fn project_search_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let mut chain = Vec::new();
+    let mut current = Some(cwd);
+    let mut found_git = false;
+    while let Some(dir) = current {
+        chain.push(dir.to_path_buf());
+        if dir.join(".git").exists() {
+            found_git = true;
+            break;
+        }
+        current = dir.parent();
+    }
+    if !found_git {
+        return vec![cwd.to_path_buf()];
+    }
+    chain.reverse();
+    chain
+}
+
+fn build_project_instructions(inline: &[String], files: &[PathBuf], cwd: &Path) -> Result<String> {
+    let mut parts = Vec::new();
+    for entry in inline {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_string());
+        }
+    }
+    for raw in files {
+        let resolved = resolve_path(cwd, raw);
+        let content = read_required_text(&resolved, "project instruction file")?;
+        if !content.is_empty() {
+            parts.push(content);
+        }
+    }
+    Ok(parts.join("\n\n"))
+}
+
+fn build_tools(config: &ToolsSettings, cwd: &Path) -> Result<Vec<ToolDefinition>> {
+    let mut tools = Vec::new();
+    if config.include_bash {
+        let description = config
+            .bash_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_BASH_DESCRIPTION)
+            .to_string();
+        let schema_value = match config.bash_schema.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => {
+                serde_json::from_str(raw).context("parse context.tools.bash_schema as JSON")?
+            }
+            _ => json!({
+                "type": "object",
+                "properties": { "command": { "type": "string" } },
+                "required": ["command"]
+            }),
+        };
+        upsert_tool(
+            &mut tools,
+            ToolDefinition {
+                name: BASH_TOOL_NAME.to_string(),
+                description: Some(description),
+                input_schema: normalize_tool_schema(&schema_value),
+            },
+        )?;
+    }
+
+    for raw in &config.files {
+        let resolved = resolve_path(cwd, raw);
+        let text = read_required_text(&resolved, "tool definitions file")?;
+        let parsed = parse_tool_file(&text, &resolved)?;
+        for mut tool in parsed {
+            tool.input_schema = normalize_tool_schema(&tool.input_schema);
+            upsert_tool(&mut tools, tool)?;
+        }
+    }
+
+    for entry in &config.definitions {
+        let tool = parse_inline_tool(entry)?;
+        upsert_tool(&mut tools, tool)?;
+    }
+
+    Ok(tools)
+}
+
+fn parse_tool_file(text: &str, path: &Path) -> Result<Vec<ToolDefinition>> {
+    let value: serde_json::Value = serde_json::from_str(text)
+        .with_context(|| format!("parse tool definitions file {}", path.display()))?;
+    if value.is_array() {
+        serde_json::from_value(value)
+            .with_context(|| format!("decode tool definitions array from {}", path.display()))
+    } else {
+        let single: ToolDefinition = serde_json::from_value(value)
+            .with_context(|| format!("decode tool definition from {}", path.display()))?;
+        Ok(vec![single])
+    }
+}
+
+fn parse_inline_tool(entry: &ToolDefinitionSettings) -> Result<ToolDefinition> {
+    let name = entry.name.trim();
+    ensure!(
+        !name.is_empty(),
+        "context.tools.definitions entry requires a non-empty name"
+    );
+    let schema: serde_json::Value = serde_json::from_str(&entry.input_schema)
+        .with_context(|| format!("parse input_schema for tool '{name}'"))?;
+    Ok(ToolDefinition {
+        name: name.to_string(),
+        description: entry
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        input_schema: normalize_tool_schema(&schema),
+    })
+}
+
+fn upsert_tool(tools: &mut Vec<ToolDefinition>, tool: ToolDefinition) -> Result<()> {
+    ensure!(!tool.name.trim().is_empty(), "tool name must not be empty");
+    if let Some(existing) = tools.iter_mut().find(|item| item.name == tool.name) {
+        *existing = tool;
+    } else {
+        tools.push(tool);
+    }
+    Ok(())
+}
+
+fn read_optional_unique(
+    path: &Path,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<Option<(PathBuf, String)>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let canonical = canonical_or_self(path);
+    if !seen.insert(canonical) {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("read instruction file {}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((path.to_path_buf(), trimmed)))
+}
+
+fn read_required_text(path: &Path, label: &str) -> Result<String> {
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("read {label} at {}", path.display()))?;
+    Ok(raw.trim().to_string())
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
+    let expanded = expand_tilde(path);
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    }
+}
+
+fn expand_tilde(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if raw == "~" {
+        return home_dir().unwrap_or_else(|| path.to_path_buf());
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    path.to_path_buf()
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn display_relative(cwd: &Path, path: &Path) -> String {
+    path.strip_prefix(cwd).map_or_else(
+        |_| path.display().to_string(),
+        |rel| rel.display().to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ante_llm::types::{Content, Role, ToolResult, ToolUse};
+    use tempfile::TempDir;
+
+    #[test]
+    fn stable_prefix_orders_system_agents_instructions_and_tools() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        fs::create_dir(root.join(".git"))?;
+        let sub = root.join("sub");
+        fs::create_dir(&sub)?;
+        let global_file = root.join("global-agents.md");
+        fs::write(&global_file, "Global rule")?;
+        fs::write(root.join("AGENTS.md"), "Root project rule")?;
+        fs::write(sub.join("AGENTS.md"), "Subdir project rule")?;
+        let extra_instructions = root.join("stable.md");
+        fs::write(&extra_instructions, "File instruction")?;
+        let tool_file = root.join("tools.json");
+        fs::write(
+            &tool_file,
+            r#"[{"name":"Read","description":"Read file","input_schema":{"type":"object"}}]"#,
+        )?;
+
+        let context = ContextSettings::builder()
+            .cache_ttl("long")
+            .global_agents(
+                GlobalAgentsSettings::builder()
+                    .paths(vec![global_file])
+                    .build(),
+            )
+            .project_instructions(vec!["Inline instruction".into()])
+            .project_instruction_files(vec![extra_instructions])
+            .tools(
+                ToolsSettings::builder()
+                    .bash_description("Custom Bash")
+                    .files(vec![tool_file])
+                    .definitions(vec![
+                        ToolDefinitionSettings::builder()
+                            .name("Write")
+                            .description("Write file")
+                            .input_schema(
+                                r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+                            )
+                            .build(),
+                    ])
+                    .build(),
+            )
+            .build();
+
+        let prefix = StablePrefix::build(&PrefixInputs {
+            cwd: &sub,
+            transcript_path: Path::new("/tmp/transcript.json"),
+            fallback_system_prompt: "Base system prompt",
+            context: &context,
+        })?;
+
+        assert_eq!(prefix.cache_ttl, Some(CacheTtl::Long));
+        assert_eq!(prefix.system_blocks.len(), 5);
+        assert!(prefix.system_blocks[0].contains("Base system prompt"));
+        assert!(prefix.system_blocks[0].contains("$FREEHAND_TRANSCRIPT"));
+        assert!(prefix.system_blocks[1].contains("# Global AGENTS.md"));
+        assert!(prefix.system_blocks[1].contains("Global rule"));
+        assert!(prefix.system_blocks[2].contains("# Project AGENTS.md"));
+        assert!(prefix.system_blocks[2].contains("Root project rule"));
+        assert!(prefix.system_blocks[3].contains("Subdir project rule"));
+        assert!(prefix.system_blocks[4].contains("# Stable Project Instructions"));
+        assert!(prefix.system_blocks[4].contains("Inline instruction"));
+        assert!(prefix.system_blocks[4].contains("File instruction"));
+
+        let tool_names: Vec<&str> = prefix.tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(tool_names, vec!["Bash", "Read", "Write"]);
+        assert_eq!(prefix.tools[0].description.as_deref(), Some("Custom Bash"));
+        Ok(())
+    }
+
+    #[test]
+    fn system_prompt_file_and_appends_override_fallback() -> Result<()> {
+        let dir = TempDir::new()?;
+        let base_file = dir.path().join("sys.md");
+        let extra_file = dir.path().join("extra.md");
+        fs::write(&base_file, "From file")?;
+        fs::write(&extra_file, "Appended from file")?;
+
+        let mut context = ContextSettings::default();
+        context.global_agents.enabled = false;
+        context.project_agents.enabled = false;
+        context.system_prompt.file = Some(base_file);
+        context.system_prompt.append = Some("Appended inline".into());
+        context.system_prompt.append_files = vec![extra_file];
+
+        let prefix = StablePrefix::build(&PrefixInputs {
+            cwd: dir.path(),
+            transcript_path: Path::new("/tmp/t.json"),
+            fallback_system_prompt: "Fallback",
+            context: &context,
+        })?;
+
+        assert_eq!(prefix.system_blocks.len(), 1);
+        let text = prefix.system_blocks[0].as_ref();
+        assert!(text.contains("From file"));
+        assert!(text.contains("Appended inline"));
+        assert!(text.contains("Appended from file"));
+        assert!(!text.contains("Fallback"));
+        Ok(())
+    }
+
+    #[test]
+    fn split_editable_and_recent_never_breaks_tool_pairs() {
+        let messages = vec![
+            Message::user_text("task".into()),
+            Message::new(
+                Role::Model,
+                Content::Parts(vec![ContentPart::ToolUse(ToolUse::new(
+                    "c1",
+                    "Bash",
+                    json!({"command": "echo hi"}),
+                ))]),
+            ),
+            Message::user(Content::Parts(vec![ContentPart::ToolResult(
+                ToolResult::ok("c1".into(), Content::text("hi".into())),
+            )])),
+        ];
+
+        // Requesting 1 recent message pulls the paired tool_use into recent too.
+        let (editable, recent) = split_editable_and_recent(&messages, 1);
+        assert_eq!(editable.len(), 1);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(editable[0].content.as_text(), "task");
+
+        // Zero recent keeps all messages editable.
+        let (editable_all, recent_none) = split_editable_and_recent(&messages, 0);
+        assert_eq!(editable_all.len(), 3);
+        assert!(recent_none.is_empty());
+    }
+
+    #[test]
+    fn parse_cache_ttl_supports_short_long_and_off() -> Result<()> {
+        assert_eq!(parse_cache_ttl("short")?, Some(CacheTtl::Short));
+        assert_eq!(parse_cache_ttl("long")?, Some(CacheTtl::Long));
+        assert_eq!(parse_cache_ttl("off")?, None);
+        assert_eq!(parse_cache_ttl("none")?, None);
+        assert!(parse_cache_ttl("forever").is_err());
+        Ok(())
+    }
+}

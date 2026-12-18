@@ -1,17 +1,22 @@
 //! Kmet settings, loaded in layers by `bonfig`: defaults, the user config
 //! file, then `KMET__*` environment variables.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ante_protocol_shape::Effort;
 use anyhow::{Result, bail};
 use bonfig::{Loader, Secret};
+use serde::{Deserialize, Serialize};
 
 /// The prefix the settings' environment variables share.
 pub const ENV_PREFIX: &str = "KMET";
 
 /// The default prompt symbol shown before user input.
 pub const DEFAULT_PROMPT_SYMBOL: &str = "❯";
+
+/// The default description for the built-in Bash tool.
+pub const DEFAULT_BASH_DESCRIPTION: &str = "Run a Bash command in the working directory.";
 
 /// The default system prompt for the `FreeHand` agent.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
@@ -63,12 +68,140 @@ pub struct Settings {
     /// Report agent state to Herdr when running inside a Herdr pane.
     #[builder(default = true)]
     pub herdr: bool,
+    /// Context layout, stable prefix sources, and recent-window settings.
+    #[builder(default)]
+    pub context: ContextSettings,
     /// Persistent session storage settings.
     #[builder(default)]
     pub sessions: SessionsSettings,
     /// Theme preset and optional custom color overrides.
     #[builder(default)]
     pub theme: ThemeSettings,
+    /// Helix-style keybinding overrides mapping key notation to command(s).
+    #[builder(default)]
+    pub keys: BTreeMap<String, KeyActionSpec>,
+}
+
+/// One keybinding target in `[keys]`: a single command string or a command sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum KeyActionSpec {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// Context stable prefix and recent-window settings.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ContextSettings {
+    /// Prompt cache lifetime for the stable prefix: `short`, `long`, or `off`.
+    #[builder(default = "short")]
+    pub cache_ttl: String,
+    /// Number of latest messages kept in recent context outside `$FREEHAND_TRANSCRIPT`.
+    #[builder(default = 2)]
+    pub recent_messages: usize,
+    /// System prompt population options for the stable prefix.
+    #[builder(default)]
+    pub system_prompt: SystemPromptSettings,
+    /// Global `AGENTS.md` options for the stable prefix.
+    #[builder(default)]
+    pub global_agents: GlobalAgentsSettings,
+    /// Project-level `AGENTS.md` options for the stable prefix.
+    #[builder(default)]
+    pub project_agents: ProjectAgentsSettings,
+    /// Tool definition options for the stable prefix.
+    #[builder(default)]
+    pub tools: ToolsSettings,
+    /// Inline stable project instructions appended to the stable prefix.
+    #[builder(default)]
+    pub project_instructions: Vec<String>,
+    /// File paths containing stable project instructions (relative to cwd or absolute).
+    #[builder(default)]
+    pub project_instruction_files: Vec<PathBuf>,
+}
+
+/// System prompt population options.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct SystemPromptSettings {
+    /// Override inline base system prompt text (wins over top-level `system_prompt`).
+    pub text: Option<String>,
+    /// Load base system prompt text from a file (wins over inline text).
+    pub file: Option<PathBuf>,
+    /// Append inline text after the base system prompt.
+    pub append: Option<String>,
+    /// Append text from files after the base system prompt.
+    #[builder(default)]
+    pub append_files: Vec<PathBuf>,
+}
+
+/// Global `AGENTS.md` discovery and override options.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalAgentsSettings {
+    /// Include global `AGENTS.md` instructions in the stable prefix.
+    #[builder(default = true)]
+    pub enabled: bool,
+    /// Explicit global instruction file paths. Empty uses default locations.
+    #[builder(default)]
+    pub paths: Vec<PathBuf>,
+}
+
+/// Project-level `AGENTS.md` discovery and override options.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectAgentsSettings {
+    /// Include project-level `AGENTS.md` instructions in the stable prefix.
+    #[builder(default = true)]
+    pub enabled: bool,
+    /// Explicit project instruction file paths. When non-empty, skips filename discovery.
+    #[builder(default)]
+    pub paths: Vec<PathBuf>,
+    /// Filenames to discover when `paths` is empty.
+    #[builder(default = vec!["AGENTS.md".to_owned()])]
+    pub filenames: Vec<String>,
+    /// Discover files from the git root (or cwd) down to cwd in parent-first order.
+    #[builder(default = true)]
+    pub walk_ancestors: bool,
+}
+
+/// Tool definition options for the stable prefix.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ToolsSettings {
+    /// Include the built-in `Bash` tool definition.
+    #[builder(default = true)]
+    pub include_bash: bool,
+    /// Override the built-in `Bash` tool description.
+    pub bash_description: Option<String>,
+    /// Optional JSON schema override for the built-in `Bash` tool (as a JSON string).
+    pub bash_schema: Option<String>,
+    /// Extra tool definitions loaded from JSON files (single object or array of objects).
+    #[builder(default)]
+    pub files: Vec<PathBuf>,
+    /// Inline extra tool definitions.
+    #[builder(default)]
+    pub definitions: Vec<ToolDefinitionSettings>,
+}
+
+/// One inline tool definition in config.
+#[bonfig::settings]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDefinitionSettings {
+    /// Tool name exposed to the model.
+    #[builder(default = "")]
+    pub name: String,
+    /// Optional tool description.
+    pub description: Option<String>,
+    /// JSON Schema for tool arguments, serialized as a JSON string.
+    #[builder(default = "{\"type\":\"object\"}")]
+    pub input_schema: String,
 }
 
 /// Persistent session store settings.
@@ -177,6 +310,87 @@ mod tests {
     }
 
     #[test]
+    fn context_defaults_and_toml_overrides() -> bonfig::Result<()> {
+        let defaults = Settings::default();
+        assert_eq!(defaults.context.cache_ttl, "short");
+        assert_eq!(defaults.context.recent_messages, 2);
+        assert!(defaults.context.global_agents.enabled);
+        assert!(defaults.context.project_agents.enabled);
+        assert_eq!(defaults.context.project_agents.filenames, vec!["AGENTS.md"]);
+        assert!(defaults.context.project_agents.walk_ancestors);
+        assert!(defaults.context.tools.include_bash);
+
+        let settings = Settings::from_toml(
+            r#"
+model = "m"
+
+[context]
+cache_ttl = "long"
+recent_messages = 4
+project_instructions = ["Always run just ci"]
+project_instruction_files = ["docs/style.md"]
+
+[context.system_prompt]
+file = "~/.config/kmet/system.md"
+append = "Be concise."
+
+[context.global_agents]
+enabled = true
+paths = ["~/.config/kmet/AGENTS.md"]
+
+[context.project_agents]
+enabled = true
+filenames = ["AGENTS.md", "CLAUDE.md"]
+walk_ancestors = false
+
+[context.tools]
+include_bash = true
+bash_description = "Run shell commands."
+files = ["tools.json"]
+
+[[context.tools.definitions]]
+name = "Read"
+description = "Read a file."
+input_schema = '{"type":"object","properties":{"path":{"type":"string"}}}'
+"#,
+        )?;
+        assert_eq!(settings.context.cache_ttl, "long");
+        assert_eq!(settings.context.recent_messages, 4);
+        assert_eq!(
+            settings.context.project_instructions,
+            vec!["Always run just ci"]
+        );
+        assert_eq!(
+            settings.context.project_instruction_files,
+            vec![PathBuf::from("docs/style.md")]
+        );
+        assert_eq!(
+            settings.context.system_prompt.file.as_deref(),
+            Some(std::path::Path::new("~/.config/kmet/system.md"))
+        );
+        assert_eq!(
+            settings.context.system_prompt.append.as_deref(),
+            Some("Be concise.")
+        );
+        assert_eq!(
+            settings.context.global_agents.paths,
+            vec![PathBuf::from("~/.config/kmet/AGENTS.md")]
+        );
+        assert_eq!(
+            settings.context.project_agents.filenames,
+            vec!["AGENTS.md", "CLAUDE.md"]
+        );
+        assert!(!settings.context.project_agents.walk_ancestors);
+        assert_eq!(
+            settings.context.tools.bash_description.as_deref(),
+            Some("Run shell commands.")
+        );
+        assert_eq!(settings.context.tools.definitions.len(), 1);
+        assert_eq!(settings.context.tools.definitions[0].name, "Read");
+        Ok(())
+    }
+
+    #[test]
     fn sessions_defaults_and_toml_overrides() -> bonfig::Result<()> {
         let defaults = Settings::default();
         assert!(defaults.sessions.enabled);
@@ -203,6 +417,41 @@ mod tests {
         assert_eq!(settings.theme.preset, "light");
         assert_eq!(settings.theme.accent.as_deref(), Some("#112233"));
         assert_eq!(settings.theme.cursor.as_deref(), Some("#445566"));
+        Ok(())
+    }
+
+    #[test]
+    fn helix_style_keybindings_load_single_and_sequence_entries() -> bonfig::Result<()> {
+        let settings = Settings::from_toml(
+            r#"
+model = "m"
+
+[keys]
+"C-t" = "no_op"
+"A-t" = "next_theme"
+"C-p" = ":model"
+"C-k" = ["clear_input", ":clear"]
+"#,
+        )?;
+        assert_eq!(
+            settings.keys.get("C-t"),
+            Some(&KeyActionSpec::One("no_op".into()))
+        );
+        assert_eq!(
+            settings.keys.get("A-t"),
+            Some(&KeyActionSpec::One("next_theme".into()))
+        );
+        assert_eq!(
+            settings.keys.get("C-p"),
+            Some(&KeyActionSpec::One(":model".into()))
+        );
+        assert_eq!(
+            settings.keys.get("C-k"),
+            Some(&KeyActionSpec::Many(vec![
+                "clear_input".into(),
+                ":clear".into()
+            ]))
+        );
         Ok(())
     }
 

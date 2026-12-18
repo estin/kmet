@@ -17,6 +17,8 @@ pub(crate) enum WidgetPlacement {
     Inline,
     /// Full-pane menu occupying the entire main section.
     MainSection,
+    /// Centered read-only modal popup rendered over the frame.
+    Popup,
 }
 
 /// Async data request triggered when a widget opens.
@@ -122,6 +124,7 @@ pub(crate) enum WidgetEvent {
 pub(crate) enum InteractiveWidget {
     Picker(Picker),
     Browser(Browser),
+    Popup(Popup),
 }
 
 impl InteractiveWidget {
@@ -129,6 +132,7 @@ impl InteractiveWidget {
         match self {
             Self::Picker(_) => WidgetPlacement::Inline,
             Self::Browser(_) => WidgetPlacement::MainSection,
+            Self::Popup(_) => WidgetPlacement::Popup,
         }
     }
 
@@ -136,14 +140,91 @@ impl InteractiveWidget {
         match self {
             Self::Picker(picker) => picker.handle_key(key),
             Self::Browser(browser) => browser.handle_key(key),
+            Self::Popup(popup) => popup.handle_key(key),
         }
     }
 
     pub(crate) fn desired_height(&self, max_height: u16) -> u16 {
         match self {
             Self::Picker(picker) => picker.desired_height(max_height),
-            Self::Browser(_) => 0,
+            Self::Browser(_) | Self::Popup(_) => 0,
         }
+    }
+}
+
+/// One read-only row displayed in a [`Popup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PopupRow {
+    pub(crate) cells: Vec<String>,
+    pub(crate) custom: bool,
+}
+
+/// Scrollable, read-only modal popup widget.
+#[derive(Clone, Debug)]
+pub(crate) struct Popup {
+    pub(crate) title: String,
+    pub(crate) empty_message: String,
+    pub(crate) columns: Vec<BrowserColumn>,
+    pub(crate) rows: Vec<PopupRow>,
+    pub(crate) scroll: usize,
+    pub(crate) page_size: usize,
+}
+
+impl Popup {
+    pub(crate) fn new(
+        title: impl Into<String>,
+        empty_message: impl Into<String>,
+        columns: Vec<BrowserColumn>,
+        rows: Vec<PopupRow>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            empty_message: empty_message.into(),
+            columns,
+            rows,
+            scroll: 0,
+            page_size: 10,
+        }
+    }
+
+    pub(crate) fn sync_scroll(&mut self, visible_rows: usize) {
+        self.page_size = visible_rows.max(1);
+        let max_scroll = self.rows.len().saturating_sub(self.page_size);
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') => return WidgetEvent::Cancel,
+                KeyCode::Char('u') => self.scroll_up(self.page_size),
+                KeyCode::Char('d') => self.scroll_down(self.page_size),
+                _ => {}
+            }
+            return WidgetEvent::None;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return WidgetEvent::Cancel,
+            KeyCode::Up | KeyCode::Char('k') => self.scroll_up(1),
+            KeyCode::Down | KeyCode::Char('j') => self.scroll_down(1),
+            KeyCode::PageUp => self.scroll_up(self.page_size),
+            KeyCode::PageDown => self.scroll_down(self.page_size),
+            KeyCode::Home | KeyCode::Char('g') => self.scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => {
+                self.scroll = self.rows.len().saturating_sub(self.page_size);
+            }
+            _ => {}
+        }
+        WidgetEvent::None
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        let max_scroll = self.rows.len().saturating_sub(self.page_size);
+        self.scroll = self.scroll.saturating_add(lines).min(max_scroll);
     }
 }
 
@@ -813,6 +894,62 @@ mod tests {
                 target: WidgetTarget::Session,
                 value: "s2".into(),
             }
+        );
+    }
+
+    #[test]
+    fn read_only_popup_scrolls_and_closes_without_selection() {
+        let rows = (0..15)
+            .map(|i| PopupRow {
+                cells: vec![format!("C-{i}"), format!("cmd_{i}"), format!("desc {i}")],
+                custom: i == 0,
+            })
+            .collect();
+        let mut popup = Popup::new(
+            "Keybindings",
+            "No keybindings.",
+            vec![
+                BrowserColumn::fixed("Key", 10),
+                BrowserColumn::fixed("Command", 16),
+                BrowserColumn::fill("Description"),
+            ],
+            rows,
+        );
+        popup.sync_scroll(5);
+        assert_eq!(popup.scroll, 0);
+
+        assert_eq!(
+            popup.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+            WidgetEvent::None
+        );
+        assert_eq!(popup.scroll, 1);
+
+        assert_eq!(
+            popup.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+            WidgetEvent::None
+        );
+        assert_eq!(popup.scroll, 6);
+
+        assert_eq!(
+            popup.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE)),
+            WidgetEvent::None
+        );
+        assert_eq!(popup.scroll, 10);
+
+        assert_eq!(
+            popup.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)),
+            WidgetEvent::None
+        );
+        assert_eq!(popup.scroll, 0);
+
+        // Read-only popup closes on q or Esc without emitting Select.
+        assert_eq!(
+            popup.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            WidgetEvent::Cancel
+        );
+        assert_eq!(
+            popup.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            WidgetEvent::Cancel
         );
     }
 }
