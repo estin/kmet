@@ -1,7 +1,8 @@
 //! Local in-process op/event channel between the TUI and the `FreeHand` loop.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
+use ante_llm::client::ChatClient;
 use ante_protocol_shape::{EventMsg, Evt, Id, Op, OpMsg, op_msg};
 use tokio::sync::mpsc;
 
@@ -37,6 +38,7 @@ impl OpSender {
 pub(crate) struct Client {
     sender: OpSender,
     receiver: mpsc::UnboundedReceiver<EventMsg>,
+    backend: Option<Arc<dyn ChatClient>>,
 }
 
 impl Client {
@@ -44,7 +46,20 @@ impl Client {
         sender: OpSender,
         receiver: mpsc::UnboundedReceiver<EventMsg>,
     ) -> Self {
-        Self { sender, receiver }
+        Self {
+            sender,
+            receiver,
+            backend: None,
+        }
+    }
+
+    pub(crate) fn with_backend(mut self, backend: Arc<dyn ChatClient>) -> Self {
+        self.backend = Some(backend);
+        self
+    }
+
+    pub(crate) fn backend(&self) -> Option<Arc<dyn ChatClient>> {
+        self.backend.clone()
     }
 
     /// Stamp and send one op, returning its id.

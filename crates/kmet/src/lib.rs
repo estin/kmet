@@ -11,8 +11,8 @@ use std::{
 
 use ante_llm::types::{ContentPart, Message, Role};
 use ante_protocol_shape::{
-    ContextWindow, Effort, Evt, Id, Op, SessionInfo, SessionRequest, ToolEnd, ToolUpdate, ToolUse,
-    TurnEndStatus, Usage,
+    ContextWindow, Effort, Evt, Id, ModelSpec, Op, SessionInfo, SessionRequest, SessionUpdate,
+    ToolEnd, ToolUpdate, ToolUse, TurnEndStatus, Usage,
 };
 use anyhow::{Context as _, Result, bail};
 use crossterm::{
@@ -31,6 +31,7 @@ mod herdr;
 pub mod session_store;
 mod settings;
 mod ui;
+mod widget;
 
 use client::Client;
 use session_store::{
@@ -39,6 +40,9 @@ use session_store::{
 use settings::Settings;
 use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
+use widget::{
+    InteractiveWidget, Picker, PickerItem, WidgetEvent, WidgetLoad, WidgetTarget, WidgetUpdate,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunState {
@@ -92,6 +96,7 @@ enum Action {
     Quit,
     Send(Box<Op>),
     OpenEditor,
+    LoadWidget(WidgetLoad),
 }
 
 impl Action {
@@ -126,6 +131,8 @@ pub(crate) struct App {
     thinking_index: Option<usize>,
     thinking_started: Option<Instant>,
     active_session: Option<Id>,
+    pub(crate) widget: Option<InteractiveWidget>,
+    available_models: Vec<ModelSpec>,
 }
 
 impl App {
@@ -169,6 +176,8 @@ impl App {
             thinking_index: None,
             thinking_started: None,
             active_session: None,
+            widget: None,
+            available_models: Vec::new(),
         };
         if let Some(error) = startup_error {
             app.push_entry(EntryKind::Error(format!("Theme configuration: {error}")));
@@ -422,6 +431,19 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Action {
+        if let Some(widget) = self.widget.as_mut() {
+            return match widget.handle_key(key) {
+                WidgetEvent::None => Action::None,
+                WidgetEvent::Cancel => {
+                    self.widget = None;
+                    Action::None
+                }
+                WidgetEvent::Select { target, item } => {
+                    self.widget = None;
+                    self.apply_widget_selection(target, &item)
+                }
+            };
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return if self.is_busy() {
                 Action::send(Op::Interrupt)
@@ -533,6 +555,7 @@ impl App {
                 Action::send(Op::StartSession(self.base_request.clone()))
             }
             "editor" | "edit" => Action::OpenEditor,
+            "model" | "models" => self.command_model(rest),
             "sessions" => {
                 self.command_sessions();
                 Action::None
@@ -552,7 +575,7 @@ impl App {
             }
             "help" => {
                 self.push_entry(EntryKind::Info(
-                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Ctrl+O expands thinking and tool output, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /sessions lists sessions. /resume <id> resumes a session. /search <query> searches sessions. /delete <id> deletes a session. /export <id> <md|json|jsonl> [path] exports a session. /quit exits."
+                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Ctrl+O expands thinking and tool output, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /model (or /models) chooses a model. /sessions lists sessions. /resume <id> resumes a session. /search <query> searches sessions. /delete <id> deletes a session. /export <id> <md|json|jsonl> [path] exports a session. /quit exits."
                         .into(),
                 ));
                 Action::None
@@ -560,6 +583,94 @@ impl App {
             other => {
                 self.push_entry(EntryKind::Info(format!("Unknown command: /{other}")));
                 Action::None
+            }
+        }
+    }
+
+    fn command_model(&mut self, rest: &str) -> Action {
+        let model_id = rest.trim();
+        if !model_id.is_empty() {
+            let context_limit = self
+                .available_models
+                .iter()
+                .find(|model| model.id == model_id)
+                .and_then(|model| model.context_limit);
+            return self.select_model(model_id, context_limit);
+        }
+        self.widget = Some(InteractiveWidget::Picker(Picker::loading(
+            WidgetTarget::Model,
+            format!("Select model ({})", self.provider_id),
+            "No models matched. Use /model <id> to set one.",
+            "Loading models...",
+        )));
+        Action::LoadWidget(WidgetLoad::Models)
+    }
+
+    fn select_model(&mut self, model_id: &str, context_limit: Option<u32>) -> Action {
+        let model_id = model_id.trim();
+        if model_id.is_empty() {
+            self.push_entry(EntryKind::Error("Model id must not be empty.".into()));
+            return Action::None;
+        }
+        if self.model_id != model_id {
+            self.model_id = model_id.to_string();
+            self.context = None;
+        }
+        self.base_request.model = Some(model_id.to_string());
+        self.push_entry(EntryKind::Info(format!("Model changed to {model_id}")));
+        Action::send(Op::UpdateSession(SessionUpdate {
+            model: Some(ModelSpec {
+                id: model_id.to_string(),
+                context_limit,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+
+    fn apply_widget_selection(&mut self, target: WidgetTarget, item: &PickerItem) -> Action {
+        match target {
+            WidgetTarget::Model => {
+                let context_limit = self
+                    .available_models
+                    .iter()
+                    .find(|model| model.id == item.value)
+                    .and_then(|model| model.context_limit);
+                self.select_model(&item.value, context_limit)
+            }
+        }
+    }
+
+    fn apply_widget_update(&mut self, update: WidgetUpdate) {
+        match update {
+            WidgetUpdate::Models(Ok(models)) => {
+                self.available_models = models;
+                let items: Vec<PickerItem> = self
+                    .available_models
+                    .iter()
+                    .map(|model| PickerItem {
+                        value: model.id.clone(),
+                        label: model.id.clone(),
+                        detail: model_detail(model),
+                        active: model.id == self.model_id,
+                    })
+                    .collect();
+                if let Some(InteractiveWidget::Picker(picker)) = self.widget.as_mut()
+                    && picker.target == WidgetTarget::Model
+                {
+                    if items.is_empty() {
+                        picker.empty_message =
+                            "No models returned by provider. Use /model <id> to set one.".into();
+                    }
+                    picker.set_items(items);
+                }
+            }
+            WidgetUpdate::Models(Err(error)) => {
+                if let Some(InteractiveWidget::Picker(picker)) = self.widget.as_mut()
+                    && picker.target == WidgetTarget::Model
+                {
+                    picker.set_error(format!("{error} (use /model <id> to set manually)"));
+                }
             }
         }
     }
@@ -833,7 +944,11 @@ impl App {
             self.provider_id.clone_from(&info.provider.id);
         }
         if !info.model.id.is_empty() {
+            if self.model_id != info.model.id {
+                self.context = None;
+            }
             self.model_id.clone_from(&info.model.id);
+            self.base_request.model = Some(info.model.id.clone());
         }
     }
 
@@ -1190,6 +1305,7 @@ async fn run_ui(
         app.restore_session(session);
     }
     let mut keys = KeyReader::spawn();
+    let (widget_tx, mut widget_rx) = tokio::sync::mpsc::unbounded_channel::<WidgetUpdate>();
     let mut herdr = herdr::Herdr::start(settings.herdr);
     let mut herdr_state = Some(herdr::State::Idle);
     herdr.report(herdr::State::Idle);
@@ -1205,6 +1321,10 @@ async fn run_ui(
         let action = tokio::select! {
             Some(message) = client.next_event() => {
                 app.on_event(message.event);
+                Action::None
+            }
+            Some(update) = widget_rx.recv() => {
+                app.apply_widget_update(update);
                 Action::None
             }
             Some(event) = keys.receiver.recv() => match event {
@@ -1244,6 +1364,9 @@ async fn run_ui(
                     Err(error) => app.push_entry(EntryKind::Error(error)),
                 }
             }
+            Action::LoadWidget(load) => {
+                spawn_widget_load(load, client, &widget_tx);
+            }
         }
 
         if app.theme().name != cursor_theme {
@@ -1265,6 +1388,67 @@ async fn run_ui(
     herdr.release();
     keys.shutdown().await;
     Ok(())
+}
+
+fn spawn_widget_load(
+    load: WidgetLoad,
+    client: &Client,
+    tx: &tokio::sync::mpsc::UnboundedSender<WidgetUpdate>,
+) {
+    match load {
+        WidgetLoad::Models => {
+            let Some(backend) = client.backend() else {
+                let _ = tx.send(WidgetUpdate::Models(Err(
+                    "Model listing is unavailable.".into()
+                )));
+                return;
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    backend.list_models(),
+                )
+                .await
+                {
+                    Ok(Ok(models)) => Ok(models),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(_) => Err("Timed out while loading models.".into()),
+                };
+                let _ = tx.send(WidgetUpdate::Models(result));
+            });
+        }
+    }
+}
+
+fn model_detail(model: &ModelSpec) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(name) = model
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != model.id)
+    {
+        parts.push(name.to_string());
+    }
+    if let Some(limit) = model.context_limit.filter(|limit| *limit > 0) {
+        parts.push(format_context_limit(limit));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+fn format_context_limit(limit: u32) -> String {
+    if limit >= 1_000_000 && limit.is_multiple_of(1_000_000) {
+        format!("{}M ctx", limit / 1_000_000)
+    } else if limit >= 1_000 {
+        format!("{}k ctx", limit / 1_000)
+    } else {
+        format!("{limit} ctx")
+    }
 }
 
 fn apply_cursor_theme(theme: &Theme) -> std::io::Result<()> {
@@ -1989,5 +2173,103 @@ mod tests {
 
         assert_eq!(app.session_name.as_deref(), Some("first task"));
         assert_eq!(app.entries.len(), 2);
+    }
+
+    #[test]
+    fn slash_model_with_argument_switches_model_directly() {
+        let mut app = test_app();
+        app.context = Some(ContextWindow {
+            used_tokens: 1000,
+            limit_tokens: 10_000,
+        });
+        app.input = "/models gpt-5.4".into();
+        app.cursor = app.input.len();
+        let action = app.submit_input();
+
+        assert_eq!(app.model_id, "gpt-5.4");
+        assert_eq!(app.base_request.model.as_deref(), Some("gpt-5.4"));
+        assert!(app.context.is_none());
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    model: Some(ModelSpec { ref id, .. }),
+                    ..
+                }) if id == "gpt-5.4"
+            )
+        ));
+    }
+
+    #[test]
+    fn slash_model_opens_interactive_picker_and_applies_selection() -> Result<()> {
+        let mut app = test_app();
+        app.model_id = "gpt-4.1".into();
+        app.input = "/model".into();
+        app.cursor = app.input.len();
+
+        let action = app.submit_input();
+        assert!(matches!(action, Action::LoadWidget(WidgetLoad::Models)));
+        assert!(app.widget.is_some());
+
+        app.apply_widget_update(WidgetUpdate::Models(Ok(vec![
+            ModelSpec {
+                id: "gpt-4.1".into(),
+                context_limit: Some(128_000),
+                ..Default::default()
+            },
+            ModelSpec {
+                id: "claude-sonnet-4".into(),
+                display_name: Some("Claude Sonnet 4".into()),
+                context_limit: Some(200_000),
+                ..Default::default()
+            },
+        ])));
+
+        let backend = ratatui::backend::TestBackend::new(90, 20);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("Select model"));
+        assert!(rendered.contains("claude-sonnet-4"));
+
+        // Filter to claude and confirm with Enter.
+        for ch in "sonnet".chars() {
+            let event = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            assert!(matches!(event, Action::None));
+        }
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.widget.is_none());
+        assert_eq!(app.model_id, "claude-sonnet-4");
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    model: Some(ModelSpec {
+                        ref id,
+                        context_limit: Some(200_000),
+                        ..
+                    }),
+                    ..
+                }) if id == "claude-sonnet-4"
+            )
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn escape_closes_interactive_widget_without_changing_model() {
+        let mut app = test_app();
+        app.model_id = "gpt-4.1".into();
+        app.input = "/model".into();
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        assert!(app.widget.is_some());
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(app.widget.is_none());
+        assert_eq!(app.model_id, "gpt-4.1");
     }
 }

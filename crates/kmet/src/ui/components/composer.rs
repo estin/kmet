@@ -106,7 +106,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
         .x
         .saturating_add(cursor_col)
         .min(inner.right().saturating_sub(1));
-    if cursor_y < inner.bottom() {
+    if app.widget.is_none() && cursor_y < inner.bottom() {
         frame.set_cursor_position((cursor_x, cursor_y));
     }
 }

@@ -98,6 +98,7 @@ access and environment, not in a sandbox.
 - `PgUp` / `PgDn`: scroll the conversation
 - `/editor`: edit the draft prompt
 - `/clear`: start a fresh conversation
+- `/model` (or `/models`): choose a model interactively, or `/model <id>` to set it directly
 - `/sessions`: list saved sessions for this directory
 - `/resume <id>`: resume a saved session
 - `/search <query>`: search session content

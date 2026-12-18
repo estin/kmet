@@ -5,6 +5,7 @@ use std::time::Duration;
 use ratatui::{Frame, widgets::Block};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::widget::InteractiveWidget;
 use crate::{App, EntryKind};
 
 pub(crate) mod components;
@@ -22,9 +23,22 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Block::default().style(styles.background()), frame.area());
 
     let input_lines = to_u16(app.input.split('\n').count());
-    let regions = layout::split(frame.area(), input_lines);
+    let max_widget_height = frame.area().height / 2;
+    let widget_height = app
+        .widget
+        .as_ref()
+        .map_or(0, |widget| widget.desired_height(max_widget_height));
+    let regions = layout::split(frame.area(), input_lines, widget_height);
     draw_conversation(frame, regions.conversation, app, styles);
     components::composer::draw(frame, regions.composer, app, styles);
+    if let (Some(area), Some(widget)) = (regions.widget, app.widget.as_mut()) {
+        let symbols = &app.symbols;
+        match widget {
+            InteractiveWidget::Picker(picker) => {
+                components::picker::draw(frame, area, picker, styles, symbols);
+            }
+        }
+    }
     components::status_line::draw(frame, regions.status, app, styles);
 }
 

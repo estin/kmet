@@ -24,8 +24,8 @@ use ante_llm::{
     },
 };
 use ante_protocol_shape::{
-    ContextWindow, EventMsg, Evt, Id, Op, OpMsg, SessionInfo, SessionRequest, ToolEnd,
-    ToolEndStatus, TurnEndStatus, event_msg,
+    ContextWindow, EventMsg, Evt, Id, Op, OpMsg, SessionInfo, SessionRequest, SessionUpdate,
+    ToolEnd, ToolEndStatus, TurnEndStatus, event_msg,
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
@@ -68,15 +68,15 @@ fn api_key(settings: &Settings, env_name: &str, provider_id: &str) -> Result<Str
         .with_context(|| format!("Set {env_name} or KMET__API_KEY for provider {provider_id}."))
 }
 
-fn provider(id: &str, settings: &Settings) -> Result<Box<dyn ChatClient>> {
+fn provider(id: &str, settings: &Settings) -> Result<Arc<dyn ChatClient>> {
     Ok(match id {
-        "openai" => Box::new(OpenAi::from_key(api_key(settings, "OPENAI_API_KEY", id)?)),
-        "anthropic" => Box::new(Anthropic::from_key(api_key(
+        "openai" => Arc::new(OpenAi::from_key(api_key(settings, "OPENAI_API_KEY", id)?)),
+        "anthropic" => Arc::new(Anthropic::from_key(api_key(
             settings,
             "ANTHROPIC_API_KEY",
             id,
         )?)),
-        "gemini" => Box::new(Gemini::from_key(api_key(settings, "GEMINI_API_KEY", id)?)),
+        "gemini" => Arc::new(Gemini::from_key(api_key(settings, "GEMINI_API_KEY", id)?)),
         "openai-compatible" => {
             let url = settings
                 .base_url
@@ -93,7 +93,7 @@ fn provider(id: &str, settings: &Settings) -> Result<Box<dyn ChatClient>> {
                 Some(key) => AuthedClient::static_key(http, Placement::Bearer, key),
                 None => AuthedClient::unauthenticated(http),
             };
-            Box::new(OpenAiCompatible::new(Transport::new(url, auth)))
+            Arc::new(OpenAiCompatible::new(Transport::new(url, auth)))
         }
         _ => bail!(
             "Unknown FreeHand provider: {id}. Choose openai, anthropic, gemini, or openai-compatible."
@@ -113,11 +113,12 @@ pub fn start(
         _ => settings.model_id()?,
     };
     let backend = provider(id, settings)?;
+    let default_context_limit = Some(settings.context_limit).filter(|limit| *limit > 0);
     let mut info = SessionInfo::default();
     info.provider.id = id.into();
     info.model.id = model;
     info.model.effort = request.effort;
-    info.model.context_limit = Some(settings.context_limit).filter(|limit| *limit > 0);
+    info.model.context_limit = default_context_limit;
     info.cwd = request
         .cwd
         .clone()
@@ -135,14 +136,23 @@ pub fn start(
     let (sender, ops) = mpsc::channel::<OpMsg>(16);
     let (events, receiver) = mpsc::unbounded_channel();
     tokio::spawn(serve_session(
-        backend, info, transcript, agent, events, ops, store,
+        Arc::clone(&backend),
+        info,
+        default_context_limit,
+        transcript,
+        agent,
+        events,
+        ops,
+        store,
     ));
-    Ok(Client::from_parts(OpSender::new(sender), receiver))
+    Ok(Client::from_parts(OpSender::new(sender), receiver).with_backend(backend))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_session(
-    backend: Box<dyn ChatClient>,
+    backend: Arc<dyn ChatClient>,
     mut info: SessionInfo,
+    default_context_limit: Option<u32>,
     transcript: Transcript,
     agent: AgentSettings,
     events: Events,
@@ -158,6 +168,17 @@ async fn serve_session(
             Op::StartSession(_) => {
                 start_session(&mut info, &transcript, &events, id);
                 session_persisted = false;
+            }
+            Op::UpdateSession(update) => {
+                update_session(
+                    update,
+                    backend.as_ref(),
+                    default_context_limit,
+                    &mut info,
+                    &events,
+                    id,
+                )
+                .await;
             }
             Op::ResumeSession { session_id, .. } => {
                 session_persisted = resume_session(
@@ -178,60 +199,17 @@ async fn serve_session(
                     &events,
                     id,
                 );
-                emit(&events, id, Evt::TurnStart { turn_id: id });
                 let context = TurnContext {
                     client: backend.as_ref(),
                     info: &info,
                     transcript: &transcript,
                     settings: &agent,
                     events: &events,
-                    store: if session_persisted {
-                        store.as_deref()
-                    } else {
-                        None
-                    },
+                    store: session_persisted.then_some(store.as_deref()).flatten(),
                 };
-                let turn = run_turn(&context, text, id);
-                tokio::pin!(turn);
-                let (status, steps) = loop {
-                    tokio::select! {
-                        result = &mut turn => break match result {
-                            Ok(steps) => (TurnEndStatus::Completed, steps),
-                            Err(error) => {
-                                (TurnEndStatus::Error(format!("{error:#}").into()), 0)
-                            }
-                        },
-                        msg = ops.recv() => match msg.map(|msg| msg.op) {
-                            Some(Op::Interrupt) => {
-                                if let Err(error) = transcript.restore() {
-                                    emit(
-                                        &events,
-                                        id,
-                                        Evt::Error(
-                                            format!("Failed to restore transcript: {error}").into(),
-                                        ),
-                                    );
-                                }
-                                break (TurnEndStatus::Interrupted { reason: None }, 0);
-                            }
-                            Some(Op::Shutdown) | None => break 'session,
-                            _ => emit(
-                                &events,
-                                id,
-                                Evt::Info("Wait for the running turn.".into()),
-                            ),
-                        }
-                    }
-                };
-                emit(
-                    &events,
-                    id,
-                    Evt::TurnEnd {
-                        turn_id: id,
-                        status,
-                        steps,
-                    },
-                );
+                if !handle_user_turn(&context, text, id, &mut ops).await {
+                    break 'session;
+                }
             }
             Op::Shutdown => break,
             Op::Interrupt => (),
@@ -243,6 +221,53 @@ async fn serve_session(
         }
     }
     let _ = events.send(event_msg(Evt::Goodbye, None));
+}
+
+async fn handle_user_turn(
+    context: &TurnContext<'_>,
+    text: String,
+    id: Id,
+    ops: &mut mpsc::Receiver<OpMsg>,
+) -> bool {
+    emit(context.events, id, Evt::TurnStart { turn_id: id });
+    let turn = run_turn(context, text, id);
+    tokio::pin!(turn);
+    let (status, steps) = loop {
+        tokio::select! {
+            result = &mut turn => break match result {
+                Ok(steps) => (TurnEndStatus::Completed, steps),
+                Err(error) => (TurnEndStatus::Error(format!("{error:#}").into()), 0),
+            },
+            msg = ops.recv() => match msg.map(|msg| msg.op) {
+                Some(Op::Interrupt) => {
+                    if let Err(error) = context.transcript.restore() {
+                        emit(
+                            context.events,
+                            id,
+                            Evt::Error(format!("Failed to restore transcript: {error}").into()),
+                        );
+                    }
+                    break (TurnEndStatus::Interrupted { reason: None }, 0);
+                }
+                Some(Op::Shutdown) | None => return false,
+                _ => emit(
+                    context.events,
+                    id,
+                    Evt::Info("Wait for the running turn.".into()),
+                ),
+            }
+        }
+    };
+    emit(
+        context.events,
+        id,
+        Evt::TurnEnd {
+            turn_id: id,
+            status,
+            steps,
+        },
+    );
+    true
 }
 
 fn prepare_user_turn(
@@ -280,6 +305,36 @@ fn prepare_user_turn(
             }
             info.title = Some(title);
         }
+    }
+}
+
+async fn update_session(
+    update: SessionUpdate,
+    backend: &dyn ChatClient,
+    default_context_limit: Option<u32>,
+    info: &mut SessionInfo,
+    events: &Events,
+    id: Id,
+) {
+    let mut changed = false;
+    if let Some(model) = update.model {
+        let new_id = model.id.trim();
+        if new_id.is_empty() {
+            emit(events, id, Evt::Error("Model id must not be empty.".into()));
+            return;
+        }
+        info.model.id = new_id.to_string();
+        if model.effort.is_some() {
+            info.model.effort = model.effort;
+        }
+        info.model.context_limit = match model.context_limit.filter(|limit| *limit > 0) {
+            Some(limit) => Some(limit),
+            None => resolve_context_limit(backend, &info.model.id, default_context_limit).await,
+        };
+        changed = true;
+    }
+    if changed {
+        emit(events, id, Evt::SessionUpdated(Box::new(info.clone())));
     }
 }
 
@@ -1143,5 +1198,45 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].content.as_text(), "keep me");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_session_switches_model_and_emits_session_updated() {
+        let client = FakeModel {
+            command: String::new(),
+            requests: Mutex::default(),
+        };
+        let mut info = SessionInfo::default();
+        info.model.id = "old-model".into();
+        info.model.context_limit = Some(128_000);
+        let (events, mut rx) = mpsc::unbounded_channel();
+
+        update_session(
+            SessionUpdate {
+                model: Some(ante_protocol_shape::ModelSpec {
+                    id: "new-model".into(),
+                    context_limit: Some(256_000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &client,
+            Some(200_000),
+            &mut info,
+            &events,
+            Id::op(),
+        )
+        .await;
+
+        assert_eq!(info.model.id, "new-model");
+        assert_eq!(info.model.context_limit, Some(256_000));
+        let received = rx.try_recv();
+        assert!(matches!(
+            received,
+            Ok(EventMsg {
+                event: Evt::SessionUpdated(updated),
+                ..
+            }) if updated.model.id == "new-model" && updated.model.context_limit == Some(256_000)
+        ));
     }
 }

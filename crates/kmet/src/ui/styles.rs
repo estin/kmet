@@ -120,4 +120,11 @@ impl Styles {
     pub(crate) fn status_text(self) -> Style {
         Style::new().fg(self.palette.secondary)
     }
+
+    pub(crate) fn picker_selected(self) -> Style {
+        Style::new()
+            .fg(self.palette.accent)
+            .bg(self.palette.prompt_background)
+            .add_modifier(Modifier::BOLD)
+    }
 }
