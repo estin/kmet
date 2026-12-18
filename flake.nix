@@ -1,12 +1,20 @@
 {
-  description = "kmet: terminal interface mockup for a loyal worker";
+  description = "kmet: terminal interface for a loyal worker";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -14,25 +22,42 @@
         "x86_64-darwin"
         "aarch64-darwin"
       ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      forAllSystems =
+        f:
+        nixpkgs.lib.genAttrs systems (
+          system:
+          f (
+            import nixpkgs {
+              inherit system;
+              overlays = [ (import rust-overlay) ];
+            }
+          )
+        );
     in
     {
-      # Every tool the justfile recipes call. CI runs `nix develop -c just ci`.
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          packages = with pkgs; [
-            cargo
-            rustc
-            clippy
-            rustfmt
-            cargo-nextest
-            git
-            gnused
-            jq
-            just
-          ];
-          RUST_SRC_PATH = pkgs.rustPlatform.rustLibSrc;
-        };
-      });
+      # Rust toolchain from rust-toolchain.toml plus dev/CI tools.
+      devShells = forAllSystems (
+        pkgs:
+        let
+          toolchain = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
+          rustToolchain = pkgs.rust-bin.fromRustupToolchain (
+            toolchain
+            // {
+              components = pkgs.lib.unique ((toolchain.components or [ ]) ++ [ "rust-src" ]);
+            }
+          );
+        in
+        {
+          default = pkgs.mkShell {
+            packages = [
+              rustToolchain
+              pkgs.cargo-nextest
+              pkgs.git
+              pkgs.just
+            ];
+            RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+          };
+        }
+      );
     };
 }
