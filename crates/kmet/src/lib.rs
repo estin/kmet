@@ -3095,7 +3095,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_execution_collapses_one_to_one_and_expands_individually() -> Result<()> {
+    fn tool_execution_uses_tree_preview_and_expands_individually() -> Result<()> {
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend)?;
         let mut app = test_app();
@@ -3116,7 +3116,7 @@ mod tests {
         app.push_entry(EntryKind::Tool(ToolEntry {
             id: "t2".into(),
             name: "Bash".into(),
-            command: "echo second".into(),
+            command: "echo first\necho second".into(),
             output: "second output".into(),
             status: ToolStatus::Completed,
             duration: Some(Duration::from_millis(1200)),
@@ -3126,13 +3126,16 @@ mod tests {
 
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let collapsed = buffer_text(terminal.backend().buffer());
-        assert!(
-            collapsed.contains("● Bash: cd /tmp && echo hi · 58.4s · … 10 lines (ctrl+o expand)")
-        );
-        assert!(collapsed.contains("● Bash: echo second · 1.2s · … 1 line (ctrl+o expand)"));
-        assert!(!collapsed.contains("└─ $ cd /tmp && echo hi"));
-        assert!(!collapsed.contains("line 0"));
-        assert!(!collapsed.contains("second output"));
+        assert!(collapsed.contains("● Bash: cd /tmp && echo hi · 58.4s"));
+        assert!(collapsed.contains("  └─ $ cd /tmp && echo hi"));
+        assert!(collapsed.contains("  └─ line 0"));
+        assert!(collapsed.contains("     line 1"));
+        assert!(collapsed.contains("… +6 lines · ctrl+o for full"));
+        assert!(!collapsed.contains("line 9"));
+        assert!(collapsed.contains("● Bash: echo first · 1.2s"));
+        assert!(collapsed.contains("  └─ $ echo first …"));
+        assert!(!collapsed.contains("echo second"));
+        assert!(collapsed.contains("  └─ second output"));
 
         // Click on the first tool call to expand only it.
         let &(_, first_top, _) = app
@@ -3148,17 +3151,19 @@ mod tests {
         });
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let one_expanded = buffer_text(terminal.backend().buffer());
-        assert!(one_expanded.contains("└─ $ cd /tmp && echo hi"));
         assert!(one_expanded.contains("line 9"));
-        assert!(!one_expanded.contains("second output"));
+        assert!(one_expanded.contains("ctrl+o collapse"));
+        assert!(!one_expanded.contains("echo second"));
+        assert!(one_expanded.contains("  └─ $ echo first …"));
 
         // Global Ctrl+O expands all and resets per-tool overrides.
         let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let all_expanded = buffer_text(terminal.backend().buffer());
         assert!(all_expanded.contains("line 9"));
+        assert!(all_expanded.contains("  └─ $ echo first"));
+        assert!(all_expanded.contains("     echo second"));
         assert!(all_expanded.contains("second output"));
-        assert!(all_expanded.contains("(ctrl+o collapse)"));
         Ok(())
     }
 
