@@ -33,19 +33,58 @@
             }
           )
         );
+      # Rust toolchain from rust-toolchain.toml.
+      mkToolchain =
+        pkgs:
+        let
+          toolchain = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
+        in
+        pkgs.rust-bin.fromRustupToolchain (
+          toolchain
+          // {
+            components = pkgs.lib.unique ((toolchain.components or [ ]) ++ [ "rust-src" ]);
+          }
+        );
+      packageVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
     in
     {
+      packages = forAllSystems (
+        pkgs:
+        let
+          rustToolchain = mkToolchain pkgs;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = rustToolchain;
+            rustc = rustToolchain;
+          };
+          kmet = rustPlatform.buildRustPackage {
+            pname = "kmet";
+            version = packageVersion;
+            src = ./.;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+            };
+            # nixpkgs's cargo setup hook makes aws-lc-sys link the
+            # system AWS-LC library instead of building its own copy.
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.aws-lc ];
+            meta = with pkgs.lib; {
+              description = "Kmet: terminal interface for a loyal worker";
+              homepage = "https://github.com/estin/kmet";
+              mainProgram = "kmet";
+            };
+          };
+        in
+        {
+          default = kmet;
+          inherit kmet;
+        }
+      );
+
       # Rust toolchain from rust-toolchain.toml plus dev/CI tools.
       devShells = forAllSystems (
         pkgs:
         let
-          toolchain = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
-          rustToolchain = pkgs.rust-bin.fromRustupToolchain (
-            toolchain
-            // {
-              components = pkgs.lib.unique ((toolchain.components or [ ]) ++ [ "rust-src" ]);
-            }
-          );
+          rustToolchain = mkToolchain pkgs;
         in
         {
           default = pkgs.mkShell {
