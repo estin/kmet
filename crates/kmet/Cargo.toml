@@ -12,14 +12,18 @@ name = "kmet"
 path = "src/main.rs"
 
 [dependencies]
+aho-corasick.workspace = true
 ante-exec.workspace = true
 ante-llm.workspace = true
 ante-protocol-shape.workspace = true
 anyhow.workspace = true
 bonfig.workspace = true
+chrono.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
+regex.workspace = true
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

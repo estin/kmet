@@ -49,6 +49,25 @@ When Kmet runs inside a Herdr pane (`HERDR_ENV=1`), it reports idle and
 working state to Herdr and releases the pane on exit. This is enabled by
 default; set `herdr = false` in the config or `KMET__HERDR=false` to disable it.
 
+## Sessions
+
+Kmet saves conversations as JSONL files under `~/.local/share/kmet/sessions`
+(or `$XDG_DATA_HOME/kmet/sessions`), in UTC date directories. FreeHand keeps
+its editable temporary transcript, and each step is persisted as an append or
+a full replacement after a model edit.
+
+```toml
+[sessions]
+enabled = true
+# dir = "/custom/path/to/sessions"
+# max_sessions = 200
+```
+
+Disable persistence with `sessions.enabled = false`, `--no-sessions`, or
+`KMET__SESSIONS__ENABLED=false`. Start with another session using
+`kmet --resume <id>` or resume the latest session for the current directory
+with `kmet --continue`.
+
 Themes use semantic color names. Pick a built-in preset and optionally override
 colors with `#RRGGBB` values or terminal color names:
 
@@ -76,6 +95,11 @@ access and environment, not in a sandbox.
 - `PgUp` / `PgDn`: scroll the conversation
 - `/editor`: edit the draft prompt
 - `/clear`: start a fresh conversation
+- `/sessions`: list saved sessions for this directory
+- `/resume <id>`: resume a saved session
+- `/search <query>`: search session content
+- `/delete <id>`: delete a saved session
+- `/export <id> <md|json|jsonl> [path]`: export a session
 - `/help`: show commands
 - `/quit`: exit
 

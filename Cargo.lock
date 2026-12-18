@@ -1260,16 +1260,20 @@ dependencies = [
 name = "kmet"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "ante-exec",
  "ante-llm",
  "ante-protocol-shape",
  "anyhow",
  "async-trait",
  "bonfig",
+ "chrono",
  "crossterm",
  "futures-util",
  "ratatui",
+ "regex",
  "reqwest",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

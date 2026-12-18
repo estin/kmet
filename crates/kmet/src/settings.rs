@@ -1,6 +1,8 @@
 //! Kmet settings, loaded in layers by `bonfig`: defaults, the user config
 //! file, then `KMET__*` environment variables.
 
+use std::path::PathBuf;
+
 use ante_protocol_shape::Effort;
 use anyhow::{Result, bail};
 use bonfig::{Loader, Secret};
@@ -58,9 +60,26 @@ pub struct Settings {
     /// Report agent state to Herdr when running inside a Herdr pane.
     #[builder(default = true)]
     pub herdr: bool,
+    /// Persistent session storage settings.
+    #[builder(default)]
+    pub sessions: SessionsSettings,
     /// Theme preset and optional custom color overrides.
     #[builder(default)]
     pub theme: ThemeSettings,
+}
+
+/// Persistent session store settings.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct SessionsSettings {
+    /// Persist conversations to the session store.
+    #[builder(default = true)]
+    pub enabled: bool,
+    /// Override the session storage directory.
+    pub dir: Option<PathBuf>,
+    /// Optional maximum number of session files to keep.
+    pub max_sessions: Option<usize>,
 }
 
 /// Theme selection and optional custom semantic colors.
@@ -149,6 +168,25 @@ mod tests {
         assert!(Settings::default().herdr);
         let settings = Settings::from_toml("model = \"m\"\nherdr = false")?;
         assert!(!settings.herdr);
+        Ok(())
+    }
+
+    #[test]
+    fn sessions_defaults_and_toml_overrides() -> bonfig::Result<()> {
+        let defaults = Settings::default();
+        assert!(defaults.sessions.enabled);
+        assert!(defaults.sessions.dir.is_none());
+        assert!(defaults.sessions.max_sessions.is_none());
+
+        let settings = Settings::from_toml(
+            "model = \"m\"\n[sessions]\nenabled = false\ndir = \"/tmp/kmet-sessions\"\nmax_sessions = 25",
+        )?;
+        assert!(!settings.sessions.enabled);
+        assert_eq!(
+            settings.sessions.dir.as_deref(),
+            Some(std::path::Path::new("/tmp/kmet-sessions"))
+        );
+        assert_eq!(settings.sessions.max_sessions, Some(25));
         Ok(())
     }
 

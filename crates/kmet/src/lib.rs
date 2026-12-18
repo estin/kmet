@@ -1,4 +1,6 @@
 use std::{
+    collections::HashMap,
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -7,11 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ante_llm::types::{ContentPart, Message, Role};
 use ante_protocol_shape::{
-    ContextWindow, Effort, Evt, Op, SessionInfo, SessionRequest, ToolEnd, ToolUpdate, ToolUse,
+    ContextWindow, Effort, Evt, Id, Op, SessionInfo, SessionRequest, ToolEnd, ToolUpdate, ToolUse,
     TurnEndStatus, Usage,
 };
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use crossterm::{
     cursor::{MoveTo, SetCursorStyle},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -25,10 +28,14 @@ mod client;
 mod editor;
 mod freehand;
 mod herdr;
+pub mod session_store;
 mod settings;
 mod ui;
 
 use client::Client;
+use session_store::{
+    ExportFormat, ListFilter, LoadedSession, SearchQuery, SessionStore, SessionStoreConfig,
+};
 use settings::Settings;
 use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
@@ -95,6 +102,8 @@ impl Action {
 
 pub(crate) struct App {
     base_request: SessionRequest,
+    project_path: PathBuf,
+    store: Option<Arc<SessionStore>>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) session_name: Option<String>,
     pub(crate) provider_id: String,
@@ -116,6 +125,7 @@ pub(crate) struct App {
     theme_index: usize,
     thinking_index: Option<usize>,
     thinking_started: Option<Instant>,
+    active_session: Option<Id>,
 }
 
 impl App {
@@ -135,6 +145,8 @@ impl App {
         };
         let mut app = Self {
             base_request,
+            project_path: project_path.to_path_buf(),
+            store: None,
             entries: Vec::new(),
             session_name: None,
             provider_id: settings.provider.clone(),
@@ -156,11 +168,41 @@ impl App {
             theme_index: 0,
             thinking_index: None,
             thinking_started: None,
+            active_session: None,
         };
         if let Some(error) = startup_error {
             app.push_entry(EntryKind::Error(format!("Theme configuration: {error}")));
         }
         app
+    }
+
+    fn with_store(mut self, store: Option<Arc<SessionStore>>) -> Self {
+        self.store = store;
+        self
+    }
+
+    fn restore_session(&mut self, session: &LoadedSession) {
+        self.active_session = Some(session.meta.id);
+        self.session_name = session.title.clone().or_else(|| {
+            session.messages.iter().find_map(|message| {
+                if message.role != Role::User {
+                    return None;
+                }
+                let text = message.content.as_text();
+                let first = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+                Some(first.to_string())
+            })
+        });
+        self.entries = entries_from_messages(&session.messages);
+        self.context = None;
+        self.usage = None;
+        self.state = RunState::Idle;
+        self.streaming = false;
+        self.scroll = 0;
+        self.follow_tail = true;
+        self.max_scroll = 0;
+        self.thinking_index = None;
+        self.thinking_started = None;
     }
 
     pub(crate) fn theme(&self) -> &Theme {
@@ -472,6 +514,7 @@ impl App {
     fn handle_slash_command(&mut self, slash: &str) -> Action {
         let mut parts = slash.splitn(2, char::is_whitespace);
         let name = parts.next().unwrap_or_default().trim();
+        let rest = parts.next().unwrap_or_default().trim();
         match name {
             "quit" | "exit" => Action::Quit,
             "clear" | "new" => {
@@ -486,12 +529,30 @@ impl App {
                 self.max_scroll = 0;
                 self.thinking_index = None;
                 self.thinking_started = None;
+                self.active_session = None;
                 Action::send(Op::StartSession(self.base_request.clone()))
             }
             "editor" | "edit" => Action::OpenEditor,
+            "sessions" => {
+                self.command_sessions();
+                Action::None
+            }
+            "resume" => self.command_resume(rest),
+            "search" => {
+                self.command_search(rest);
+                Action::None
+            }
+            "delete" => {
+                self.command_delete(rest);
+                Action::None
+            }
+            "export" => {
+                self.command_export(rest);
+                Action::None
+            }
             "help" => {
                 self.push_entry(EntryKind::Info(
-                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Ctrl+O expands thinking and tool output, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /quit exits."
+                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Ctrl+O expands thinking and tool output, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /sessions lists sessions. /resume <id> resumes a session. /search <query> searches sessions. /delete <id> deletes a session. /export <id> <md|json|jsonl> [path] exports a session. /quit exits."
                         .into(),
                 ));
                 Action::None
@@ -500,6 +561,164 @@ impl App {
                 self.push_entry(EntryKind::Info(format!("Unknown command: /{other}")));
                 Action::None
             }
+        }
+    }
+
+    fn command_sessions(&mut self) {
+        let Some(store) = &self.store else {
+            self.push_entry(EntryKind::Error("Session store is disabled.".into()));
+            return;
+        };
+        match store.list_sessions(&ListFilter {
+            cwd: Some(self.project_path.clone()),
+        }) {
+            Ok(sessions) if sessions.is_empty() => {
+                self.push_entry(EntryKind::Info("No sessions for this directory.".into()));
+            }
+            Ok(sessions) => {
+                let lines: Vec<String> = sessions
+                    .iter()
+                    .map(|session| {
+                        let title = session.title.as_deref().unwrap_or("(untitled)");
+                        format!("{} · {title}", session.id)
+                    })
+                    .collect();
+                self.push_entry(EntryKind::Info(lines.join("\n")));
+            }
+            Err(error) => self.push_entry(EntryKind::Error(error.to_string())),
+        }
+    }
+
+    fn command_resume(&mut self, rest: &str) -> Action {
+        let Some(store) = &self.store else {
+            self.push_entry(EntryKind::Error("Session store is disabled.".into()));
+            return Action::None;
+        };
+        let id = match rest.parse::<Id>() {
+            Ok(id) => id,
+            Err(error) => {
+                self.push_entry(EntryKind::Error(format!("Invalid session id: {error}")));
+                return Action::None;
+            }
+        };
+        match store.load_transcript(&id) {
+            Ok(session) => {
+                self.restore_session(&session);
+                Action::send(resume_op(&self.base_request, id))
+            }
+            Err(error) => {
+                self.push_entry(EntryKind::Error(error.to_string()));
+                Action::None
+            }
+        }
+    }
+
+    fn command_search(&mut self, rest: &str) {
+        let Some(store) = &self.store else {
+            self.push_entry(EntryKind::Error("Session store is disabled.".into()));
+            return;
+        };
+        let query = SearchQuery {
+            pattern: rest.to_string(),
+            cwd: Some(self.project_path.clone()),
+            ..SearchQuery::default()
+        };
+        match store.search(&query) {
+            Ok(hits) if hits.is_empty() => {
+                self.push_entry(EntryKind::Info("No sessions matched.".into()));
+            }
+            Ok(hits) => {
+                let lines: Vec<String> = hits
+                    .iter()
+                    .map(|hit| {
+                        let title = hit.summary.title.as_deref().unwrap_or("(untitled)");
+                        format!("{} · {title} · {}", hit.summary.id, hit.snippet)
+                    })
+                    .collect();
+                self.push_entry(EntryKind::Info(lines.join("\n")));
+            }
+            Err(error) => self.push_entry(EntryKind::Error(error.to_string())),
+        }
+    }
+
+    fn command_delete(&mut self, rest: &str) {
+        let Some(store) = &self.store else {
+            self.push_entry(EntryKind::Error("Session store is disabled.".into()));
+            return;
+        };
+        let id = match rest.parse::<Id>() {
+            Ok(id) => id,
+            Err(error) => {
+                self.push_entry(EntryKind::Error(format!("Invalid session id: {error}")));
+                return;
+            }
+        };
+        if self.active_session == Some(id) {
+            self.push_entry(EntryKind::Error(
+                "Cannot delete the active session. Use /clear first.".into(),
+            ));
+            return;
+        }
+        match store.delete(&id) {
+            Ok(()) => self.push_entry(EntryKind::Info(format!("Deleted session {id}"))),
+            Err(error) => self.push_entry(EntryKind::Error(error.to_string())),
+        }
+    }
+
+    fn command_export(&mut self, rest: &str) {
+        let Some(store) = &self.store else {
+            self.push_entry(EntryKind::Error("Session store is disabled.".into()));
+            return;
+        };
+        let rest = rest.trim();
+        let Some((id_raw, after_id)) = rest.split_once(char::is_whitespace) else {
+            self.push_entry(EntryKind::Error(
+                "Use /export <id> <md|json|jsonl> [path]".into(),
+            ));
+            return;
+        };
+        let after_id = after_id.trim_start();
+        let (format_raw, path) = match after_id.split_once(char::is_whitespace) {
+            Some((format_raw, path)) => (
+                format_raw,
+                Some(path.trim_start()).filter(|path| !path.is_empty()),
+            ),
+            None => (after_id, None),
+        };
+        if format_raw.is_empty() {
+            self.push_entry(EntryKind::Error(
+                "Use /export <id> <md|json|jsonl> [path]".into(),
+            ));
+            return;
+        }
+        let id = match id_raw.parse::<Id>() {
+            Ok(id) => id,
+            Err(error) => {
+                self.push_entry(EntryKind::Error(format!("Invalid session id: {error}")));
+                return;
+            }
+        };
+        let format = match format_raw {
+            "md" | "markdown" => ExportFormat::Markdown,
+            "json" => ExportFormat::Json,
+            "jsonl" => ExportFormat::Jsonl,
+            other => {
+                self.push_entry(EntryKind::Error(format!("Unknown export format: {other}")));
+                return;
+            }
+        };
+        let mut output = Vec::new();
+        if let Err(error) = store.export(&id, format, &mut output) {
+            self.push_entry(EntryKind::Error(error.to_string()));
+            return;
+        }
+        if let Some(path) = path {
+            match fs::write(path, &output) {
+                Ok(()) => self.push_entry(EntryKind::Info(format!("Exported {id} to {path}"))),
+                Err(error) => self.push_entry(EntryKind::Error(format!("Export failed: {error}"))),
+            }
+        } else {
+            self.push_entry(EntryKind::Info(String::from_utf8_lossy(&output).into()));
         }
     }
 
@@ -607,6 +826,9 @@ impl App {
     }
 
     fn apply_session_info(&mut self, info: &SessionInfo) {
+        if info.session_id != Id::default() {
+            self.active_session = Some(info.session_id);
+        }
         if !info.provider.id.is_empty() {
             self.provider_id.clone_from(&info.provider.id);
         }
@@ -735,6 +957,143 @@ impl KeyReader {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Cli {
+    resume: Option<String>,
+    continue_latest: bool,
+    no_sessions: bool,
+}
+
+fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
+    let mut cli = Cli::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--no-sessions" => cli.no_sessions = true,
+            "--continue" => cli.continue_latest = true,
+            "--resume" => {
+                let Some(id) = args.next() else {
+                    bail!("--resume needs a session id");
+                };
+                cli.resume = Some(id);
+            }
+            other => bail!("Unknown argument: {other}"),
+        }
+    }
+    if cli.resume.is_some() && cli.continue_latest {
+        bail!("--resume and --continue cannot be combined");
+    }
+    Ok(cli)
+}
+
+fn resume_op(base: &SessionRequest, session_id: Id) -> Op {
+    Op::ResumeSession {
+        session_id,
+        unattended: false,
+        terminal: true,
+        tools: base.tools.clone(),
+        include_tools: None,
+        exclude_tools: None,
+        credential: None,
+        permission_mode: None,
+        max_steps_per_turn: base.max_steps_per_turn,
+    }
+}
+
+fn entries_from_messages(messages: &[Message]) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut tool_indices: HashMap<String, usize> = HashMap::new();
+    let mut pending_text = String::new();
+    for message in messages {
+        match message.role {
+            Role::User => {
+                for part in message.content.as_parts().iter() {
+                    match part {
+                        ContentPart::Text(text) if !text.trim().is_empty() => {
+                            entries.push(Entry {
+                                kind: EntryKind::User(text.clone()),
+                            });
+                        }
+                        ContentPart::ToolResult(result) => {
+                            let output = result.content.as_text();
+                            let status = if result.is_error {
+                                ToolStatus::Failed
+                            } else {
+                                ToolStatus::Completed
+                            };
+                            if let Some(&index) = tool_indices.get(&result.tool_use_id)
+                                && let EntryKind::Tool(tool) = &mut entries[index].kind
+                            {
+                                tool.output = output;
+                                tool.status = status;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Role::Model => {
+                pending_text.clear();
+                for part in message.content.as_parts().iter() {
+                    match part {
+                        ContentPart::Thinking { text, .. } if !text.trim().is_empty() => {
+                            flush_assistant_text(&mut entries, &mut pending_text);
+                            entries.push(Entry {
+                                kind: EntryKind::Thinking {
+                                    text: text.clone(),
+                                    duration: None,
+                                },
+                            });
+                        }
+                        ContentPart::Text(text) => {
+                            if !pending_text.is_empty() {
+                                pending_text.push('\n');
+                            }
+                            pending_text.push_str(text);
+                        }
+                        ContentPart::ToolUse(call) => {
+                            flush_assistant_text(&mut entries, &mut pending_text);
+                            let command = call
+                                .args
+                                .get("command")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let index = entries.len();
+                            entries.push(Entry {
+                                kind: EntryKind::Tool(ToolEntry {
+                                    id: call.id.clone(),
+                                    name: call.name.clone(),
+                                    command,
+                                    output: String::new(),
+                                    status: ToolStatus::Completed,
+                                    duration: None,
+                                    started: None,
+                                }),
+                            });
+                            tool_indices.insert(call.id.clone(), index);
+                        }
+                        _ => {}
+                    }
+                }
+                flush_assistant_text(&mut entries, &mut pending_text);
+            }
+            _ => {}
+        }
+    }
+    entries
+}
+
+fn flush_assistant_text(entries: &mut Vec<Entry>, pending: &mut String) {
+    if pending.trim().is_empty() {
+        pending.clear();
+        return;
+    }
+    entries.push(Entry {
+        kind: EntryKind::Assistant(std::mem::take(pending)),
+    });
+}
+
 fn session_request(
     settings: &Settings,
     cwd: &Path,
@@ -756,16 +1115,61 @@ fn session_request(
 
 /// Run the Kmet TUI with the `FreeHand` agent loop.
 pub async fn run() -> Result<()> {
+    let cli = parse_cli(std::env::args().skip(1))?;
     let settings = Settings::load().context("load settings")?;
     let project_path = std::env::current_dir().context("read current directory")?;
     let model = settings.model_id()?;
     let effort = settings.effort_level()?;
     let request = session_request(&settings, &project_path, model, effort);
-    let mut client = freehand::start(&request, &settings)?;
-    client.send(Op::StartSession(request.clone())).await?;
+    let store = if settings.sessions.enabled && !cli.no_sessions {
+        Some(Arc::new(SessionStore::open(
+            SessionStoreConfig::from_settings(&settings),
+        )?))
+    } else {
+        None
+    };
+    let mut client = freehand::start(&request, &settings, store.clone())?;
+    let resume_id = if let Some(raw) = &cli.resume {
+        if store.is_none() {
+            bail!("--resume needs the session store; remove --no-sessions");
+        }
+        Some(raw.parse::<Id>().context("parse --resume session id")?)
+    } else if cli.continue_latest {
+        let store = store
+            .as_ref()
+            .context("--continue needs the session store; remove --no-sessions")?;
+        store
+            .list_sessions(&ListFilter {
+                cwd: Some(project_path.clone()),
+            })?
+            .first()
+            .map(|session| session.id)
+    } else {
+        None
+    };
+    let initial_session = if let Some(id) = resume_id {
+        let loaded = store
+            .as_ref()
+            .context("Session store is disabled")?
+            .load_transcript(&id)?;
+        client.send(resume_op(&request, id)).await?;
+        Some(loaded)
+    } else {
+        client.send(Op::StartSession(request.clone())).await?;
+        None
+    };
 
     let mut terminal = ratatui::init();
-    let result = run_ui(&mut terminal, &mut client, project_path, &settings, request).await;
+    let result = run_ui(
+        &mut terminal,
+        &mut client,
+        project_path,
+        &settings,
+        request,
+        store,
+        initial_session,
+    )
+    .await;
     ratatui::restore();
     reset_cursor_theme();
     client.close().await;
@@ -778,8 +1182,13 @@ async fn run_ui(
     project_path: PathBuf,
     settings: &Settings,
     base_request: SessionRequest,
+    store: Option<Arc<SessionStore>>,
+    initial_session: Option<LoadedSession>,
 ) -> Result<()> {
-    let mut app = App::new(&project_path, settings, base_request);
+    let mut app = App::new(&project_path, settings, base_request).with_store(store);
+    if let Some(session) = &initial_session {
+        app.restore_session(session);
+    }
     let mut keys = KeyReader::spawn();
     let mut herdr = herdr::Herdr::start(settings.herdr);
     let mut herdr_state = Some(herdr::State::Idle);
@@ -937,6 +1346,95 @@ mod tests {
             text.push('\n');
         }
         text
+    }
+
+    #[test]
+    fn cli_parses_resume_continue_and_no_sessions() -> Result<()> {
+        let cli = parse_cli([
+            "--resume".to_string(),
+            "ses_01MA474C14M5BYSZ9VY0D6EWRR".to_string(),
+            "--no-sessions".to_string(),
+        ])?;
+        assert_eq!(
+            cli.resume.as_deref(),
+            Some("ses_01MA474C14M5BYSZ9VY0D6EWRR")
+        );
+        assert!(!cli.continue_latest);
+        assert!(cli.no_sessions);
+        assert!(parse_cli(["--continue".to_string(), "--resume".to_string()]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn delete_rejects_the_active_session() -> Result<()> {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let id = Id::ses();
+        let path = store.create_session(session_store::SessionMeta {
+            id,
+            created_at: chrono::Utc::now(),
+            cwd: PathBuf::from("/tmp/project"),
+            git_branch: None,
+            provider: "p".into(),
+            model: "m".into(),
+            effort: None,
+            title: None,
+        })?;
+        let loaded = store.load_transcript(&id)?;
+        let mut app = test_app().with_store(Some(Arc::clone(&store)));
+        app.restore_session(&loaded);
+        let action = app.handle_slash_command(&format!("delete {id}"));
+        assert!(matches!(action, Action::None));
+        assert!(path.is_file());
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry {
+                kind: EntryKind::Error(text)
+            }) if text.contains("Cannot delete the active session")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn export_preserves_path_spaces_and_does_not_create_on_error() -> Result<()> {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let id = Id::ses();
+        store.create_session(session_store::SessionMeta {
+            id,
+            created_at: chrono::Utc::now(),
+            cwd: PathBuf::from("/tmp/project"),
+            git_branch: None,
+            provider: "p".into(),
+            model: "m".into(),
+            effort: None,
+            title: None,
+        })?;
+        store.append_messages(&id, &[Message::user_text("hello".into())])?;
+        let mut app = test_app().with_store(Some(Arc::clone(&store)));
+        let target = temp.path().join("my export file.md");
+        let _ = app.handle_slash_command(&format!("export {id} md {}", target.display()));
+        assert!(target.is_file());
+        assert!(fs::read_to_string(&target)?.contains("hello"));
+
+        let missing = Id::ses();
+        let missing_target = temp.path().join("missing export.md");
+        let _ =
+            app.handle_slash_command(&format!("export {missing} md {}", missing_target.display()));
+        assert!(!missing_target.exists());
+        Ok(())
     }
 
     #[test]

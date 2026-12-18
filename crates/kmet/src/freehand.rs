@@ -2,10 +2,10 @@
 //! the system prompt and the single Bash tool stay outside the transcript.
 
 use std::{
-    collections::HashSet,
     env, fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -19,7 +19,7 @@ use ante_llm::{
     openai_compatible::OpenAiCompatible,
     streaming,
     types::{
-        ChatRequest, Content, ContentPart, Message, Role, StreamEvent, ToolDefinition, ToolResult,
+        ChatRequest, Content, ContentPart, Message, StreamEvent, ToolDefinition, ToolResult,
         ToolUse, normalize_tool_schema,
     },
 };
@@ -28,12 +28,14 @@ use ante_protocol_shape::{
     TurnEndStatus, event_msg,
 };
 use anyhow::{Context, Result, bail, ensure};
+use chrono::Utc;
 use serde_json::json;
 use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::mpsc;
 
 use crate::{
     client::{Client, OpSender},
+    session_store::{ReplaceReason, SessionMeta, SessionStore, validate_messages},
     settings::Settings,
 };
 
@@ -100,7 +102,11 @@ fn provider(id: &str, settings: &Settings) -> Result<Box<dyn ChatClient>> {
 }
 
 /// Reuse the UI's event channel without starting or connecting to an Ante host.
-pub fn start(request: &SessionRequest, settings: &Settings) -> Result<Client> {
+pub fn start(
+    request: &SessionRequest,
+    settings: &Settings,
+    store: Option<Arc<SessionStore>>,
+) -> Result<Client> {
     let id = request.provider.as_deref().unwrap_or(&settings.provider);
     let model = match request.model.as_deref().map(str::trim) {
         Some(model) if !model.is_empty() => model.to_string(),
@@ -111,6 +117,10 @@ pub fn start(request: &SessionRequest, settings: &Settings) -> Result<Client> {
     info.provider.id = id.into();
     info.model.id = model;
     info.model.effort = request.effort;
+    info.cwd = request
+        .cwd
+        .clone()
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let transcript = Transcript::new(settings.transcript_limit_bytes)?;
     let agent = AgentSettings {
         system_prompt: request
@@ -123,7 +133,9 @@ pub fn start(request: &SessionRequest, settings: &Settings) -> Result<Client> {
     };
     let (sender, ops) = mpsc::channel::<OpMsg>(16);
     let (events, receiver) = mpsc::unbounded_channel();
-    tokio::spawn(serve_session(backend, info, transcript, agent, events, ops));
+    tokio::spawn(serve_session(
+        backend, info, transcript, agent, events, ops, store,
+    ));
     Ok(Client::from_parts(OpSender::new(sender), receiver))
 }
 
@@ -134,26 +146,35 @@ async fn serve_session(
     agent: AgentSettings,
     events: Events,
     mut ops: mpsc::Receiver<OpMsg>,
+    store: Option<Arc<SessionStore>>,
 ) {
+    let mut session_persisted = false;
     'session: while let Some(msg) = ops.recv().await {
         let id = msg.id;
         match msg.op {
-            Op::StartSession(_) => match transcript.save(&[]) {
-                Ok(()) => {
-                    info.session_id = Id::ses();
-                    emit(&events, id, Evt::SessionStart(Box::new(info.clone())));
-                    emit(
-                        &events,
-                        id,
-                        Evt::Info(
-                            format!("Editable conversation: {}", transcript.path().display())
-                                .into(),
-                        ),
-                    );
-                }
-                Err(error) => emit(&events, id, Evt::Error(error.to_string().into())),
-            },
+            Op::StartSession(_) => {
+                start_session(&mut info, &transcript, &events, id);
+                session_persisted = false;
+            }
+            Op::ResumeSession { session_id, .. } => {
+                session_persisted = resume_session(
+                    session_id,
+                    &mut info,
+                    &transcript,
+                    store.as_deref(),
+                    &events,
+                    id,
+                );
+            }
             Op::UserInput(text) => {
+                prepare_user_turn(
+                    store.as_deref(),
+                    &mut info,
+                    &mut session_persisted,
+                    &text,
+                    &events,
+                    id,
+                );
                 emit(&events, id, Evt::TurnStart { turn_id: id });
                 let context = TurnContext {
                     client: backend.as_ref(),
@@ -161,6 +182,11 @@ async fn serve_session(
                     transcript: &transcript,
                     settings: &agent,
                     events: &events,
+                    store: if session_persisted {
+                        store.as_deref()
+                    } else {
+                        None
+                    },
                 };
                 let turn = run_turn(&context, text, id);
                 tokio::pin!(turn);
@@ -214,6 +240,109 @@ async fn serve_session(
         }
     }
     let _ = events.send(event_msg(Evt::Goodbye, None));
+}
+
+fn prepare_user_turn(
+    store: Option<&SessionStore>,
+    info: &mut SessionInfo,
+    persisted: &mut bool,
+    text: &str,
+    events: &Events,
+    id: Id,
+) {
+    if !*persisted && let Some(store) = store {
+        let meta = SessionMeta {
+            id: info.session_id,
+            created_at: Utc::now(),
+            cwd: info.cwd.clone(),
+            git_branch: git_branch(&info.cwd),
+            provider: info.provider.id.clone(),
+            model: info.model.id.clone(),
+            effort: info.model.effort,
+            title: None,
+        };
+        match store.create_session(meta) {
+            Ok(_) => *persisted = true,
+            Err(error) => emit(events, id, Evt::Error(error.to_string().into())),
+        }
+    }
+    if info.title.is_none() {
+        let title = title_from_prompt(text);
+        if !title.is_empty() {
+            if *persisted
+                && let Some(store) = store
+                && let Err(error) = store.set_title(&info.session_id, &title)
+            {
+                emit(events, id, Evt::Error(error.to_string().into()));
+            }
+            info.title = Some(title);
+        }
+    }
+}
+
+fn start_session(info: &mut SessionInfo, transcript: &Transcript, events: &Events, id: Id) {
+    if let Err(error) = transcript.save(&[]) {
+        emit(events, id, Evt::Error(error.to_string().into()));
+        return;
+    }
+    info.session_id = Id::ses();
+    info.title = None;
+    emit(events, id, Evt::SessionStart(Box::new(info.clone())));
+    emit(
+        events,
+        id,
+        Evt::Info(format!("Editable conversation: {}", transcript.path().display()).into()),
+    );
+}
+
+fn resume_session(
+    session_id: Id,
+    info: &mut SessionInfo,
+    transcript: &Transcript,
+    store: Option<&SessionStore>,
+    events: &Events,
+    id: Id,
+) -> bool {
+    let Some(store) = store else {
+        emit(events, id, Evt::Error("Session store is disabled.".into()));
+        return false;
+    };
+    match store.load_transcript(&session_id) {
+        Ok(loaded) => {
+            info.session_id = loaded.meta.id;
+            info.title.clone_from(&loaded.title);
+            match transcript.save(&loaded.messages) {
+                Ok(()) => {
+                    emit(events, id, Evt::SessionStart(Box::new(info.clone())));
+                    emit(
+                        events,
+                        id,
+                        Evt::Info(
+                            format!(
+                                "Resumed session {} from {}",
+                                info.session_id,
+                                loaded.path.display()
+                            )
+                            .into(),
+                        ),
+                    );
+                    true
+                }
+                Err(error) => {
+                    emit(events, id, Evt::Error(error.to_string().into()));
+                    false
+                }
+            }
+        }
+        Err(error) => {
+            emit(
+                events,
+                id,
+                Evt::Error(format!("Failed to resume session {session_id}: {error}").into()),
+            );
+            false
+        }
+    }
 }
 
 struct Transcript {
@@ -284,35 +413,40 @@ impl Transcript {
             "Transcript is too large"
         );
         let messages: Vec<Message> = serde_json::from_slice(&bytes)?;
-        let mut pending = HashSet::new();
-        for message in &messages {
-            ensure!(
-                matches!(message.role, Role::User | Role::Model),
-                "Invalid transcript role"
-            );
-            ensure!(
-                pending.is_empty() || message.role == Role::User,
-                "Missing tool results"
-            );
-            for part in message.content.parts() {
-                match part {
-                    ContentPart::ToolUse(call) => ensure!(
-                        message.role == Role::Model && pending.insert(&call.id),
-                        "Invalid tool call"
-                    ),
-                    ContentPart::ToolResult(result) => ensure!(
-                        message.role == Role::User && pending.remove(&result.tool_use_id),
-                        "Unmatched tool result"
-                    ),
-                    _ => (),
-                }
-            }
-            if message.role == Role::User {
-                ensure!(pending.is_empty(), "Missing tool results");
-            }
-        }
-        ensure!(pending.is_empty(), "Missing tool results");
+        validate_messages(&messages)?;
         Ok(messages)
+    }
+}
+
+fn title_from_prompt(text: &str) -> String {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    first
+        .chars()
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn git_branch(cwd: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if branch.is_empty() || branch == "HEAD" {
+        None
+    } else {
+        Some(branch)
     }
 }
 
@@ -322,6 +456,101 @@ struct TurnContext<'a> {
     transcript: &'a Transcript,
     settings: &'a AgentSettings,
     events: &'a Events,
+    store: Option<&'a SessionStore>,
+}
+
+fn turn_base_request(
+    info: &SessionInfo,
+    transcript: &Transcript,
+    settings: &AgentSettings,
+) -> ChatRequest {
+    let tool = ToolDefinition {
+        name: "Bash".into(),
+        description: Some("Run a Bash command in the working directory.".into()),
+        input_schema: normalize_tool_schema(
+            &json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
+        ),
+    };
+    ChatRequest::for_model(&info.model)
+        .with_tools(vec![tool])
+        .with_system(format!(
+            "{} Your editable conversation is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. You can shorten, remove, or reorder past messages. Keep tool calls with their results. After Bash finishes, I reload the file and append this step before the next model call.",
+            settings.system_prompt,
+            transcript.path().display()
+        ))
+}
+
+fn save_step(
+    transcript: &Transcript,
+    store: Option<&SessionStore>,
+    session_id: Id,
+    messages: &mut Vec<Message>,
+    reply: Message,
+    result_message: Option<Message>,
+    edited: Option<Vec<Message>>,
+) -> Result<()> {
+    if let Some(edited) = edited {
+        *messages = edited;
+        messages.push(reply);
+        if let Some(result) = result_message {
+            messages.push(result);
+        }
+        transcript.save(messages)?;
+        if let Some(store) = store {
+            store.record_replace(&session_id, messages, ReplaceReason::ModelEdit)?;
+        }
+    } else {
+        let mut added = vec![reply.clone()];
+        messages.push(reply);
+        if let Some(result) = result_message {
+            messages.push(result.clone());
+            added.push(result);
+        }
+        transcript.save(messages)?;
+        if let Some(store) = store {
+            store.append_messages(&session_id, &added)?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_tool_calls(
+    reply: &Message,
+    transcript: &Transcript,
+    id: Id,
+    events: &Events,
+    settings: &AgentSettings,
+) -> (Vec<ContentPart>, bool) {
+    let mut results = Vec::new();
+    let mut ran_tool = false;
+    for call in reply.content.tool_uses() {
+        ran_tool = true;
+        let outcome = bash(call, transcript, id, events, settings).await;
+        let (output, is_error) = match outcome {
+            Ok(text) => (text, false),
+            Err(error) => (error.to_string(), true),
+        };
+        emit(
+            events,
+            id,
+            Evt::ToolEnd(ToolEnd {
+                tool_use_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                status: if is_error {
+                    ToolEndStatus::Failed
+                } else {
+                    ToolEndStatus::Completed
+                },
+                result_json: json!(output),
+            }),
+        );
+        results.push(ContentPart::ToolResult(ToolResult {
+            tool_use_id: call.id.clone(),
+            content: Content::text(output),
+            is_error,
+        }));
+    }
+    (results, ran_tool)
 }
 
 async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usize> {
@@ -331,24 +560,16 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
         transcript,
         settings,
         events,
+        store,
     } = context;
-    let tool = ToolDefinition {
-        name: "Bash".into(),
-        description: Some("Run a Bash command in the working directory.".into()),
-        input_schema: normalize_tool_schema(
-            &json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
-        ),
-    };
-    let base = ChatRequest::for_model(&info.model)
-        .with_tools(vec![tool])
-        .with_system(format!(
-            "{} Your editable conversation is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. You can shorten, remove, or reorder past messages. Keep tool calls with their results. After Bash finishes, I reload the file and append this step before the next model call.",
-            settings.system_prompt,
-            transcript.path().display()
-        ));
+    let base = turn_base_request(info, transcript, settings);
     let mut messages = transcript.load()?;
-    messages.push(Message::user_text(text));
+    let user_message = Message::user_text(text);
+    messages.push(user_message.clone());
     transcript.save(&messages)?;
+    if let Some(store) = store {
+        store.append_messages(&info.session_id, &[user_message])?;
+    }
     for step in 1..=settings.max_steps {
         let request = messages
             .iter()
@@ -380,43 +601,29 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
         let reply = response.message;
         let text = reply.content.as_text();
         emit(events, id, Evt::AgentMessage(text));
-        let mut results = Vec::new();
-        for call in reply.content.tool_uses() {
-            let outcome = bash(call, transcript, id, events, settings).await;
-            let (output, is_error) = match outcome {
-                Ok(text) => (text, false),
-                Err(error) => (error.to_string(), true),
-            };
-            emit(
-                events,
-                id,
-                Evt::ToolEnd(ToolEnd {
-                    tool_use_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    status: if is_error {
-                        ToolEndStatus::Failed
-                    } else {
-                        ToolEndStatus::Completed
-                    },
-                    result_json: json!(output),
-                }),
-            );
-            results.push(ContentPart::ToolResult(ToolResult {
-                tool_use_id: call.id.clone(),
-                content: Content::text(output),
-                is_error,
-            }));
-        }
+        let (mut results, ran_tool) =
+            run_tool_calls(&reply, transcript, id, events, settings).await;
         // Accept only complete history. Keep the current call/result batch together.
-        if let Some(edited) = apply_edited_transcript(transcript, id, events, &mut results) {
-            messages = edited;
-        }
-        messages.push(reply);
+        let edited = if ran_tool {
+            apply_edited_transcript(transcript, id, events, &messages, &mut results)
+        } else {
+            None
+        };
         let done = results.is_empty();
-        if !done {
-            messages.push(Message::user(Content::Parts(results)));
-        }
-        transcript.save(&messages)?;
+        let result_message = if done {
+            None
+        } else {
+            Some(Message::user(Content::Parts(results)))
+        };
+        save_step(
+            transcript,
+            *store,
+            info.session_id,
+            &mut messages,
+            reply,
+            result_message,
+            edited,
+        )?;
         if done {
             return Ok(step);
         }
@@ -424,14 +631,23 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
     bail!("Stopped after {} model calls", settings.max_steps)
 }
 
+fn messages_equal(left: &[Message], right: &[Message]) -> bool {
+    match (serde_json::to_vec(left), serde_json::to_vec(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 fn apply_edited_transcript(
     transcript: &Transcript,
     id: Id,
     events: &Events,
+    prior: &[Message],
     results: &mut [ContentPart],
 ) -> Option<Vec<Message>> {
     match transcript.load() {
-        Ok(edited) => Some(edited),
+        Ok(edited) if !messages_equal(&edited, prior) => Some(edited),
+        Ok(_) => None,
         Err(error) => {
             emit(
                 events,
@@ -543,6 +759,7 @@ mod tests {
             transcript: &transcript,
             settings: &settings,
             events: &events,
+            store: None,
         };
         run_turn(&context, "task".into(), Id::op()).await?;
         let saved = transcript.load()?;
@@ -589,6 +806,222 @@ mod tests {
         );
         Ok(())
     }
+    #[tokio::test]
+    async fn normal_steps_write_append_records() -> Result<()> {
+        use crate::session_store::SessionStoreConfig;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let info = SessionInfo {
+            session_id: Id::ses(),
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        store.create_session(SessionMeta {
+            id: info.session_id,
+            created_at: Utc::now(),
+            cwd: info.cwd.clone(),
+            git_branch: None,
+            provider: "p".into(),
+            model: "m".into(),
+            effort: None,
+            title: None,
+        })?;
+        let transcript = Transcript::new(1024 * 1024)?;
+        transcript.save(&[])?;
+        let client = FakeModel {
+            command: "echo hi".into(),
+            requests: Mutex::default(),
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let settings = AgentSettings {
+            system_prompt: "test".into(),
+            max_steps: 4,
+            bash_timeout: Duration::from_secs(30),
+            bash_output_bytes: 32 * 1024,
+        };
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            settings: &settings,
+            events: &events,
+            store: Some(&store),
+        };
+        run_turn(&context, "task".into(), Id::op()).await?;
+
+        let saved = transcript.load()?;
+        let loaded = store.load_transcript(&info.session_id)?;
+        assert_eq!(
+            serde_json::to_value(&loaded.messages)?,
+            serde_json::to_value(&saved)?
+        );
+        let mut raw = Vec::new();
+        store.export(
+            &info.session_id,
+            crate::session_store::ExportFormat::Jsonl,
+            &mut raw,
+        )?;
+        let raw = String::from_utf8(raw)?;
+        assert!(raw.contains("\"type\":\"append\""));
+        assert!(!raw.contains("\"type\":\"replace\""));
+        Ok(())
+    }
+
+    #[test]
+    fn start_session_does_not_persist_until_first_prompt() -> Result<()> {
+        use crate::session_store::{ListFilter, SessionStoreConfig};
+
+        let temp = TempDir::new()?;
+        let store = SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?;
+        let mut info = SessionInfo {
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let transcript = Transcript::new(1024 * 1024)?;
+        let (events, _rx) = mpsc::unbounded_channel();
+        start_session(&mut info, &transcript, &events, Id::op());
+        assert!(store.list_sessions(&ListFilter::default())?.is_empty());
+
+        let mut persisted = false;
+        prepare_user_turn(
+            Some(&store),
+            &mut info,
+            &mut persisted,
+            "first prompt",
+            &events,
+            Id::op(),
+        );
+        assert!(persisted);
+        assert!(store.list_sessions(&ListFilter::default())?.is_empty());
+        store.append_messages(
+            &info.session_id,
+            &[Message::user_text("first prompt".into())],
+        )?;
+        let sessions = store.list_sessions(&ListFilter::default())?;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, info.session_id);
+        Ok(())
+    }
+
+    #[test]
+    fn resume_keeps_active_provider_model_and_cwd() -> Result<()> {
+        use crate::session_store::SessionStoreConfig;
+
+        let temp = TempDir::new()?;
+        let store = SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?;
+        let saved_id = Id::ses();
+        store.create_session(SessionMeta {
+            id: saved_id,
+            created_at: Utc::now(),
+            cwd: PathBuf::from("/saved/cwd"),
+            git_branch: Some("saved".into()),
+            provider: "saved-provider".into(),
+            model: "saved-model".into(),
+            effort: None,
+            title: Some("Saved title".into()),
+        })?;
+        store.append_messages(&saved_id, &[Message::user_text("saved prompt".into())])?;
+        let mut info = SessionInfo {
+            cwd: PathBuf::from("/active/cwd"),
+            ..SessionInfo::default()
+        };
+        info.provider.id = "active-provider".into();
+        info.model.id = "active-model".into();
+        let transcript = Transcript::new(1024 * 1024)?;
+        transcript.save(&[])?;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let resumed = resume_session(
+            saved_id,
+            &mut info,
+            &transcript,
+            Some(&store),
+            &events,
+            Id::op(),
+        );
+        assert!(resumed);
+        assert_eq!(info.session_id, saved_id);
+        assert_eq!(info.title.as_deref(), Some("Saved title"));
+        assert_eq!(info.provider.id, "active-provider");
+        assert_eq!(info.model.id, "active-model");
+        assert_eq!(info.cwd, PathBuf::from("/active/cwd"));
+        assert_eq!(transcript.load()?[0].content.as_text(), "saved prompt");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn model_edit_persists_reloaded_session_store_transcript() -> Result<()> {
+        use crate::session_store::SessionStoreConfig;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let info = SessionInfo {
+            session_id: Id::ses(),
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        store.create_session(SessionMeta {
+            id: info.session_id,
+            created_at: Utc::now(),
+            cwd: info.cwd.clone(),
+            git_branch: None,
+            provider: "test-provider".into(),
+            model: "test-model".into(),
+            effort: None,
+            title: None,
+        })?;
+        let transcript = Transcript::new(1024 * 1024)?;
+        transcript.save(&[])?;
+        let replacement = Message::user_text("short version".into());
+        let json = serde_json::to_string(&[&replacement])?;
+        let client = FakeModel {
+            command: format!("printf '%s' '{json}' > \"$FREEHAND_TRANSCRIPT\""),
+            requests: Mutex::default(),
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let settings = AgentSettings {
+            system_prompt: "test".into(),
+            max_steps: 4,
+            bash_timeout: Duration::from_secs(30),
+            bash_output_bytes: 32 * 1024,
+        };
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            settings: &settings,
+            events: &events,
+            store: Some(&store),
+        };
+        run_turn(&context, "task".into(), Id::op()).await?;
+
+        let saved = transcript.load()?;
+        let loaded = store.load_transcript(&info.session_id)?;
+        assert_eq!(loaded.messages.len(), saved.len());
+        assert_eq!(
+            serde_json::to_value(&loaded.messages)?,
+            serde_json::to_value(&saved)?
+        );
+        assert_eq!(loaded.messages[0].content.as_text(), "short version");
+        Ok(())
+    }
+
     #[test]
     fn interrupt_restores_last_good_transcript() -> Result<()> {
         let transcript = Transcript::new(1024 * 1024)?;

@@ -1,0 +1,1260 @@
+//! Persistent JSONL session store with search, export, and transcript replay.
+
+use std::{
+    collections::HashSet,
+    env,
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use ante_llm::types::{Content, ContentPart, Message, Role};
+use ante_protocol_shape::{Effort, Id};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
+use regex::RegexBuilder;
+use serde::{Deserialize, Serialize};
+
+use crate::settings::Settings;
+
+const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Configuration for opening a session store.
+#[derive(Debug, Clone)]
+pub struct SessionStoreConfig {
+    pub dir: Option<PathBuf>,
+    pub max_sessions: Option<usize>,
+    pub transcript_limit_bytes: u64,
+}
+
+impl Default for SessionStoreConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            max_sessions: None,
+            transcript_limit_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+impl SessionStoreConfig {
+    #[must_use]
+    pub fn from_settings(settings: &Settings) -> Self {
+        Self {
+            dir: settings.sessions.dir.clone(),
+            max_sessions: settings.sessions.max_sessions,
+            transcript_limit_bytes: settings.transcript_limit_bytes,
+        }
+    }
+}
+
+/// Metadata on line 1 of every session file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionMeta {
+    pub id: Id,
+    pub created_at: DateTime<Utc>,
+    pub cwd: PathBuf,
+    pub git_branch: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Why a full transcript replacement was recorded.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceReason {
+    ModelEdit,
+    UserEdit,
+    Resume,
+}
+
+/// One line in a JSONL session file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionRecord {
+    Meta(SessionMeta),
+    Title {
+        timestamp: DateTime<Utc>,
+        title: String,
+    },
+    Append {
+        timestamp: DateTime<Utc>,
+        messages: Vec<Message>,
+    },
+    Replace {
+        timestamp: DateTime<Utc>,
+        reason: ReplaceReason,
+        messages: Vec<Message>,
+    },
+}
+
+/// Compact session information returned by listing and search.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: Id,
+    pub created_at: DateTime<Utc>,
+    pub title: Option<String>,
+    pub cwd: PathBuf,
+    pub git_branch: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub path: PathBuf,
+}
+
+/// Filter for listing sessions.
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    pub cwd: Option<PathBuf>,
+}
+
+/// Search mode for content search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchMode {
+    #[default]
+    Literal,
+    Regex,
+}
+
+/// Search request.
+#[derive(Debug, Clone)]
+pub struct SearchQuery {
+    pub pattern: String,
+    pub mode: SearchMode,
+    pub case_sensitive: bool,
+    pub cwd: Option<PathBuf>,
+    pub limit: usize,
+}
+
+impl Default for SearchQuery {
+    fn default() -> Self {
+        Self {
+            pattern: String::new(),
+            mode: SearchMode::Literal,
+            case_sensitive: false,
+            cwd: None,
+            limit: 20,
+        }
+    }
+}
+
+/// One matching message from a session.
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub summary: SessionSummary,
+    pub message_index: usize,
+    pub role: Role,
+    pub snippet: String,
+}
+
+/// Export formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Json,
+    Jsonl,
+    Markdown,
+}
+
+/// Reconstructed session transcript.
+#[derive(Debug, Clone)]
+pub struct LoadedSession {
+    pub meta: SessionMeta,
+    pub title: Option<String>,
+    pub messages: Vec<Message>,
+    pub path: PathBuf,
+}
+
+/// Disk-backed session store.
+pub struct SessionStore {
+    root: PathBuf,
+    max_sessions: Option<usize>,
+    transcript_limit_bytes: u64,
+}
+
+impl SessionStore {
+    /// Open the store and create its root directory when needed.
+    pub fn open(config: SessionStoreConfig) -> Result<Self> {
+        let SessionStoreConfig {
+            dir,
+            max_sessions,
+            transcript_limit_bytes,
+        } = config;
+        ensure!(
+            max_sessions != Some(0),
+            "sessions.max_sessions must be at least 1"
+        );
+        let root = resolve_root(dir.as_deref())?;
+        create_dir_private(&root)?;
+        Ok(Self {
+            root,
+            max_sessions,
+            transcript_limit_bytes,
+        })
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Create a new session file and return its path.
+    pub fn create_session(&self, meta: SessionMeta) -> Result<PathBuf> {
+        let id = validate_session_id(&meta.id)?;
+        let created = meta.created_at.with_timezone(&Utc);
+        let dir = self
+            .root
+            .join(created.format("%Y").to_string())
+            .join(created.format("%m").to_string())
+            .join(created.format("%d").to_string());
+        create_dir_private(&dir)?;
+        let stamp = created.format("%Y-%m-%dT%H-%M-%SZ");
+        let path = dir.join(format!("session-{stamp}-{id}.jsonl"));
+        let mut file = open_create_new(&path)?;
+        serde_json::to_writer(&mut file, &SessionRecord::Meta(meta))?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+        self.prune_sessions()?;
+        Ok(path)
+    }
+
+    /// Append newly produced transcript messages.
+    pub fn append_messages(&self, id: &Id, messages: &[Message]) -> Result<()> {
+        let path = self.find_session_path(id)?;
+        append_record(
+            &path,
+            &SessionRecord::Append {
+                timestamp: Utc::now(),
+                messages: messages.to_vec(),
+            },
+        )
+    }
+
+    /// Append a full replacement snapshot after a valid `FreeHand` edit.
+    pub fn record_replace(
+        &self,
+        id: &Id,
+        messages: &[Message],
+        reason: ReplaceReason,
+    ) -> Result<()> {
+        let path = self.find_session_path(id)?;
+        append_record(
+            &path,
+            &SessionRecord::Replace {
+                timestamp: Utc::now(),
+                reason,
+                messages: messages.to_vec(),
+            },
+        )
+    }
+
+    /// Append a title update record.
+    pub fn set_title(&self, id: &Id, title: &str) -> Result<()> {
+        let path = self.find_session_path(id)?;
+        append_record(
+            &path,
+            &SessionRecord::Title {
+                timestamp: Utc::now(),
+                title: title.to_string(),
+            },
+        )
+    }
+
+    /// List session summaries newest-first.
+    pub fn list_sessions(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>> {
+        let mut sessions = Vec::new();
+        for path in self.session_files()? {
+            let Ok(Some((meta, title, has_messages))) = read_index(&path) else {
+                continue;
+            };
+            if !has_messages {
+                continue;
+            }
+            if let Some(cwd) = &filter.cwd
+                && &meta.cwd != cwd
+            {
+                continue;
+            }
+            sessions.push(summary_from_parts(&meta, title, path));
+        }
+        sessions.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| right.path.cmp(&left.path))
+        });
+        Ok(sessions)
+    }
+
+    /// Load and reconstruct the active transcript for a session.
+    pub fn load_transcript(&self, id: &Id) -> Result<LoadedSession> {
+        let path = self.find_session_path(id)?;
+        self.load_path(&path)
+    }
+
+    /// Delete a session file and remove empty dated parent directories.
+    pub fn delete(&self, id: &Id) -> Result<()> {
+        let path = self.find_session_path(id)?;
+        fs::remove_file(&path)?;
+        remove_empty_parents(&path, &self.root);
+        Ok(())
+    }
+
+    /// Search conversation content from newest to oldest sessions.
+    pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
+        ensure!(
+            !query.pattern.trim().is_empty(),
+            "Search pattern must not be empty"
+        );
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let matcher = build_matcher(query)?;
+        let mut hits = Vec::new();
+        for path in self.session_files()? {
+            let Ok(meta) = read_meta(&path) else {
+                continue;
+            };
+            if let Some(cwd) = &query.cwd
+                && &meta.cwd != cwd
+            {
+                continue;
+            }
+            let Ok(loaded) = self.load_path(&path) else {
+                continue;
+            };
+            let summary = summary_from_parts(&loaded.meta, loaded.title.clone(), path);
+            for (index, message) in loaded.messages.iter().enumerate() {
+                let text = extract_conversation_text(message);
+                if text.is_empty() {
+                    continue;
+                }
+                if let Some((start, end)) = find_match(&matcher, &text) {
+                    hits.push(SearchHit {
+                        summary: summary.clone(),
+                        message_index: index,
+                        role: message.role.clone(),
+                        snippet: make_snippet(&text, start, end),
+                    });
+                    if hits.len() >= query.limit {
+                        return Ok(hits);
+                    }
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Export a session as JSON, raw JSONL, or Markdown.
+    pub fn export(&self, id: &Id, format: ExportFormat, writer: &mut impl Write) -> Result<()> {
+        let path = self.find_session_path(id)?;
+        match format {
+            ExportFormat::Json => {
+                let loaded = self.load_path(&path)?;
+                serde_json::to_writer_pretty(&mut *writer, &loaded.messages)?;
+                writer.write_all(b"\n")?;
+            }
+            ExportFormat::Jsonl => {
+                let bytes = fs::read(&path)?;
+                writer.write_all(&bytes)?;
+            }
+            ExportFormat::Markdown => {
+                let loaded = self.load_path(&path)?;
+                write_markdown(&loaded, writer)?;
+            }
+        }
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn load_path(&self, path: &Path) -> Result<LoadedSession> {
+        let records = read_records(path)?;
+        let Some((meta, title)) = summarize_records(&records) else {
+            bail!("Session file has no metadata: {}", path.display());
+        };
+        let mut start = None;
+        for (index, record) in records.iter().enumerate() {
+            if matches!(record, SessionRecord::Replace { .. }) {
+                start = Some(index);
+            }
+        }
+        let mut messages = Vec::new();
+        if let Some(index) = start
+            && let Some(SessionRecord::Replace {
+                messages: replaced, ..
+            }) = records.get(index)
+        {
+            messages.clone_from(replaced);
+        }
+        let begin = start.map_or(0, |index| index + 1);
+        for record in &records[begin..] {
+            if let SessionRecord::Append {
+                messages: added, ..
+            } = record
+            {
+                messages.extend(added.iter().cloned());
+            }
+        }
+        validate_messages(&messages)?;
+        let serialized = serde_json::to_vec(&messages)?;
+        ensure!(
+            u64::try_from(serialized.len()).unwrap_or(u64::MAX) <= self.transcript_limit_bytes,
+            "Transcript size limit reached"
+        );
+        Ok(LoadedSession {
+            meta,
+            title,
+            messages,
+            path: path.to_path_buf(),
+        })
+    }
+
+    fn find_session_path(&self, id: &Id) -> Result<PathBuf> {
+        let id_text = validate_session_id(id)?;
+        let suffix = format!("-{id_text}.jsonl");
+        for path in self.session_files()? {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&suffix))
+            {
+                return Ok(path);
+            }
+        }
+        bail!("Session {id_text} not found")
+    }
+
+    fn session_files(&self) -> Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        collect_jsonl_files(&self.root, &mut files)?;
+        files.sort_by(|left, right| right.cmp(left));
+        Ok(files)
+    }
+
+    fn prune_sessions(&self) -> Result<()> {
+        let Some(max) = self.max_sessions else {
+            return Ok(());
+        };
+        for path in self.session_files()?.into_iter().skip(max) {
+            if fs::remove_file(&path).is_ok() {
+                remove_empty_parents(&path, &self.root);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate a session id before using it in a file name or path match.
+pub(crate) fn validate_session_id(id: &Id) -> Result<String> {
+    let text = id.to_string();
+    ensure!(
+        !text.is_empty()
+            && text.len() <= 128
+            && text
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'),
+        "Invalid session id: {text}"
+    );
+    Ok(text)
+}
+
+/// Apply the shared transcript role and tool-call pairing rules.
+pub(crate) fn validate_messages(messages: &[Message]) -> Result<()> {
+    let mut pending = HashSet::new();
+    for message in messages {
+        ensure!(
+            matches!(message.role, Role::User | Role::Model),
+            "Invalid transcript role"
+        );
+        ensure!(
+            pending.is_empty() || message.role == Role::User,
+            "Missing tool results"
+        );
+        for part in message.content.parts() {
+            match part {
+                ContentPart::ToolUse(call) => ensure!(
+                    message.role == Role::Model && pending.insert(&call.id),
+                    "Invalid tool call"
+                ),
+                ContentPart::ToolResult(result) => ensure!(
+                    message.role == Role::User && pending.remove(&result.tool_use_id),
+                    "Unmatched tool result"
+                ),
+                _ => (),
+            }
+        }
+        if message.role == Role::User {
+            ensure!(pending.is_empty(), "Missing tool results");
+        }
+    }
+    ensure!(pending.is_empty(), "Missing tool results");
+    Ok(())
+}
+
+fn resolve_root(configured: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = configured {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(data) = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(data).join("kmet").join("sessions"));
+    }
+    let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .context("Set HOME or XDG_DATA_HOME, or set sessions.dir")?;
+    Ok(PathBuf::from(home).join(".local/share/kmet/sessions"))
+}
+
+fn create_dir_private(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
+fn open_create_new(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
+}
+
+fn open_append(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
+}
+
+fn append_record(path: &Path, record: &SessionRecord) -> Result<()> {
+    let mut file = open_append(path)?;
+    serde_json::to_writer(&mut file, record)?;
+    file.write_all(b"\n")?;
+    file.flush()?;
+    Ok(())
+}
+
+fn collect_jsonl_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_jsonl_files(&path, files)?;
+        } else if file_type.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext == "jsonl")
+        {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn remove_empty_parents(path: &Path, root: &Path) {
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+fn bounded_reader(path: &Path) -> Result<impl BufRead> {
+    let file = File::open(path)?;
+    Ok(BufReader::new(
+        file.take(MAX_SESSION_FILE_BYTES.saturating_add(1)),
+    ))
+}
+
+fn read_records(path: &Path) -> Result<Vec<SessionRecord>> {
+    let mut reader = bounded_reader(path)?;
+    let mut line = Vec::new();
+    let mut total = 0u64;
+    let mut records = Vec::new();
+    let mut pending_error = None;
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        ensure!(
+            total <= MAX_SESSION_FILE_BYTES,
+            "Session file is too large: {}",
+            path.display()
+        );
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if pending_error.is_some()
+            && let Some(error) = pending_error.take()
+        {
+            return Err(anyhow::Error::new(error))
+                .with_context(|| format!("Invalid session record in {}", path.display()));
+        }
+        match serde_json::from_slice::<SessionRecord>(&line) {
+            Ok(record) => records.push(record),
+            Err(error) => pending_error = Some(error),
+        }
+    }
+    Ok(records)
+}
+
+#[derive(Deserialize)]
+struct RecordHeader {
+    #[serde(rename = "type")]
+    kind: String,
+    id: Option<Id>,
+    created_at: Option<DateTime<Utc>>,
+    cwd: Option<PathBuf>,
+    git_branch: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    effort: Option<Effort>,
+    title: Option<String>,
+}
+
+fn read_meta(path: &Path) -> Result<SessionMeta> {
+    let mut reader = bounded_reader(path)?;
+    let mut line = Vec::new();
+    let read = reader.read_until(b'\n', &mut line)?;
+    ensure!(read > 0, "Session file is empty: {}", path.display());
+    ensure!(
+        read <= usize::try_from(MAX_SESSION_FILE_BYTES).unwrap_or(usize::MAX),
+        "Session file is too large: {}",
+        path.display()
+    );
+    let header: RecordHeader = serde_json::from_slice(&line)?;
+    ensure!(
+        header.kind == "meta",
+        "Session file has no metadata: {}",
+        path.display()
+    );
+    header_to_meta(header, path)
+}
+
+fn read_index(path: &Path) -> Result<Option<(SessionMeta, Option<String>, bool)>> {
+    let mut reader = bounded_reader(path)?;
+    let mut line = Vec::new();
+    let mut total = 0u64;
+    let mut meta = None;
+    let mut title = None;
+    let mut has_messages = false;
+    let mut pending_error = None;
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        ensure!(
+            total <= MAX_SESSION_FILE_BYTES,
+            "Session file is too large: {}",
+            path.display()
+        );
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if pending_error.is_some()
+            && let Some(error) = pending_error.take()
+        {
+            return Err(anyhow::Error::new(error))
+                .with_context(|| format!("Invalid session record in {}", path.display()));
+        }
+        match serde_json::from_slice::<RecordHeader>(&line) {
+            Ok(header) if header.kind == "meta" => {
+                let parsed = header_to_meta(header, path)?;
+                if title.is_none() {
+                    title.clone_from(&parsed.title);
+                }
+                meta = Some(parsed);
+            }
+            Ok(header) if header.kind == "title" => {
+                if let Some(new_title) = header.title {
+                    title = Some(new_title);
+                }
+            }
+            Ok(header) => {
+                if header.kind == "append" || header.kind == "replace" {
+                    has_messages = true;
+                }
+            }
+            Err(error) => pending_error = Some(error),
+        }
+    }
+    Ok(meta.map(|meta| (meta, title, has_messages)))
+}
+
+fn header_to_meta(header: RecordHeader, path: &Path) -> Result<SessionMeta> {
+    let Some(id) = header.id else {
+        bail!("Session metadata is missing id: {}", path.display());
+    };
+    let Some(created_at) = header.created_at else {
+        bail!("Session metadata is missing created_at: {}", path.display());
+    };
+    let Some(cwd) = header.cwd else {
+        bail!("Session metadata is missing cwd: {}", path.display());
+    };
+    let Some(provider) = header.provider else {
+        bail!("Session metadata is missing provider: {}", path.display());
+    };
+    let Some(model) = header.model else {
+        bail!("Session metadata is missing model: {}", path.display());
+    };
+    Ok(SessionMeta {
+        id,
+        created_at,
+        cwd,
+        git_branch: header.git_branch,
+        provider,
+        model,
+        effort: header.effort,
+        title: header.title,
+    })
+}
+
+fn summarize_records(records: &[SessionRecord]) -> Option<(SessionMeta, Option<String>)> {
+    let meta = records.iter().find_map(|record| match record {
+        SessionRecord::Meta(meta) => Some(meta.clone()),
+        _ => None,
+    })?;
+    let title = records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            SessionRecord::Title { title, .. } => Some(title.clone()),
+            _ => None,
+        })
+        .or_else(|| meta.title.clone());
+    Some((meta, title))
+}
+
+fn summary_from_parts(meta: &SessionMeta, title: Option<String>, path: PathBuf) -> SessionSummary {
+    SessionSummary {
+        id: meta.id,
+        created_at: meta.created_at,
+        title,
+        cwd: meta.cwd.clone(),
+        git_branch: meta.git_branch.clone(),
+        provider: meta.provider.clone(),
+        model: meta.model.clone(),
+        path,
+    }
+}
+
+enum Matcher {
+    Literal { matcher: AhoCorasick, terms: usize },
+    Regex(regex::Regex),
+}
+
+fn build_matcher(query: &SearchQuery) -> Result<Matcher> {
+    match query.mode {
+        SearchMode::Literal => {
+            let mut patterns: Vec<&str> = Vec::new();
+            for term in query.pattern.split_whitespace() {
+                if !patterns.contains(&term) {
+                    patterns.push(term);
+                }
+            }
+            ensure!(!patterns.is_empty(), "Search pattern must not be empty");
+            let matcher = AhoCorasickBuilder::new()
+                .ascii_case_insensitive(!query.case_sensitive)
+                .build(&patterns)?;
+            Ok(Matcher::Literal {
+                matcher,
+                terms: patterns.len(),
+            })
+        }
+        SearchMode::Regex => {
+            let regex = RegexBuilder::new(&query.pattern)
+                .case_insensitive(!query.case_sensitive)
+                .build()?;
+            Ok(Matcher::Regex(regex))
+        }
+    }
+}
+
+fn find_match(matcher: &Matcher, text: &str) -> Option<(usize, usize)> {
+    match matcher {
+        Matcher::Literal { matcher, terms } => {
+            let mut seen = vec![false; *terms];
+            let mut found = 0usize;
+            let mut first = None;
+            for hit in matcher.find_iter(text) {
+                let pattern = hit.pattern().as_usize();
+                if !seen[pattern] {
+                    seen[pattern] = true;
+                    found += 1;
+                }
+                if first.is_none() {
+                    first = Some((hit.start(), hit.end()));
+                }
+                if found == *terms {
+                    break;
+                }
+            }
+            if found == *terms { first } else { None }
+        }
+        Matcher::Regex(regex) => regex
+            .find(text)
+            .map(|matched| (matched.start(), matched.end())),
+    }
+}
+
+fn extract_conversation_text(message: &Message) -> String {
+    let mut pieces = Vec::new();
+    match &message.content {
+        Content::Text(text) => pieces.push(text.as_str()),
+        Content::Parts(parts) => {
+            for part in parts {
+                match part {
+                    ContentPart::Text(text) | ContentPart::Thinking { text, .. } => {
+                        pieces.push(text.as_str());
+                    }
+                    ContentPart::ToolUse(call) => {
+                        if let Some(command) =
+                            call.args.get("command").and_then(serde_json::Value::as_str)
+                        {
+                            pieces.push(command);
+                        }
+                    }
+                    ContentPart::ToolResult(result) => match &result.content {
+                        Content::Text(text) => pieces.push(text.as_str()),
+                        Content::Parts(inner) => {
+                            for nested in inner {
+                                if let ContentPart::Text(text) = nested {
+                                    pieces.push(text.as_str());
+                                }
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
+    pieces
+        .into_iter()
+        .filter(|piece| !piece.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn make_snippet(text: &str, start: usize, end: usize) -> String {
+    let start_char = text[..start].chars().count();
+    let end_char = text[..end].chars().count();
+    let chars: Vec<char> = text.chars().collect();
+    let left = start_char.saturating_sub(32);
+    let right = (end_char + 64).min(chars.len());
+    let mut snippet: String = chars[left..right].iter().collect();
+    snippet = snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+    if left > 0 {
+        snippet.insert(0, '…');
+    }
+    if right < chars.len() {
+        snippet.push('…');
+    }
+    snippet.trim().to_string()
+}
+
+fn write_markdown(session: &LoadedSession, writer: &mut impl Write) -> Result<()> {
+    let meta = &session.meta;
+    writeln!(writer, "# Session {}", meta.id)?;
+    writeln!(writer)?;
+    if let Some(title) = &session.title {
+        writeln!(writer, "- Title: {title}")?;
+    }
+    writeln!(writer, "- Created: {}", meta.created_at.to_rfc3339())?;
+    writeln!(writer, "- Working directory: {}", meta.cwd.display())?;
+    if let Some(branch) = &meta.git_branch {
+        writeln!(writer, "- Git branch: {branch}")?;
+    }
+    writeln!(writer, "- Provider: {}", meta.provider)?;
+    writeln!(writer, "- Model: {}", meta.model)?;
+    if let Some(effort) = meta.effort {
+        writeln!(writer, "- Effort: {effort}")?;
+    }
+    writeln!(writer)?;
+
+    for message in &session.messages {
+        match message.role {
+            Role::User => {
+                for part in message.content.as_parts().iter() {
+                    match part {
+                        ContentPart::Text(text) => {
+                            writeln!(writer, "## User\n\n{}\n", text.trim())?;
+                        }
+                        ContentPart::ToolResult(result) => {
+                            writeln!(
+                                writer,
+                                "### Bash output\n\n```text\n{}\n```\n",
+                                result.content.as_text().trim_end()
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Role::Model => {
+                for part in message.content.as_parts().iter() {
+                    match part {
+                        ContentPart::Thinking { text, .. } => {
+                            writeln!(writer, "### Thinking\n\n{}\n", text.trim())?;
+                        }
+                        ContentPart::Text(text) => {
+                            writeln!(writer, "## Assistant\n\n{}\n", text.trim())?;
+                        }
+                        ContentPart::ToolUse(call) => {
+                            if let Some(command) =
+                                call.args.get("command").and_then(serde_json::Value::as_str)
+                            {
+                                writeln!(
+                                    writer,
+                                    "### Bash\n\n```bash\n{}\n```\n",
+                                    command.trim_end()
+                                )?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ante_protocol_shape::ToolUse as ShapeToolUse;
+    use chrono::TimeZone as _;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn test_meta(id: Id, cwd: &str, created: DateTime<Utc>) -> SessionMeta {
+        SessionMeta {
+            id,
+            created_at: created,
+            cwd: PathBuf::from(cwd),
+            git_branch: Some("main".into()),
+            provider: "openai-compatible".into(),
+            model: "test-model".into(),
+            effort: None,
+            title: None,
+        }
+    }
+
+    fn timestamp(year: i32, month: u32, day: u32) -> Result<DateTime<Utc>> {
+        Utc.with_ymd_and_hms(year, month, day, 9, 14, 5)
+            .single()
+            .context("valid timestamp")
+    }
+
+    fn store(dir: &Path, max_sessions: Option<usize>) -> Result<SessionStore> {
+        SessionStore::open(SessionStoreConfig {
+            dir: Some(dir.to_path_buf()),
+            max_sessions,
+            transcript_limit_bytes: 1024 * 1024,
+        })
+    }
+
+    #[test]
+    fn creates_and_lists_sessions_newest_first_with_cwd_filter() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let first = test_meta(Id::ses(), "/tmp/one", timestamp(2026, 12, 17)?);
+        let second = test_meta(Id::ses(), "/tmp/two", timestamp(2026, 12, 18)?);
+        let first_id = first.id;
+        let second_id = second.id;
+        store.create_session(first)?;
+        store.create_session(second)?;
+        store.append_messages(&first_id, &[Message::user_text("first".into())])?;
+        store.append_messages(&second_id, &[Message::user_text("second".into())])?;
+
+        let all = store.list_sessions(&ListFilter::default())?;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, second_id);
+        assert_eq!(all[1].id, first_id);
+
+        let filtered = store.list_sessions(&ListFilter {
+            cwd: Some(PathBuf::from("/tmp/one")),
+        })?;
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, first_id);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_sessions_are_hidden_from_listing() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        store.create_session(meta)?;
+        assert!(store.list_sessions(&ListFilter::default())?.is_empty());
+        store.set_title(&id, "still empty")?;
+        assert!(store.list_sessions(&ListFilter::default())?.is_empty());
+        store.append_messages(&id, &[Message::user_text("hello".into())])?;
+        assert_eq!(store.list_sessions(&ListFilter::default())?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn replays_append_and_replace_records() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        store.create_session(meta)?;
+        let first = vec![Message::user_text("one".into())];
+        store.append_messages(&id, &first)?;
+        let replacement = vec![Message::user_text("replaced".into())];
+        store.record_replace(&id, &replacement, ReplaceReason::ModelEdit)?;
+        store.append_messages(&id, &[Message::model("two".into())])?;
+
+        let loaded = store.load_transcript(&id)?;
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.messages[0].content.as_text(), "replaced");
+        assert_eq!(loaded.messages[1].content.as_text(), "two");
+        Ok(())
+    }
+
+    #[test]
+    fn ignores_truncated_final_line() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        let path = store.create_session(meta)?;
+        store.append_messages(&id, &[Message::user_text("kept".into())])?;
+        let mut file = OpenOptions::new().append(true).open(&path)?;
+        file.write_all(b"{\"type\":\"append\",\"timestamp\":\"2026")?;
+
+        let loaded = store.load_transcript(&id)?;
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.messages[0].content.as_text(), "kept");
+        Ok(())
+    }
+
+    #[test]
+    fn deletes_session_and_empty_folders_and_rejects_unknown_id() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        let path = store.create_session(meta)?;
+        assert!(path.is_file());
+        store.delete(&id)?;
+        assert!(!path.exists());
+        assert!(!temp.path().join("2026").exists());
+
+        let missing = Id::ses();
+        let error = store.delete(&missing);
+        assert!(error.is_err());
+        let message = match error {
+            Ok(()) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains(&missing.to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn searches_literal_and_regex_ignoring_json_field_names() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        store.create_session(meta)?;
+        let tool_call = ShapeToolUse::new("c1", "Bash", json!({"command": "echo Needle"}));
+        let model = Message::model_content(Content::Parts(vec![
+            ContentPart::Thinking {
+                text: "Thinking about hidden clue".into(),
+                signature: None,
+            },
+            ContentPart::Text("Assistant answer".into()),
+            ContentPart::ToolUse(tool_call),
+        ]));
+        let result = Message::user(Content::Parts(vec![ContentPart::ToolResult(
+            ante_llm::types::ToolResult {
+                tool_use_id: "c1".into(),
+                content: Content::text("Needle output".into()),
+                is_error: false,
+            },
+        )]));
+        store.append_messages(
+            &id,
+            &[Message::user_text("hello mammal".into()), model, result],
+        )?;
+
+        let literal = store.search(&SearchQuery {
+            pattern: "needle".into(),
+            ..SearchQuery::default()
+        })?;
+        assert_eq!(literal.len(), 2);
+        assert!(literal[0].snippet.to_ascii_lowercase().contains("needle"));
+
+        let regex = store.search(&SearchQuery {
+            pattern: "mamm?al".into(),
+            mode: SearchMode::Regex,
+            cwd: None,
+            case_sensitive: false,
+            limit: 20,
+        })?;
+        assert_eq!(regex.len(), 1);
+        assert_eq!(regex[0].role, Role::User);
+
+        let field_name = store.search(&SearchQuery {
+            pattern: "tool_use_id".into(),
+            ..SearchQuery::default()
+        })?;
+        assert!(field_name.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn exports_json_jsonl_and_markdown() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        store.create_session(meta)?;
+        store.set_title(&id, "Test title")?;
+        let tool_call = ShapeToolUse::new("c1", "Bash", json!({"command": "echo hi"}));
+        let messages = vec![
+            Message::user_text("question".into()),
+            Message::model_content(Content::Parts(vec![
+                ContentPart::Thinking {
+                    text: "a thought".into(),
+                    signature: None,
+                },
+                ContentPart::Text("answer".into()),
+                ContentPart::ToolUse(tool_call),
+            ])),
+            Message::user(Content::Parts(vec![ContentPart::ToolResult(
+                ante_llm::types::ToolResult {
+                    tool_use_id: "c1".into(),
+                    content: Content::text("hi".into()),
+                    is_error: false,
+                },
+            )])),
+        ];
+        store.append_messages(&id, &messages)?;
+
+        let mut json = Vec::new();
+        store.export(&id, ExportFormat::Json, &mut json)?;
+        let parsed: Vec<Message> = serde_json::from_slice(&json)?;
+        assert_eq!(parsed.len(), 3);
+
+        let mut jsonl = Vec::new();
+        store.export(&id, ExportFormat::Jsonl, &mut jsonl)?;
+        assert!(String::from_utf8_lossy(&jsonl).contains("\"type\":\"meta\""));
+
+        let mut markdown = Vec::new();
+        store.export(&id, ExportFormat::Markdown, &mut markdown)?;
+        let markdown = String::from_utf8(markdown)?;
+        assert!(markdown.contains("# Session"));
+        assert!(markdown.contains("Test title"));
+        assert!(markdown.contains("## User"));
+        assert!(markdown.contains("## Assistant"));
+        assert!(markdown.contains("### Thinking"));
+        assert!(markdown.contains("```bash\necho hi"));
+        assert!(markdown.contains("```text\nhi"));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_max_sessions_and_rejects_invalid_ids() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), Some(2))?;
+        let mut ids = Vec::new();
+        for day in 1..=3 {
+            let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, day)?);
+            let id = meta.id;
+            ids.push(id);
+            store.create_session(meta)?;
+            store.append_messages(&id, &[Message::user_text(format!("day {day}"))])?;
+        }
+        let sessions = store.list_sessions(&ListFilter::default())?;
+        assert_eq!(sessions.len(), 2);
+        assert!(!sessions.iter().any(|session| session.id == ids[0]));
+
+        let invalid = Id::new("../x");
+        assert!(validate_session_id(&invalid).is_err());
+        assert!(store.load_transcript(&invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_zero_max_sessions_and_repeated_literal_terms() -> Result<()> {
+        let temp = TempDir::new()?;
+        assert!(
+            SessionStore::open(SessionStoreConfig {
+                dir: Some(temp.path().to_path_buf()),
+                max_sessions: Some(0),
+                transcript_limit_bytes: 1024 * 1024,
+            })
+            .is_err()
+        );
+
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        store.create_session(meta)?;
+        store.append_messages(&id, &[Message::user_text("foo and foo".into())])?;
+        let hits = store.search(&SearchQuery {
+            pattern: "foo foo".into(),
+            ..SearchQuery::default()
+        })?;
+        assert_eq!(hits.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn extracts_only_conversation_content() {
+        let message = Message::model_content(Content::Parts(vec![
+            ContentPart::Thinking {
+                text: "think".into(),
+                signature: None,
+            },
+            ContentPart::ToolUse(ShapeToolUse::new("c", "Bash", json!({"command": "cmd"}))),
+        ]));
+        let text = extract_conversation_text(&message);
+        assert!(text.contains("think"));
+        assert!(text.contains("cmd"));
+        assert!(!text.contains("tool_use"));
+    }
+}
