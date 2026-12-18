@@ -130,6 +130,7 @@ pub(crate) struct App {
     theme_index: usize,
     thinking_index: Option<usize>,
     thinking_started: Option<Instant>,
+    turn_started: Option<Instant>,
     active_session: Option<Id>,
     pub(crate) widget: Option<InteractiveWidget>,
     available_models: Vec<ModelSpec>,
@@ -175,6 +176,7 @@ impl App {
             theme_index: 0,
             thinking_index: None,
             thinking_started: None,
+            turn_started: None,
             active_session: None,
             widget: None,
             available_models: Vec::new(),
@@ -212,6 +214,7 @@ impl App {
         self.max_scroll = 0;
         self.thinking_index = None;
         self.thinking_started = None;
+        self.turn_started = None;
     }
 
     pub(crate) fn theme(&self) -> &Theme {
@@ -239,6 +242,44 @@ impl App {
             self.state,
             RunState::Thinking | RunState::ExecutingTool | RunState::WaitingForTool
         )
+    }
+
+    pub(crate) fn active_action_name(&self) -> Option<&'static str> {
+        match self.state {
+            RunState::Thinking => {
+                if self.streaming {
+                    Some("Responding")
+                } else {
+                    Some("Thinking")
+                }
+            }
+            RunState::ExecutingTool => {
+                let running = self
+                    .entries
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match &entry.kind {
+                        EntryKind::Tool(tool) if tool.status == ToolStatus::Running => {
+                            Some(tool.name.as_str())
+                        }
+                        _ => None,
+                    });
+                match running {
+                    Some("Bash") => Some("Running Bash"),
+                    Some(_) => Some("Running tool"),
+                    None => Some("Executing tool"),
+                }
+            }
+            RunState::WaitingForTool => Some("Thinking"),
+            RunState::Idle | RunState::Completed | RunState::Failed | RunState::Interrupted => None,
+        }
+    }
+
+    pub(crate) fn turn_elapsed(&self) -> Option<Duration> {
+        self.is_busy().then(|| {
+            self.turn_started
+                .map_or(Duration::ZERO, |started| started.elapsed())
+        })
     }
 
     pub(crate) fn live_thinking_elapsed(&self, index: usize) -> Option<Duration> {
@@ -277,6 +318,7 @@ impl App {
     fn begin_turn(&mut self) {
         self.thinking_index = None;
         self.thinking_started = None;
+        self.turn_started = Some(Instant::now());
         self.state = RunState::Thinking;
         self.streaming = false;
         self.usage = None;
@@ -551,6 +593,7 @@ impl App {
                 self.max_scroll = 0;
                 self.thinking_index = None;
                 self.thinking_started = None;
+                self.turn_started = None;
                 self.active_session = None;
                 Action::send(Op::StartSession(self.base_request.clone()))
             }
@@ -837,6 +880,7 @@ impl App {
         match event {
             Evt::SessionStart(info) | Evt::SessionUpdated(info) => self.apply_session_info(&info),
             Evt::TurnStart { .. } => {
+                self.turn_started.get_or_insert_with(Instant::now);
                 self.state = RunState::Thinking;
             }
             Evt::ThinkingDelta(delta) => self.add_thinking_delta(&delta),
@@ -912,20 +956,7 @@ impl App {
                     self.state = RunState::Failed;
                 }
             }
-            Evt::TurnEnd { status, .. } => {
-                self.finish_turn_thinking();
-                self.finish_running_tools(matches!(status, TurnEndStatus::Interrupted { .. }));
-                self.state = match &status {
-                    TurnEndStatus::Completed => RunState::Completed,
-                    TurnEndStatus::Interrupted { .. } => RunState::Interrupted,
-                    TurnEndStatus::Error(notice) => {
-                        self.push_entry(EntryKind::Error(notice.to_string()));
-                        RunState::Failed
-                    }
-                };
-                self.streaming = false;
-                self.prune_empty_assistant_entries();
-            }
+            Evt::TurnEnd { status, .. } => self.finish_turn(&status),
             Evt::UsageUpdate { usage, context } => {
                 self.usage = Some(usage);
                 if let Some(context) = context {
@@ -934,6 +965,22 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn finish_turn(&mut self, status: &TurnEndStatus) {
+        self.finish_turn_thinking();
+        self.finish_running_tools(matches!(status, TurnEndStatus::Interrupted { .. }));
+        self.state = match status {
+            TurnEndStatus::Completed => RunState::Completed,
+            TurnEndStatus::Interrupted { .. } => RunState::Interrupted,
+            TurnEndStatus::Error(notice) => {
+                self.push_entry(EntryKind::Error(notice.to_string()));
+                RunState::Failed
+            }
+        };
+        self.turn_started = None;
+        self.streaming = false;
+        self.prune_empty_assistant_entries();
     }
 
     fn apply_session_info(&mut self, info: &SessionInfo) {
@@ -1751,7 +1798,7 @@ mod tests {
         app.project_name = "kmet".into();
         app.branch = "master".into();
         app.session_name = Some("hey".into());
-        app.state = RunState::ExecutingTool;
+        app.state = RunState::Idle;
 
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let buffer = terminal.backend().buffer();
@@ -1762,6 +1809,45 @@ mod tests {
         assert_eq!(status.fg, Theme::dark().palette.secondary);
         assert!(!status.modifier.contains(ratatui::style::Modifier::DIM));
         assert_ne!(status.fg, Theme::dark().palette.accent);
+        Ok(())
+    }
+
+    #[test]
+    fn busy_action_line_blinks_and_uses_theme_accent() -> Result<()> {
+        let symbols = Symbols::unicode("❯".into());
+        assert_eq!(
+            ui::components::action_line::symbol_for_elapsed(&symbols, Duration::from_millis(0)),
+            "◇"
+        );
+        assert_eq!(
+            ui::components::action_line::symbol_for_elapsed(&symbols, Duration::from_millis(500)),
+            "◆"
+        );
+        assert_eq!(
+            ui::components::action_line::symbol_for_elapsed(&symbols, Duration::from_millis(1000)),
+            "◇"
+        );
+
+        let backend = TestBackend::new(120, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.state = RunState::Thinking;
+        app.turn_started = Instant::now().checked_sub(Duration::from_secs(3));
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let action_row: String = (0..120).map(|x| buffer[(x, 7)].symbol()).collect();
+        assert!(action_row.contains("Thinking (esc / ctrl-c to interrupt · 3s)"));
+        let symbol_cell = &buffer[(3, 7)];
+        assert!(matches!(symbol_cell.symbol(), "◇" | "◆"));
+        assert_eq!(symbol_cell.fg, Theme::dark().palette.accent);
+        let label_cell = &buffer[(5, 7)];
+        assert_eq!(label_cell.symbol(), "T");
+        assert_eq!(label_cell.fg, Theme::dark().palette.accent);
+        let hint_x = 3 + "◇ Thinking ".chars().count();
+        let hint_cell = &buffer[(u16::try_from(hint_x).unwrap_or(0), 7)];
+        assert_eq!(hint_cell.symbol(), "(");
+        assert_eq!(hint_cell.fg, Theme::dark().palette.muted);
         Ok(())
     }
 

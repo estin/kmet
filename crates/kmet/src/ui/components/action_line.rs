@@ -1,0 +1,55 @@
+//! Live action indicator shown while the agent is evaluating a turn.
+
+use std::time::Duration;
+
+use ratatui::{
+    Frame,
+    layout::Rect,
+    text::{Line, Span},
+    widgets::Paragraph,
+};
+use unicode_width::UnicodeWidthStr;
+
+use crate::App;
+use crate::ui::layout::content_area;
+use crate::ui::styles::Styles;
+use crate::ui::symbols::Symbols;
+use crate::ui::truncate_to_width;
+
+const BLINK_INTERVAL_MS: u128 = 500;
+
+pub(crate) fn symbol_for_elapsed(symbols: &Symbols, elapsed: Duration) -> &'static str {
+    if (elapsed.as_millis() / BLINK_INTERVAL_MS).is_multiple_of(2) {
+        symbols.active
+    } else {
+        symbols.active_filled
+    }
+}
+
+pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
+    let Some(action) = app.active_action_name() else {
+        return;
+    };
+    let area = content_area(area);
+    if area.width == 0 {
+        return;
+    }
+
+    let elapsed = app.turn_elapsed().unwrap_or_default();
+    let symbol = symbol_for_elapsed(&app.symbols, elapsed);
+    let lead = format!("{symbol} {action}");
+    let width = usize::from(area.width);
+    let lead_text = truncate_to_width(&lead, width);
+    let mut spans = vec![Span::styled(lead_text.clone(), styles.accent())];
+
+    let remaining = width.saturating_sub(lead_text.width());
+    if remaining > 0 {
+        let detail = format!(" (esc / ctrl-c to interrupt · {}s)", elapsed.as_secs());
+        let detail_text = truncate_to_width(&detail, remaining);
+        if !detail_text.is_empty() {
+            spans.push(Span::styled(detail_text, styles.muted()));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}

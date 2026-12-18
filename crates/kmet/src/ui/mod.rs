@@ -28,8 +28,11 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
         .widget
         .as_ref()
         .map_or(0, |widget| widget.desired_height(max_widget_height));
-    let regions = layout::split(frame.area(), input_lines, widget_height);
+    let regions = layout::split(frame.area(), input_lines, widget_height, app.is_busy());
     draw_conversation(frame, regions.conversation, app, styles);
+    if let Some(area) = regions.action {
+        components::action_line::draw(frame, area, app, styles);
+    }
     components::composer::draw(frame, regions.composer, app, styles);
     if let (Some(area), Some(widget)) = (regions.widget, app.widget.as_mut()) {
         let symbols = &app.symbols;

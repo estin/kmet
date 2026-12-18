@@ -6,6 +6,7 @@ use crate::ui::styles::Styles;
 use crate::ui::symbols::Symbols;
 use crate::{Entry, EntryKind};
 
+pub(crate) mod action_line;
 pub(crate) mod composer;
 pub(crate) mod message;
 pub(crate) mod picker;
