@@ -63,10 +63,9 @@
             cargoLock = {
               lockFile = ./Cargo.lock;
             };
-            # nixpkgs's cargo setup hook makes aws-lc-sys link the
-            # system AWS-LC library instead of building its own copy.
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.aws-lc ];
+            # nixpkgs's cargo hook otherwise forces aws-lc and zstd to
+            # link against system libraries; use the vendored crates.
+            dontCargoUseSystemLibs = true;
             meta = with pkgs.lib; {
               description = "Kmet: terminal interface for a loyal worker";
               homepage = "https://github.com/estin/kmet";
