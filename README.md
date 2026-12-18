@@ -4,11 +4,18 @@ Kmet is named for a historical Slavic term for a member of the warrior or
 noble-retainer class. Its meaning varied by region and period. This project
 uses the name for a loyal worker who executes difficult assignments.
 
-Kmet runs a local FreeHand coding agent in a terminal interface. The model has
+Kmet runs a local [FreeHand](https://github.com/microsoft/FreeHand) coding agent in a terminal interface. The model has
 one tool, Bash, and manages its own conversation context. The conversation is
 stored in a temporary JSON transcript. The model can edit it through Bash to
 shorten, reorder, or remove past messages before the next request. The system
 prompt and the Bash tool definition stay outside the transcript.
+
+## Why Kmet
+
+Kmet was developed to test a minimal coding agent built around two ideas:
+
+- **[FreeHand](https://github.com/microsoft/FreeHand) harness logic**: Most coding agents hide context management inside the harness (the host program that runs the agent loop) and expose many specialized tools. Kmet gives the model one tool, Bash, and exposes the older conversation history as a JSON file (`$FREEHAND_TRANSCRIPT`). The model controls its own context by editing, shortening, or compacting that file directly through Bash, while the harness protects the stable prefix and recent messages
+- **[Ante](https://github.com/AntigmaLabs/ante) as inspiration**: Kmet is inspired by Ante's minimal terminal experience and agent architecture, and reuses its core building blocks (`ante-llm`, `ante-exec`, and `ante-protocol-shape`) to keep the codebase small and focused
 
 ## Settings
 
