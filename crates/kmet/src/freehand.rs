@@ -2,11 +2,13 @@
 //! the system prompt and the single Bash tool stay outside the transcript.
 
 use std::{
-    env, fs,
+    env,
+    fmt::Write as _,
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ante_exec::{CommandOptions, run_with_timeout};
@@ -18,7 +20,7 @@ use ante_llm::{
     openai::OpenAi,
     openai_compatible::OpenAiCompatible,
     streaming,
-    types::{Content, ContentPart, Message, Role, StreamEvent, ToolResult, ToolUse},
+    types::{Content, ContentPart, Message, Role, StreamEvent, ToolResult, ToolUse, Usage},
 };
 use ante_protocol_shape::{
     ContextWindow, EventMsg, Evt, Id, Op, OpMsg, SessionInfo, SessionRequest, SessionUpdate,
@@ -169,11 +171,13 @@ async fn serve_session(
     let mut session_persisted = false;
     let mut session_prefix: Option<StablePrefix> = None;
     let mut is_new_session = true;
+    let mut meter = Meter::default();
     'session: while let Some(msg) = ops.recv().await {
         let id = msg.id;
         match msg.op {
             Op::StartSession(_) => {
                 start_session(&mut info, &transcript, &events, id);
+                meter = Meter::default();
                 session_persisted = false;
                 session_prefix = None;
                 is_new_session = true;
@@ -203,6 +207,7 @@ async fn serve_session(
                     session_persisted = true;
                     session_prefix = None;
                     is_new_session = false;
+                    meter = Meter::default();
                 } else {
                     session_persisted = false;
                 }
@@ -236,7 +241,7 @@ async fn serve_session(
                     events: &events,
                     store: session_persisted.then_some(store.as_deref()).flatten(),
                 };
-                if !handle_user_turn(&context, text, id, &mut ops).await {
+                if !handle_user_turn(&context, &mut meter, text, id, &mut ops).await {
                     break 'session;
                 }
             }
@@ -254,12 +259,13 @@ async fn serve_session(
 
 async fn handle_user_turn(
     context: &TurnContext<'_>,
+    meter: &mut Meter,
     text: String,
     id: Id,
     ops: &mut mpsc::Receiver<OpMsg>,
 ) -> bool {
     emit(context.events, id, Evt::TurnStart { turn_id: id });
-    let turn = run_turn(context, text, id);
+    let turn = run_turn(context, meter, text, id);
     tokio::pin!(turn);
     let (status, steps) = loop {
         tokio::select! {
@@ -676,35 +682,70 @@ fn context_window(limit_tokens: Option<u32>, used_tokens: u32) -> Option<Context
         })
 }
 
+struct Meter {
+    started_at: Instant,
+    turn: u64,
+    input_tokens: u64,
+    cached_tokens: u64,
+    output_tokens: u64,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Self {
+            started_at: Instant::now(),
+            turn: 0,
+            input_tokens: 0,
+            cached_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+}
+
+impl Meter {
+    fn record_turn(&mut self, usage: Usage, context_limit: Option<u32>) -> Message {
+        self.turn += 1;
+        self.input_tokens += u64::from(usage.input_tokens);
+        self.cached_tokens += u64::from(usage.cache_read_tokens.unwrap_or_default());
+        self.output_tokens += u64::from(usage.output_tokens);
+        let mut context = match usage.total() {
+            0 => "unknown".to_string(),
+            tokens => tokens.to_string(),
+        };
+        if let Some(limit) = context_limit.filter(|limit| *limit > 0) {
+            let _ = write!(context, " / {limit}");
+        }
+        Message::system(format!(
+            "[harness] turn {} | context {context} tokens | total in {} (cached {}) out {} | cost unknown | {:.1} min elapsed",
+            self.turn,
+            self.input_tokens,
+            self.cached_tokens,
+            self.output_tokens,
+            self.started_at.elapsed().as_secs_f64() / 60.0,
+        ))
+    }
+}
+
 fn save_step(
     transcript: &Transcript,
     store: Option<&SessionStore>,
     session_id: Id,
     messages: &mut Vec<Message>,
-    reply: Message,
-    result_message: Option<Message>,
+    added: Vec<Message>,
     edited: Option<Vec<Message>>,
 ) -> Result<()> {
+    let replaced = edited.is_some();
     if let Some(edited) = edited {
         *messages = edited;
-        messages.push(reply);
-        if let Some(result) = result_message {
-            messages.push(result);
-        }
-        transcript.save(messages)?;
-        if let Some(store) = store {
+    }
+    let start = messages.len();
+    messages.extend(added);
+    transcript.save(messages)?;
+    if let Some(store) = store {
+        if replaced {
             store.record_replace(&session_id, messages, ReplaceReason::ModelEdit)?;
-        }
-    } else {
-        let mut added = vec![reply.clone()];
-        messages.push(reply);
-        if let Some(result) = result_message {
-            messages.push(result.clone());
-            added.push(result);
-        }
-        transcript.save(messages)?;
-        if let Some(store) = store {
-            store.append_messages(&session_id, &added)?;
+        } else {
+            store.append_messages(&session_id, &messages[start..])?;
         }
     }
     Ok(())
@@ -749,7 +790,12 @@ async fn run_tool_calls(
     (results, ran_tool)
 }
 
-async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usize> {
+async fn run_turn(
+    context: &TurnContext<'_>,
+    meter: &mut Meter,
+    text: String,
+    id: Id,
+) -> Result<usize> {
     let TurnContext {
         client,
         info,
@@ -800,18 +846,17 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
             None
         };
         let done = results.is_empty();
-        let result_message = if done {
-            None
-        } else {
-            Some(Message::user(Content::Parts(results)))
-        };
+        let mut added = vec![reply];
+        if !done {
+            added.push(Message::user(Content::Parts(results)));
+        }
+        added.push(meter.record_turn(usage, info.model.context_limit));
         save_step(
             transcript,
             *store,
             info.session_id,
             &mut messages,
-            reply,
-            result_message,
+            added,
             edited,
         )?;
         if done {
@@ -1080,7 +1125,12 @@ mod tests {
             Ok(Box::pin(futures_util::stream::iter([
                 Ok(event),
                 Ok(StreamEvent::MessageStop {
-                    usage: ante_llm::types::Usage::default(),
+                    usage: Usage {
+                        input_tokens: if requests.len() == 1 { 100 } else { 120 },
+                        output_tokens: 20,
+                        cache_read_tokens: Some(50),
+                        ..Usage::default()
+                    },
                     stop_reason: None,
                 }),
             ])))
@@ -1092,9 +1142,13 @@ mod tests {
             command,
             requests: Mutex::default(),
         };
-        let info = SessionInfo::default();
+        let mut info = SessionInfo::default();
+        info.model.context_limit = Some(200_000);
         let transcript = Transcript::new(1024 * 1024, 0)?;
-        transcript.save(&[Message::model("obsolete history".into())])?;
+        transcript.save(&[
+            Message::model("obsolete history".into()),
+            Message::system("[harness] turn 1 | context 30 tokens | total in 20 (cached 0) out 10 | cost unknown | 0.1 min elapsed".into()),
+        ])?;
         let (events, mut rx) = mpsc::unbounded_channel();
         let (settings, prefix) = test_agent_settings(&transcript, 0)?;
         let context = TurnContext {
@@ -1106,15 +1160,19 @@ mod tests {
             events: &events,
             store: None,
         };
-        run_turn(&context, "task".into(), Id::op()).await?;
+        run_turn(&context, &mut Meter::default(), "task".into(), Id::op()).await?;
         drop(events);
         let mut emitted = Vec::new();
         while let Some(msg) = rx.recv().await {
             emitted.push(msg);
         }
         let saved = transcript.load()?;
+        assert_eq!(saved[saved.len() - 2].content.as_text(), "done");
         let last = saved.last().context("transcript has a last message")?;
-        assert_eq!(last.content.as_text(), "done");
+        assert_eq!(last.role, Role::System);
+        assert!(last.content.as_text().starts_with(
+            "[harness] turn 2 | context 140 / 200000 tokens | total in 220 (cached 100) out 40 | cost unknown | "
+        ));
         let mut requests = client
             .requests
             .into_inner()
@@ -1142,7 +1200,7 @@ mod tests {
         let Some(summary) = summary else {
             bail!("expected CompactEnd event after transcript edit");
         };
-        assert!(summary.starts_with("Context compacted: 2 -> 1 msgs"));
+        assert!(summary.starts_with("Context compacted: 3 -> 1 msgs"));
         assert!(summary.contains("[user] short"));
 
         let (_, untouched) = simulate_with_events("true".into()).await?;
@@ -1159,7 +1217,7 @@ mod tests {
         let replacement = Message::user_text("short version".into());
         let json = serde_json::to_string(&[&replacement])?;
         let next = simulate(format!("printf '%s' '{json}' > \"$FREEHAND_TRANSCRIPT\"")).await?;
-        assert_eq!(next.messages.len(), 3);
+        assert_eq!(next.messages.len(), 4);
         assert_eq!(next.messages[0].role, replacement.role);
         assert_eq!(next.messages[0].content, replacement.content);
         let Some(call) = next.messages[1].content.tool_uses().next() else {
@@ -1172,6 +1230,11 @@ mod tests {
         assert!(
             matches!(part, ContentPart::ToolResult(result) if !result.is_error && result.tool_use_id == "c1")
         );
+        let note = &next.messages[3];
+        assert_eq!(note.role, Role::System);
+        assert!(note.content.as_text().starts_with(
+            "[harness] turn 1 | context 120 / 200000 tokens | total in 100 (cached 50) out 20 | cost unknown | "
+        ));
         Ok(())
     }
 
@@ -1179,8 +1242,8 @@ mod tests {
     async fn invalid_edit_keeps_the_last_valid_history() -> Result<()> {
         let next = simulate("echo invalid > \"$FREEHAND_TRANSCRIPT\"".into()).await?;
         assert_eq!(next.messages[0].content.as_text(), "obsolete history");
-        assert_eq!(next.messages[1].content.as_text(), "task");
-        let Some(part) = next.messages[3].content.parts().first() else {
+        assert_eq!(next.messages[2].content.as_text(), "task");
+        let Some(part) = next.messages[4].content.parts().first() else {
             bail!("missing tool result");
         };
         assert!(
@@ -1230,7 +1293,7 @@ mod tests {
             events: &events,
             store: Some(&store),
         };
-        run_turn(&context, "task".into(), Id::op()).await?;
+        run_turn(&context, &mut Meter::default(), "task".into(), Id::op()).await?;
 
         let saved = transcript.load()?;
         let loaded = store.load_transcript(&info.session_id)?;
@@ -1461,7 +1524,7 @@ mod tests {
             events: &events,
             store: Some(&store),
         };
-        run_turn(&context, "task".into(), Id::op()).await?;
+        run_turn(&context, &mut Meter::default(), "task".into(), Id::op()).await?;
 
         let saved = transcript.load()?;
         let loaded = store.load_transcript(&info.session_id)?;
@@ -1642,7 +1705,13 @@ mod tests {
             store: None,
         };
 
-        run_turn(&context, "latest task".into(), Id::op()).await?;
+        run_turn(
+            &context,
+            &mut Meter::default(),
+            "latest task".into(),
+            Id::op(),
+        )
+        .await?;
         let requests = client
             .requests
             .into_inner()
@@ -1655,7 +1724,7 @@ mod tests {
 
         // Second request keeps edited history + preserved recent context + latest tool call/result.
         let next = &requests[1];
-        assert_eq!(next.messages.len(), 5);
+        assert_eq!(next.messages.len(), 6);
         assert_eq!(next.messages[0].content.as_text(), "compacted");
         assert_eq!(next.messages[1].content.as_text(), "recent question");
         assert_eq!(next.messages[2].content.as_text(), "latest task");
@@ -1664,6 +1733,13 @@ mod tests {
             next.messages[4].content.parts().first(),
             Some(ContentPart::ToolResult(_))
         ));
+        assert_eq!(next.messages[5].role, Role::System);
+        assert!(
+            next.messages[5]
+                .content
+                .as_text()
+                .starts_with("[harness] turn 1")
+        );
         Ok(())
     }
 

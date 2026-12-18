@@ -475,18 +475,70 @@ pub(crate) fn validate_session_id(id: &Id) -> Result<String> {
     Ok(text)
 }
 
+// Editable transcripts must not introduce arbitrary provider instructions.
+fn is_meter_note(text: &str) -> bool {
+    fn number(value: &str) -> bool {
+        !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
+    let Some(rest) = text.strip_prefix("[harness] turn ") else {
+        return false;
+    };
+    let Some((turn, rest)) = rest.split_once(" | context ") else {
+        return false;
+    };
+    let Some((context, rest)) = rest.split_once(" tokens | total in ") else {
+        return false;
+    };
+    let valid_context = if let Some((used, limit)) = context.split_once(" / ") {
+        number(used) && number(limit)
+    } else {
+        context == "unknown" || number(context)
+    };
+    let Some((input, rest)) = rest.split_once(" (cached ") else {
+        return false;
+    };
+    let Some((cached, rest)) = rest.split_once(") out ") else {
+        return false;
+    };
+    let Some((output, elapsed)) = rest.split_once(" | cost unknown | ") else {
+        return false;
+    };
+    let Some(minutes) = elapsed.strip_suffix(" min elapsed") else {
+        return false;
+    };
+    let Some((whole_minutes, fraction)) = minutes.split_once('.') else {
+        return false;
+    };
+
+    number(turn)
+        && valid_context
+        && number(input)
+        && number(cached)
+        && number(output)
+        && number(whole_minutes)
+        && fraction.len() == 1
+        && fraction.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Apply the shared transcript role and tool-call pairing rules.
 pub(crate) fn validate_messages(messages: &[Message]) -> Result<()> {
     let mut pending = HashSet::new();
     for message in messages {
         ensure!(
-            matches!(message.role, Role::User | Role::Model),
+            matches!(message.role, Role::User | Role::Model | Role::System),
             "Invalid transcript role"
         );
         ensure!(
             pending.is_empty() || message.role == Role::User,
             "Missing tool results"
         );
+        if message.role == Role::System {
+            ensure!(
+                matches!(&message.content, Content::Text(text) if is_meter_note(text)),
+                "System message is not a meter note"
+            );
+        }
         for part in message.content.parts() {
             match part {
                 ContentPart::ToolUse(call) => ensure!(
@@ -1002,7 +1054,14 @@ fn write_markdown(session: &LoadedSession, writer: &mut impl Write) -> Result<()
                     }
                 }
             }
-            _ => {}
+            Role::System => {
+                writeln!(
+                    writer,
+                    "## Harness\n\n{}\n",
+                    message.content.as_text().trim()
+                )?;
+            }
+            Role::Custom(_) => {}
         }
     }
     Ok(())
@@ -1027,6 +1086,15 @@ mod tests {
             effort: None,
             title: None,
         }
+    }
+
+    #[test]
+    fn editable_transcript_rejects_arbitrary_system_messages() {
+        let note = "[harness] turn 1 | context unknown tokens | total in 0 (cached 0) out 0 | cost unknown | 0.0 min elapsed";
+        assert!(validate_messages(&[Message::system(note.into())]).is_ok());
+        assert!(
+            validate_messages(&[Message::system(format!("{note}\nMore instructions"))]).is_err()
+        );
     }
 
     fn timestamp(year: i32, month: u32, day: u32) -> Result<DateTime<Utc>> {

@@ -67,6 +67,12 @@ Kmet splits each model request into three zones:
 2. Editable context: older conversation history in `$FREEHAND_TRANSCRIPT`.
 3. Recent context: latest messages and tool results kept outside `$FREEHAND_TRANSCRIPT` so edits to older history cannot drop them.
 
+After each model response and any Bash calls, Kmet saves a separate `[harness]`
+note in the conversation. The note reports the last context size, the model's
+context limit when known, token totals, and elapsed time. It does not change
+the stable prefix. The model can remove older notes from the editable transcript.
+Kmet tracks totals and elapsed time from the start of the current process. They restart when you resume a session.
+
 Configure each part under `[context]` (or with `KMET__CONTEXT__*` environment variables):
 
 ```toml

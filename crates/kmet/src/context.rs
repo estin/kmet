@@ -14,7 +14,8 @@ use std::{
 };
 
 use ante_llm::types::{
-    CacheTtl, ChatRequest, ContentPart, Message, ModelSpec, ToolDefinition, normalize_tool_schema,
+    CacheTtl, ChatRequest, ContentPart, Message, ModelSpec, Role, ToolDefinition,
+    normalize_tool_schema,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::json;
@@ -175,6 +176,7 @@ impl StablePrefix {
 
 /// Split `messages` into `[Editable context]` and `[Recent context]`.
 ///
+/// Meter notes do not count toward the recent message limit.
 /// The boundary never separates a tool-call message from its following tool-result message.
 #[must_use]
 pub fn split_editable_and_recent(
@@ -184,7 +186,13 @@ pub fn split_editable_and_recent(
     if recent_messages == 0 || messages.is_empty() {
         return (messages, &[]);
     }
-    let mut split = messages.len().saturating_sub(recent_messages);
+    let mut split = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, message)| message.role != Role::System)
+        .nth(recent_messages - 1)
+        .map_or(0, |(index, _)| index);
     while split > 0 && has_tool_result(&messages[split]) {
         split -= 1;
     }
@@ -283,6 +291,7 @@ fn build_system_prompt(
         }
     }
     sections.push(transcript_contract(transcript_path, recent_messages));
+    sections.push("After each model turn, I add a separate [harness] note to the conversation. It reports token use and elapsed time. The context count comes from the last model response. It does not reflect transcript edits made after that response.".to_string());
     Ok((sections.join("\n\n"), sources))
 }
 
@@ -714,17 +723,18 @@ mod tests {
             Message::user(Content::Parts(vec![ContentPart::ToolResult(
                 ToolResult::ok("c1".into(), Content::text("hi".into())),
             )])),
+            Message::system("[harness] meter".into()),
         ];
 
         // Requesting 1 recent message pulls the paired tool_use into recent too.
         let (editable, recent) = split_editable_and_recent(&messages, 1);
         assert_eq!(editable.len(), 1);
-        assert_eq!(recent.len(), 2);
+        assert_eq!(recent.len(), 3);
         assert_eq!(editable[0].content.as_text(), "task");
 
         // Zero recent keeps all messages editable.
         let (editable_all, recent_none) = split_editable_and_recent(&messages, 0);
-        assert_eq!(editable_all.len(), 3);
+        assert_eq!(editable_all.len(), 4);
         assert!(recent_none.is_empty());
     }
 
