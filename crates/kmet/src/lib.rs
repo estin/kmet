@@ -1094,7 +1094,7 @@ mod tests {
             markers.push(marker);
         }
         assert_eq!(markers.len(), 7);
-        assert!(styles.accent().fg.is_some());
+        assert!(styles.prompt_prefix().fg.is_some());
     }
 
     #[test]
@@ -1363,10 +1363,10 @@ mod tests {
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let collapsed = buffer_text(terminal.backend().buffer());
         assert!(collapsed.contains("● Bash: cd /tmp && echo hi · 58.4s"));
-        assert!(collapsed.contains("├─ $ cd /tmp && echo hi"));
         assert!(collapsed.contains("line 0"));
         assert!(collapsed.contains("… +6 lines · ctrl+o for full"));
-        assert!(collapsed.contains("└─ ✓ completed"));
+        assert!(collapsed.contains("└─ $ cd /tmp && echo hi"));
+        assert!(!collapsed.contains("completed"));
         assert!(!collapsed.contains("line 9"));
 
         let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));

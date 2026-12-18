@@ -44,6 +44,11 @@ pub(crate) fn lines(
             ),
             styles.tool_output(),
         )));
+    } else if expanded && all.len() > COLLAPSED_LINES {
+        lines.push(Line::from(Span::styled(
+            format!("{prefix}{} ctrl+o collapse", symbols.collapsed),
+            styles.tool_output(),
+        )));
     }
     lines
 }

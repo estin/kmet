@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use ratatui::text::{Line, Span, Text};
 
+use crate::ToolEntry;
 use crate::ui::components::tool_output;
 use crate::ui::styles::Styles;
 use crate::ui::symbols::Symbols;
 use crate::ui::{format_duration, truncate_to_width};
-use crate::{ToolEntry, ToolStatus};
 
 pub(crate) fn text(
     tool: &ToolEntry,
@@ -38,11 +38,11 @@ pub(crate) fn text(
     ])];
 
     let command_lines: Vec<&str> = tool.command.split('\n').collect();
-    let command_prefix = format!("  {} $ ", symbols.branch);
-    let continuation = format!("  {}    ", symbols.continuation);
+    let first_prefix = format!("  {} $ ", symbols.last_branch);
+    let continuation = "       ".to_string();
     for (index, command_line) in command_lines.iter().enumerate() {
         let prefix = if index == 0 {
-            command_prefix.clone()
+            first_prefix.clone()
         } else {
             continuation.clone()
         };
@@ -53,30 +53,7 @@ pub(crate) fn text(
     }
 
     let output_lines = tool_output::lines(&tool.output, expanded, &continuation, styles, symbols);
-    let total_output_lines = if tool.output.is_empty() {
-        0
-    } else {
-        tool.output.trim_end_matches(['\n', '\r']).lines().count()
-    };
     lines.extend(output_lines);
-
-    let (status_symbol, status_label, status_style) = match tool.status {
-        ToolStatus::Running => (symbols.active, "running", styles.accent()),
-        ToolStatus::Completed => (symbols.success, "completed", styles.success()),
-        ToolStatus::Failed => (symbols.failure, "failed", styles.error()),
-    };
-    let collapse_hint = if expanded && total_output_lines > tool_output::COLLAPSED_LINES {
-        " · ctrl+o collapse"
-    } else {
-        ""
-    };
-    lines.push(Line::from(vec![
-        Span::styled(format!("  {} ", symbols.last_branch), styles.muted()),
-        Span::styled(
-            format!("{status_symbol} {status_label}{collapse_hint}"),
-            status_style,
-        ),
-    ]));
 
     Text::from(lines)
 }

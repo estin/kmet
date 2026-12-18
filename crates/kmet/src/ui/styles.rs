@@ -28,10 +28,6 @@ impl Styles {
         Style::new().fg(self.palette.muted)
     }
 
-    pub(crate) fn accent(self) -> Style {
-        Style::new().fg(self.palette.accent)
-    }
-
     pub(crate) fn prompt_prefix(self) -> Style {
         Style::new().fg(self.palette.accent)
     }
@@ -107,10 +103,6 @@ impl Styles {
 
     pub(crate) fn tool_output(self) -> Style {
         Style::new().fg(self.palette.muted)
-    }
-
-    pub(crate) fn success(self) -> Style {
-        Style::new().fg(self.palette.success)
     }
 
     pub(crate) fn error(self) -> Style {
