@@ -204,6 +204,7 @@ pub(crate) enum KeyCommand {
     ScrollDown,
     ClearInput,
     ShowKeybindings,
+    CopyLastOutput,
     NoOp,
     /// Run a slash command (configured as `:model` or `/model`).
     Slash(String),
@@ -249,6 +250,7 @@ impl KeyCommand {
             "scroll_down" => Self::ScrollDown,
             "clear_input" => Self::ClearInput,
             "show_keybindings" => Self::ShowKeybindings,
+            "copy_last_output" => Self::CopyLastOutput,
             "no_op" => Self::NoOp,
             other => bail!("unknown keybinding command '{other}'"),
         };
@@ -282,6 +284,7 @@ impl KeyCommand {
             Self::ScrollDown => "scroll_down".into(),
             Self::ClearInput => "clear_input".into(),
             Self::ShowKeybindings => "show_keybindings".into(),
+            Self::CopyLastOutput => "copy_last_output".into(),
             Self::NoOp => "no_op".into(),
             Self::Slash(cmd) => format!(":{cmd}"),
         }
@@ -314,6 +317,7 @@ impl KeyCommand {
             Self::ScrollDown => "Scroll conversation down one line".into(),
             Self::ClearInput => "Clear the draft prompt".into(),
             Self::ShowKeybindings => "Open the keybindings popup".into(),
+            Self::CopyLastOutput => "Copy the last model output to clipboard".into(),
             Self::NoOp => "Unbound".into(),
             Self::Slash(cmd) => format!("Run /{cmd}"),
         }

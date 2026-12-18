@@ -25,6 +25,8 @@ use crossterm::{
 use ratatui::DefaultTerminal;
 
 mod client;
+mod clipboard;
+mod commands;
 mod context;
 mod editor;
 mod freehand;
@@ -37,6 +39,7 @@ mod widget;
 
 use chrono::{DateTime, Local, Utc};
 use client::Client;
+use commands::SlashSuggest;
 use keybindings::{KeyBindings, KeyCommand};
 use session_store::{
     ExportFormat, ListFilter, LoadedSession, SearchHit, SearchQuery, SessionStore,
@@ -102,6 +105,7 @@ enum Action {
     Quit,
     Send(Box<Op>),
     OpenEditor,
+    Copy(String),
     LoadWidget(WidgetLoad),
 }
 
@@ -139,6 +143,7 @@ pub(crate) struct App {
     turn_started: Option<Instant>,
     active_session: Option<Id>,
     pub(crate) widget: Option<InteractiveWidget>,
+    pub(crate) suggest: SlashSuggest,
     available_models: Vec<ModelSpec>,
     keybindings: KeyBindings,
 }
@@ -190,6 +195,7 @@ impl App {
             turn_started: None,
             active_session: None,
             widget: None,
+            suggest: SlashSuggest::default(),
             available_models: Vec::new(),
             keybindings,
         };
@@ -330,6 +336,14 @@ impl App {
     fn set_input(&mut self, text: String) {
         self.cursor = text.len();
         self.input = text;
+        self.suggest.reset();
+    }
+
+    pub(crate) fn inline_slash_hint(&self) -> Option<String> {
+        if self.widget.is_some() || self.is_busy() || self.cursor != self.input.len() {
+            return None;
+        }
+        self.suggest.inline_hint(&self.input)
     }
 
     fn begin_turn(&mut self) {
@@ -507,6 +521,11 @@ impl App {
                 }
             };
         }
+        if !self.is_busy()
+            && let Some(action) = self.handle_suggest_key(key)
+        {
+            return action;
+        }
         if let Some(commands) = self.keybindings.lookup(key).map(<[KeyCommand]>::to_vec) {
             let mut action = Action::None;
             for command in commands {
@@ -529,6 +548,90 @@ impl App {
         Action::None
     }
 
+    fn handle_suggest_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let matches = self.suggest.matches(&self.input);
+        if matches.is_empty() {
+            return None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        if ctrl && !alt {
+            match key.code {
+                KeyCode::Char('p') => {
+                    self.suggest.move_up(matches.len());
+                    return Some(Action::None);
+                }
+                KeyCode::Char('n') => {
+                    self.suggest.move_down(matches.len());
+                    return Some(Action::None);
+                }
+                _ => return None,
+            }
+        }
+        if alt {
+            return None;
+        }
+
+        match key.code {
+            KeyCode::Up if !shift => {
+                self.suggest.move_up(matches.len());
+                Some(Action::None)
+            }
+            KeyCode::Down if !shift => {
+                self.suggest.move_down(matches.len());
+                Some(Action::None)
+            }
+            KeyCode::Esc => {
+                self.suggest.dismiss();
+                Some(Action::None)
+            }
+            KeyCode::Tab if !shift => {
+                if let Some(spec) = self.suggest.selected_match(&self.input) {
+                    self.apply_slash_completion(spec);
+                }
+                Some(Action::None)
+            }
+            KeyCode::Right if !shift && self.cursor == self.input.len() => {
+                if let Some(spec) = self.suggest.selected_match(&self.input) {
+                    self.apply_slash_completion(spec);
+                    return Some(Action::None);
+                }
+                None
+            }
+            KeyCode::Enter if !shift => {
+                let query = self.input.strip_prefix('/').unwrap_or_default();
+                if commands::find_command(query).is_some() {
+                    return None;
+                }
+                let spec = self.suggest.selected_match(&self.input)?;
+                if spec.takes_args {
+                    self.apply_slash_completion(spec);
+                    Some(Action::None)
+                } else {
+                    self.input = format!("/{}", spec.name);
+                    self.cursor = self.input.len();
+                    self.suggest.reset();
+                    Some(self.submit_input())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_slash_completion(&mut self, spec: &commands::SlashCommandSpec) {
+        if spec.takes_args {
+            self.input = format!("/{} ", spec.name);
+            self.cursor = self.input.len();
+            self.suggest.reset();
+        } else {
+            self.input = format!("/{}", spec.name);
+            self.cursor = self.input.len();
+            self.suggest.dismiss();
+        }
+    }
+
     fn execute_key_command(&mut self, command: &KeyCommand) -> Action {
         match command {
             KeyCommand::Submit => return self.submit_input(),
@@ -546,6 +649,7 @@ impl App {
                 }
                 self.input.clear();
                 self.cursor = 0;
+                self.suggest.reset();
             }
             KeyCommand::Quit => return Action::Quit,
             KeyCommand::QuitIfEmpty if self.input.is_empty() && !self.is_busy() => {
@@ -582,8 +686,10 @@ impl App {
             KeyCommand::ClearInput => {
                 self.input.clear();
                 self.cursor = 0;
+                self.suggest.reset();
             }
             KeyCommand::ShowKeybindings => self.command_keybindings(),
+            KeyCommand::CopyLastOutput => return self.command_copy(),
             KeyCommand::Slash(cmd) => return self.handle_slash_command(cmd),
         }
         Action::None
@@ -603,6 +709,7 @@ impl App {
         if let Some(slash) = text.strip_prefix('/') {
             self.input.clear();
             self.cursor = 0;
+            self.suggest.reset();
             return self.handle_slash_command(slash);
         }
         if self.session_name.is_none() {
@@ -643,6 +750,7 @@ impl App {
                 Action::send(Op::StartSession(self.base_request.clone()))
             }
             "editor" | "edit" => Action::OpenEditor,
+            "copy" => self.command_copy(),
             "model" | "models" => self.command_model(rest),
             "session" | "sessions" => {
                 self.command_sessions(rest);
@@ -667,10 +775,7 @@ impl App {
                 Action::None
             }
             "help" => {
-                self.push_entry(EntryKind::Info(
-                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Ctrl+O expands thinking and tool output, Esc interrupts, Ctrl+T changes the theme. /keybindings shows active keybindings in a read-only popup. /clear starts a fresh conversation. /model (or /models) chooses a model. /session (or /sessions) browses, searches, and switches sessions. /rename <name> renames the current session. /resume <id> resumes a session. /search <query> searches sessions. /delete <id> deletes a session. /export <id> <md|json|jsonl> [path] exports a session. /quit exits."
-                        .into(),
-                ));
+                self.command_help();
                 Action::None
             }
             other => {
@@ -838,6 +943,24 @@ impl App {
         }
     }
 
+    fn last_assistant_output(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                EntryKind::Assistant(text) if !text.trim().is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
+    fn command_copy(&mut self) -> Action {
+        let Some(text) = self.last_assistant_output() else {
+            self.push_entry(EntryKind::Info("No model output to copy.".into()));
+            return Action::None;
+        };
+        Action::Copy(text.to_string())
+    }
+
     fn command_keybindings(&mut self) {
         let rows = self
             .keybindings
@@ -861,9 +984,33 @@ impl App {
             BrowserColumn::fixed("Command", 24),
             BrowserColumn::fill("Description"),
         ];
+        self.widget = Some(InteractiveWidget::Popup(
+            Popup::new("Keybindings", "No active keybindings.", columns, rows).with_footer_hint(
+                "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/q close · * custom",
+            ),
+        ));
+    }
+
+    fn command_help(&mut self) {
+        let rows = commands::COMMANDS
+            .iter()
+            .map(|spec| PopupRow {
+                cells: vec![
+                    commands::command_label(spec),
+                    spec.args_hint.to_string(),
+                    spec.description.to_string(),
+                ],
+                custom: false,
+            })
+            .collect();
+        let columns = vec![
+            BrowserColumn::fixed("Command", 20),
+            BrowserColumn::fixed("Arguments", 24),
+            BrowserColumn::fill("Description"),
+        ];
         self.widget = Some(InteractiveWidget::Popup(Popup::new(
-            "Keybindings",
-            "No active keybindings.",
+            "Help",
+            "No slash commands available.",
             columns,
             rows,
         )));
@@ -1150,6 +1297,7 @@ impl App {
     fn insert(&mut self, ch: char) {
         self.input.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
+        self.suggest.reset();
     }
 
     fn delete_before_cursor(&mut self) {
@@ -1162,6 +1310,7 @@ impl App {
             .map_or(0, |(index, _)| index);
         self.input.drain(previous..self.cursor);
         self.cursor = previous;
+        self.suggest.reset();
     }
 
     fn delete_at_cursor(&mut self) {
@@ -1170,6 +1319,7 @@ impl App {
         };
         let next = self.cursor + ch.len_utf8();
         self.input.drain(self.cursor..next);
+        self.suggest.reset();
     }
 
     fn move_left(&mut self) {
@@ -1559,6 +1709,15 @@ async fn run_ui(
                     Err(error) => app.push_entry(EntryKind::Error(error)),
                 }
             }
+            Action::Copy(text) => match clipboard::copy_text(&text) {
+                Ok(method) => app.push_entry(EntryKind::Info(format!(
+                    "Copied last model output ({} chars) via {method}.",
+                    text.chars().count()
+                ))),
+                Err(error) => app.push_entry(EntryKind::Error(format!(
+                    "Failed to copy model output: {error}"
+                ))),
+            },
             Action::LoadWidget(load) => {
                 spawn_widget_load(load, client, &widget_tx);
             }
@@ -2886,5 +3045,137 @@ mod tests {
             &entry.kind,
             EntryKind::Error(msg) if msg.contains("Keybindings configuration")
         )));
+    }
+
+    #[test]
+    fn slash_copy_returns_last_non_empty_assistant_output() {
+        let settings = Settings::default();
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+
+        // No model output yet.
+        app.input = "/copy".into();
+        app.cursor = app.input.len();
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Info(msg) if msg.contains("No model output")
+        )));
+
+        // Copies the latest non-empty assistant output, ignoring trailing blank assistant entries.
+        app.push_entry(EntryKind::Assistant("first answer".into()));
+        app.push_entry(EntryKind::User("follow up".into()));
+        app.push_entry(EntryKind::Assistant("latest answer".into()));
+        app.push_entry(EntryKind::Assistant("   ".into()));
+
+        app.input = "/copy".into();
+        app.cursor = app.input.len();
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::Copy(text) if text == "latest answer"));
+    }
+
+    #[test]
+    fn slash_autosuggest_completes_navigates_and_dismisses_on_esc() {
+        let settings = Settings::default();
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+
+        // Typing "/re" suggests /rename and /resume.
+        for ch in "/re".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.inline_slash_hint().as_deref(), Some("name <name>"));
+
+        // Down selects /resume; Tab completes with trailing space for argument.
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.inline_slash_hint().as_deref(), Some("sume <id>"));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input, "/resume ");
+        assert_eq!(app.cursor, app.input.len());
+        assert_eq!(app.inline_slash_hint().as_deref(), Some("<id>"));
+
+        // First Esc hides suggestions without clearing the draft; second Esc clears the draft.
+        app.set_input("/mo".into());
+        assert_ne!(app.suggest.matches(&app.input).len(), 0);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input, "/mo");
+        assert_eq!(app.suggest.matches(&app.input).len(), 0);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input, "");
+    }
+
+    #[test]
+    fn slash_autosuggest_enter_runs_no_arg_command_or_expands_arg_command() {
+        let settings = Settings::default();
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+
+        // Partial prefix for /rename expands with a space instead of failing with usage.
+        app.set_input("/ren".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.input, "/rename ");
+
+        // Partial prefix for /keybindings runs immediately on Enter.
+        app.set_input("/keyb".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+    }
+
+    #[test]
+    fn slash_autosuggest_renders_dropdown_and_inline_hint() -> Result<()> {
+        let settings = Settings::default();
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        app.set_input("/ren".into());
+
+        let backend = ratatui::backend::TestBackend::new(90, 20);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer().clone();
+        let rendered: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Commands (1)"));
+        assert!(rendered.contains("/rename"));
+        assert!(rendered.contains("<name>"));
+        assert!(rendered.contains("Rename the current session"));
+        Ok(())
+    }
+
+    #[test]
+    fn slash_help_opens_read_only_popup_with_commands_and_closes_on_esc() -> Result<()> {
+        let settings = Settings::default();
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+
+        app.set_input("/help".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer().clone();
+        let rendered: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Help"));
+        assert!(rendered.contains("Read-only"));
+        assert!(rendered.contains("/model (/models)"));
+        assert!(rendered.contains("/rename"));
+        assert!(rendered.contains("Rename the current session"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.widget.is_none());
+        Ok(())
     }
 }

@@ -24,10 +24,13 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
 
     let input_lines = to_u16(app.input.split('\n').count());
     let max_widget_height = frame.area().height / 2;
-    let widget_height = app
-        .widget
-        .as_ref()
-        .map_or(0, |widget| widget.desired_height(max_widget_height));
+    let widget_height = if let Some(widget) = app.widget.as_ref() {
+        widget.desired_height(max_widget_height)
+    } else if !app.is_busy() {
+        app.suggest.desired_height(&app.input, max_widget_height)
+    } else {
+        0
+    };
     let full_pane_widget = app
         .widget
         .as_ref()
@@ -45,13 +48,17 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
         components::action_line::draw(frame, area, app, styles);
     }
     components::composer::draw(frame, regions.composer, app, styles);
-    if let (Some(area), Some(widget)) = (regions.widget, app.widget.as_mut()) {
-        let symbols = &app.symbols;
-        match widget {
-            InteractiveWidget::Picker(picker) => {
-                components::picker::draw(frame, area, picker, styles, symbols);
+    if let Some(area) = regions.widget {
+        if let Some(widget) = app.widget.as_mut() {
+            let symbols = &app.symbols;
+            match widget {
+                InteractiveWidget::Picker(picker) => {
+                    components::picker::draw(frame, area, picker, styles, symbols);
+                }
+                InteractiveWidget::Browser(_) | InteractiveWidget::Popup(_) => {}
             }
-            InteractiveWidget::Browser(_) | InteractiveWidget::Popup(_) => {}
+        } else if !app.is_busy() {
+            components::suggestions::draw(frame, area, &app.input, &mut app.suggest, styles);
         }
     }
     components::status_line::draw(frame, regions.status, app, styles);

@@ -164,6 +164,7 @@ pub(crate) struct PopupRow {
 pub(crate) struct Popup {
     pub(crate) title: String,
     pub(crate) empty_message: String,
+    pub(crate) footer_hint: String,
     pub(crate) columns: Vec<BrowserColumn>,
     pub(crate) rows: Vec<PopupRow>,
     pub(crate) scroll: usize,
@@ -171,6 +172,9 @@ pub(crate) struct Popup {
 }
 
 impl Popup {
+    const DEFAULT_FOOTER_HINT: &'static str =
+        "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/q close";
+
     pub(crate) fn new(
         title: impl Into<String>,
         empty_message: impl Into<String>,
@@ -180,11 +184,17 @@ impl Popup {
         Self {
             title: title.into(),
             empty_message: empty_message.into(),
+            footer_hint: Self::DEFAULT_FOOTER_HINT.into(),
             columns,
             rows,
             scroll: 0,
             page_size: 10,
         }
+    }
+
+    pub(crate) fn with_footer_hint(mut self, hint: impl Into<String>) -> Self {
+        self.footer_hint = hint.into();
+        self
     }
 
     pub(crate) fn sync_scroll(&mut self, visible_rows: usize) {

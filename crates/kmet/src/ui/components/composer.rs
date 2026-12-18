@@ -79,6 +79,13 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
                     if !rest.is_empty() {
                         spans.push(Span::styled(rest.to_string(), styles.prompt_active_text()));
                     }
+                } else if let Some(hint) = app.inline_slash_hint() {
+                    let first_end = hint.chars().next().map_or(0, char::len_utf8);
+                    let (first, rest) = hint.split_at(first_end);
+                    spans.push(Span::styled(first.to_string(), styles.prompt_cursor()));
+                    if !rest.is_empty() {
+                        spans.push(Span::styled(rest.to_string(), styles.prompt_placeholder()));
+                    }
                 } else {
                     spans.push(Span::styled(" ".to_string(), styles.prompt_cursor()));
                 }

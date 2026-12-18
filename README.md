@@ -160,6 +160,7 @@ access and environment, not in a sandbox.
 - `Ctrl+T`: cycle Dark, Midnight, and Light themes
 - `PgUp` / `PgDn`: scroll the conversation
 - `/editor`: edit the draft prompt
+- `/copy`: copy the last model output to the clipboard
 - `/clear`: start a fresh conversation
 - `/model` (or `/models`): choose a model interactively, or `/model <id>` to set it directly
 - `/session` (or `/sessions`): open the session browser to filter, search content, and switch sessions
@@ -169,7 +170,7 @@ access and environment, not in a sandbox.
 - `/delete <id>`: delete a saved session
 - `/export <id> <md|json|jsonl> [path]`: export a session
 - `/keybindings` (or `/keys`): view all active keybindings in a read-only popup
-- `/help`: show commands
+- `/help`: view all slash commands in a read-only popup
 - `/quit`: exit
 
 Quitting removes the temporary transcript.

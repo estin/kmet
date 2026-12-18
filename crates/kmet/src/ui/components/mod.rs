@@ -13,6 +13,7 @@ pub(crate) mod message;
 pub(crate) mod picker;
 pub(crate) mod popup;
 pub(crate) mod status_line;
+pub(crate) mod suggestions;
 pub(crate) mod thinking;
 pub(crate) mod tool_execution;
 pub(crate) mod tool_output;

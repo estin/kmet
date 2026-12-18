@@ -1,4 +1,4 @@
-//! Centered read-only modal popup component (used by `/keybindings`).
+//! Centered read-only modal popup component (used by `/help` and `/keybindings`).
 
 use ratatui::{
     Frame,
@@ -65,7 +65,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, popup: &mut Popup, styles: Sty
     }
 
     if inner.height >= 3 {
-        lines.push(footer_line(width, styles));
+        lines.push(footer_line(&popup.footer_hint, width, styles));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -150,8 +150,7 @@ fn row_line(row: &PopupRow, widths: &[usize], styles: Styles) -> Line<'static> {
     Line::from(spans)
 }
 
-fn footer_line(width: usize, styles: Styles) -> Line<'static> {
-    let hint = "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/q close · * custom";
+fn footer_line(hint: &str, width: usize, styles: Styles) -> Line<'static> {
     Line::from(Span::styled(truncate_to_width(hint, width), styles.muted()))
 }
 
