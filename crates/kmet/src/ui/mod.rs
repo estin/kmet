@@ -27,7 +27,8 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     let widget_height = if let Some(widget) = app.widget.as_ref() {
         widget.desired_height(max_widget_height)
     } else if !app.is_busy() {
-        app.suggest.desired_height(&app.input, max_widget_height)
+        app.suggest
+            .desired_height(&app.input, &app.skills, max_widget_height)
     } else {
         0
     };
@@ -58,7 +59,14 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
                 InteractiveWidget::Browser(_) | InteractiveWidget::Popup(_) => {}
             }
         } else if !app.is_busy() {
-            components::suggestions::draw(frame, area, &app.input, &mut app.suggest, styles);
+            components::suggestions::draw(
+                frame,
+                area,
+                &app.input,
+                &mut app.suggest,
+                &app.skills,
+                styles,
+            );
         }
     }
     components::status_line::draw(frame, regions.status, app, styles);

@@ -21,6 +21,22 @@ pub(crate) fn user_text(text: &str, symbols: &Symbols, styles: Styles) -> Text<'
     Text::from(lines)
 }
 
+pub(crate) fn queued_user_text(text: &str, symbols: &Symbols, styles: Styles) -> Text<'static> {
+    let mut lines = Vec::new();
+    for (index, line) in text.split('\n').enumerate() {
+        let prefix = if index == 0 {
+            format!("{} queued ", symbols.prompt)
+        } else {
+            "  ".to_string()
+        };
+        lines.push(Line::from(vec![
+            Span::styled(prefix, styles.muted()),
+            Span::styled(line.to_string(), styles.user_text()),
+        ]));
+    }
+    Text::from(lines)
+}
+
 pub(crate) fn assistant_text(
     text: &str,
     symbols: &Symbols,

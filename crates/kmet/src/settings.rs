@@ -80,6 +80,9 @@ pub struct Settings {
     /// Helix-style keybinding overrides mapping key notation to command(s).
     #[builder(default)]
     pub keys: BTreeMap<String, KeyActionSpec>,
+    /// Skill discovery roots and enable switch.
+    #[builder(default)]
+    pub skills: SkillsSettings,
 }
 
 /// One keybinding target in `[keys]`: a single command string or a command sequence.
@@ -199,6 +202,19 @@ pub struct ToolDefinitionSettings {
     /// JSON Schema for tool arguments, serialized as a JSON string.
     #[builder(default = "{\"type\":\"object\"}")]
     pub input_schema: String,
+}
+
+/// Skill discovery settings.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct SkillsSettings {
+    /// Discover skills and add the skill index to the stable prefix.
+    #[builder(default = true)]
+    pub enabled: bool,
+    /// Explicit skill roots in low to high priority order. Empty uses default roots.
+    #[builder(default)]
+    pub paths: Vec<PathBuf>,
 }
 
 /// Persistent session store settings.
@@ -459,6 +475,35 @@ model = "m"
                 ":clear".into()
             ]))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn skills_defaults_and_toml_overrides() -> bonfig::Result<()> {
+        let defaults = Settings::default();
+        assert!(defaults.skills.enabled);
+        assert_eq!(defaults.skills.paths.len(), 0);
+
+        let disabled = Settings::from_toml("model = \"m\"\n[skills]\nenabled = false")?;
+        assert!(!disabled.skills.enabled);
+        assert_eq!(disabled.skills.paths.len(), 0);
+
+        let explicit = Settings::from_toml(
+            "model = \"m\"\n[skills]\npaths = [\"~/shared-skills\", \"skills\"]",
+        )?;
+        assert!(explicit.skills.enabled);
+        assert_eq!(
+            explicit.skills.paths,
+            vec![PathBuf::from("~/shared-skills"), PathBuf::from("skills")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relative_skill_root_is_kept_relative_in_settings() -> bonfig::Result<()> {
+        let settings =
+            Settings::from_toml("model = \"m\"\n[skills]\npaths = [\"./local-skills\"]")?;
+        assert_eq!(settings.skills.paths, vec![PathBuf::from("./local-skills")]);
         Ok(())
     }
 

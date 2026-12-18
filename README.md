@@ -4,6 +4,9 @@ Kmet is named for a historical Slavic term for a member of the warrior or
 noble-retainer class. Its meaning varied by region and period. This project
 uses the name for a loyal worker who executes difficult assignments.
 
+While a turn runs, submitted messages queue in order and start after each
+turn ends. The composer stays available for the next message.
+
 Kmet runs a local [FreeHand](https://github.com/microsoft/FreeHand) coding agent in a terminal interface. The model has
 one tool, Bash, and manages its own conversation context. The conversation is
 stored in a temporary JSON transcript. The model can edit it through Bash to
@@ -48,7 +51,8 @@ provider environment variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 
 Other settings include `effort`, `max_steps`, `context_limit`,
 `prompt_symbol`, `ascii_symbols`, `herdr`, `bash_timeout_secs`,
-`bash_output_bytes`, `transcript_limit_bytes`, and `system_prompt`.
+`bash_output_bytes`, `transcript_limit_bytes`, `system_prompt`, and
+`skills`.
 `context_limit` sets the fallback model context window used for the status
 line percentage, defaulting to `200000`. At startup Kmet also asks the current
 provider's `list_models` endpoint for the model's context limit when available. `prompt_symbol` sets the prompt
@@ -123,6 +127,47 @@ include_bash = true
 
 When `global_agents.paths` is empty, Kmet checks `$XDG_CONFIG_HOME/kmet/AGENTS.md` (or `~/.config/kmet/AGENTS.md`), `~/.agents/AGENTS.md`, and `~/AGENTS.md`. When `project_agents.paths` is empty, Kmet searches from the Git root down to the current directory for each name in `project_agents.filenames`.
 
+## Skills
+
+Kmet discovers skills at startup from `SKILL.md` files under skill roots.
+Each immediate child directory of a root may contain a `SKILL.md` file. The
+file starts with YAML frontmatter for `name` and `description`, followed by a
+markdown body. Kmet does not walk into reference folders.
+
+```toml
+[skills]
+enabled = true
+paths = []
+```
+
+When `paths` is empty, Kmet scans these default roots from low to high
+priority:
+
+1. `~/.ante/skills`
+2. `~/.agents/skills`
+3. `~/.claude/skills`
+4. `$XDG_CONFIG_HOME/kmet/skills`, or `~/.config/kmet/skills`
+5. `.ante/skills`, `.claude/skills`, `.agents/skills`, `.kmet/skills` in
+   each directory from the Git root down to the current directory
+
+A later root replaces an earlier skill with the same name. A relative path in
+`paths` resolves from the current directory, and a leading `~/` expands to
+`$HOME`. Set `enabled = false` to disable skill discovery.
+
+When skills are loaded, the stable prefix gets a compact index with each
+skill name, one-line description, and absolute `SKILL.md` path. The model can
+read a path with Bash when it needs the full instructions. The skill body
+does not go into the system prompt or stable prefix. It enters the transcript
+only when you invoke the skill.
+
+- `/skills`: list loaded skills in a read-only popup
+- `/skill <name> [args]`: expand the selected skill body into a user message
+- `/<name> [args]`: invoke a loaded skill directly
+
+Built-in commands win when a skill has the same name. For example, `/model`
+stays the built-in command when a skill is also named `model`, and
+`/skill model` still invokes that skill.
+
 ## Sessions
 
 Kmet saves conversations as JSONL files under `~/.local/share/kmet/sessions`
@@ -193,6 +238,9 @@ access and environment, not in a sandbox.
 - `/search <query>`: search session content
 - `/delete <id>`: delete a saved session
 - `/export <id> <md|json|jsonl> [path]`: export a session
+- `/skills`: list loaded skills in a read-only popup
+- `/skill <name> [args]`: use a loaded skill in the conversation
+- `/<name> [args]`: use a loaded skill directly
 - `/keybindings` (or `/keys`): view all active keybindings in a read-only popup
 - `/help`: view all slash commands in a read-only popup
 - `/quit`: exit

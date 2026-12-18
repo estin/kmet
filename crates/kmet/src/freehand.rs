@@ -38,6 +38,7 @@ use crate::{
     models_dev::SharedCatalog,
     session_store::{ReplaceReason, SessionMeta, SessionStore, validate_messages},
     settings::{ContextSettings, Settings},
+    skills::SkillCatalog,
 };
 
 type Events = mpsc::UnboundedSender<EventMsg>;
@@ -51,6 +52,7 @@ struct AgentSettings {
     max_steps: usize,
     bash_timeout: Duration,
     bash_output_bytes: usize,
+    skills: Arc<SkillCatalog>,
 }
 
 fn emit(events: &Events, id: Id, event: Evt) {
@@ -103,6 +105,7 @@ pub fn start(
     request: &SessionRequest,
     settings: &Settings,
     store: Option<Arc<SessionStore>>,
+    skills: Arc<SkillCatalog>,
     model_catalog: SharedCatalog,
 ) -> Result<Client> {
     let id = request.provider.as_deref().unwrap_or(&settings.provider);
@@ -138,6 +141,7 @@ pub fn start(
         max_steps: request.max_steps_per_turn.unwrap_or(settings.max_steps),
         bash_timeout: Duration::from_secs(settings.bash_timeout_secs),
         bash_output_bytes: settings.bash_output_bytes,
+        skills,
     };
     let (sender, ops) = mpsc::channel::<OpMsg>(16);
     let (events, receiver) = mpsc::unbounded_channel();
@@ -424,6 +428,7 @@ fn ensure_session_prefix<'a>(
         transcript_path: &transcript.path(),
         fallback_system_prompt: &agent.fallback_system_prompt,
         context: &agent.context,
+        skills: agent.skills.as_ref(),
     }) {
         Ok(built) => built,
         Err(error) => {
@@ -1135,12 +1140,14 @@ mod tests {
             max_steps: 4,
             bash_timeout: Duration::from_secs(30),
             bash_output_bytes: 32 * 1024,
+            skills: Arc::new(SkillCatalog::default()),
         };
         let prefix = StablePrefix::build(&PrefixInputs {
             cwd: Path::new("."),
             transcript_path: &transcript.path(),
             fallback_system_prompt: &settings.fallback_system_prompt,
             context: &settings.context,
+            skills: settings.skills.as_ref(),
         })?;
         Ok((settings, prefix))
     }

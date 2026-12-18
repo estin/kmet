@@ -283,14 +283,7 @@ impl CatalogClient {
     }
 
     async fn load_with_cache_ttl(&self, cache_ttl: Duration) -> Result<Catalog> {
-        let cached = self.read_cache();
-        let stale = match cached {
-            Some((catalog, modified)) if is_fresh(modified, cache_ttl) => return Ok(catalog),
-            Some((catalog, _)) => Some(catalog),
-            None => None,
-        };
-
-        let downloaded = async {
+        self.load_with(cache_ttl, async {
             let response = self
                 .http
                 .get(&self.endpoint)
@@ -299,10 +292,28 @@ impl CatalogClient {
                 .context("Request models.dev catalog")?
                 .error_for_status()
                 .context("models.dev catalog returned an error status")?;
-            let bytes = response
+            Ok(response
                 .bytes()
                 .await
-                .context("Read models.dev catalog response")?;
+                .context("Read models.dev catalog response")?
+                .to_vec())
+        })
+        .await
+    }
+
+    async fn load_with<F>(&self, cache_ttl: Duration, fetch: F) -> Result<Catalog>
+    where
+        F: Future<Output = Result<Vec<u8>>>,
+    {
+        let cached = self.read_cache();
+        let stale = match cached {
+            Some((catalog, modified)) if is_fresh(modified, cache_ttl) => return Ok(catalog),
+            Some((catalog, _)) => Some(catalog),
+            None => None,
+        };
+
+        let downloaded = async {
+            let bytes = fetch.await?;
             let catalog: Catalog =
                 serde_json::from_slice(&bytes).context("Parse models.dev catalog response")?;
             ensure!(!catalog.providers.is_empty(), "models.dev catalog is empty");
@@ -455,61 +466,23 @@ mod tests {
 
     #[tokio::test]
     async fn downloads_and_replaces_a_stale_cache() -> Result<()> {
-        use std::{
-            io::{Read, Write},
-            net::TcpListener,
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let endpoint = format!("http://{}/catalog", listener.local_addr()?);
-        listener.set_nonblocking(true)?;
-        let server = std::thread::spawn(move || -> Result<()> {
-            let start = std::time::Instant::now();
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::WouldBlock
-                            && start.elapsed() < REQUEST_TIMEOUT =>
-                    {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(error) => return Err(error.into()),
-                }
-            };
-            stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
-            let mut reader = std::io::BufReader::new(&stream);
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                reader.read_exact(&mut byte)?;
-                request.push(byte[0]);
-            }
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CATALOG}",
-                CATALOG.len()
-            )?;
-            Ok(())
-        });
-
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("catalog.json");
         fs::write(&path, r#"{"providers":{"old":{}}}"#)?;
-        let client = CatalogClient::with_paths(path.clone(), endpoint)?;
-        let catalog = client.load_with_cache_ttl(Duration::ZERO).await?;
-        server
-            .join()
-            .map_err(|_| anyhow::anyhow!("catalog test server panicked"))??;
+        let client =
+            CatalogClient::with_paths(path.clone(), "https://unused.invalid/catalog".into())?;
+        let catalog = client
+            .load_with(Duration::ZERO, async { Ok(CATALOG.as_bytes().to_vec()) })
+            .await?;
         assert!(catalog.find_model("openai", None, "gpt-test").is_some());
         assert_eq!(fs::read_to_string(path)?, CATALOG);
-        assert!(
-            client
-                .load()
-                .await?
-                .find_model("openai", None, "gpt-test")
-                .is_some()
-        );
+
+        let cached = client
+            .load_with(Duration::from_hours(3), async {
+                Err(anyhow::anyhow!("fresh cache must not fetch"))
+            })
+            .await?;
+        assert!(cached.find_model("openai", None, "gpt-test").is_some());
         Ok(())
     }
 
@@ -530,8 +503,12 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("catalog.json");
         fs::write(&path, CATALOG)?;
-        let client = CatalogClient::with_paths(path, "http://127.0.0.1:1/catalog".into())?;
-        let catalog = client.load().await?;
+        let client = CatalogClient::with_paths(path, "https://unused.invalid/catalog".into())?;
+        let catalog = client
+            .load_with(Duration::from_hours(3), async {
+                Err(anyhow::anyhow!("fresh cache must not fetch"))
+            })
+            .await?;
         assert!(catalog.find_model("openai", None, "gpt-test").is_some());
         Ok(())
     }
@@ -541,8 +518,12 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("catalog.json");
         fs::write(&path, CATALOG)?;
-        let client = CatalogClient::with_paths(path, "http://127.0.0.1:1/catalog".into())?;
-        let catalog = client.load_with_cache_ttl(Duration::ZERO).await?;
+        let client = CatalogClient::with_paths(path, "https://unused.invalid/catalog".into())?;
+        let catalog = client
+            .load_with(Duration::ZERO, async {
+                Err(anyhow::anyhow!("network unavailable"))
+            })
+            .await?;
         assert!(catalog.find_model("openai", None, "gpt-test").is_some());
         Ok(())
     }

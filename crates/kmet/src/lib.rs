@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -39,6 +39,7 @@ mod keybindings;
 mod models_dev;
 pub mod session_store;
 mod settings;
+mod skills;
 mod ui;
 mod widget;
 
@@ -52,6 +53,7 @@ use session_store::{
     SessionStoreConfig, SessionSummary,
 };
 use settings::Settings;
+use skills::{Skill, SkillCatalog};
 use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
 use widget::{
@@ -103,6 +105,7 @@ pub(crate) struct Entry {
 #[derive(Clone, Debug)]
 pub(crate) enum EntryKind {
     User(String),
+    QueuedUser(String),
     Assistant(String),
     Thinking {
         text: String,
@@ -149,6 +152,7 @@ pub(crate) struct App {
     pub(crate) expanded_output: bool,
     pub(crate) input: String,
     pub(crate) cursor: usize,
+    queued_messages: VecDeque<String>,
     pub(crate) scroll: usize,
     pub(crate) follow_tail: bool,
     pub(crate) max_scroll: usize,
@@ -167,6 +171,7 @@ pub(crate) struct App {
     available_models: Vec<ModelSpec>,
     catalog_base_url: Option<String>,
     keybindings: KeyBindings,
+    pub(crate) skills: Arc<SkillCatalog>,
 }
 
 impl App {
@@ -205,6 +210,7 @@ impl App {
             expanded_output: false,
             input: String::new(),
             cursor: 0,
+            queued_messages: VecDeque::new(),
             scroll: 0,
             follow_tail: true,
             max_scroll: 0,
@@ -223,6 +229,7 @@ impl App {
             available_models: Vec::new(),
             catalog_base_url: settings.compatible_base_url(),
             keybindings,
+            skills: Arc::new(SkillCatalog::default()),
         };
         if let Some(error) = theme_error {
             app.push_entry(EntryKind::Error(format!("Theme configuration: {error}")));
@@ -245,6 +252,14 @@ impl App {
         self
     }
 
+    fn with_skills(mut self, skills: Arc<SkillCatalog>) -> Self {
+        for warning in skills.warnings() {
+            self.push_entry(EntryKind::Error(warning.clone()));
+        }
+        self.skills = skills;
+        self
+    }
+
     fn restore_session(&mut self, session: &LoadedSession) {
         self.active_session = Some(session.meta.id);
         self.session_name = session.title.clone().or_else(|| {
@@ -258,6 +273,7 @@ impl App {
             })
         });
         self.entries = entries_from_messages(&session.messages);
+        self.queued_messages.clear();
         self.context = None;
         self.usage = None;
         self.state = RunState::Idle;
@@ -297,6 +313,10 @@ impl App {
                 .checked_div(context.limit_tokens)
                 .unwrap_or(0)
         })
+    }
+
+    pub(crate) fn queued_message_count(&self) -> usize {
+        self.queued_messages.len()
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -413,7 +433,7 @@ impl App {
         if self.widget.is_some() || self.is_busy() || self.cursor != self.input.len() {
             return None;
         }
-        self.suggest.inline_hint(&self.input)
+        self.suggest.inline_hint(&self.input, &self.skills)
     }
 
     fn begin_turn(&mut self) {
@@ -690,7 +710,8 @@ impl App {
     }
 
     fn handle_suggest_key(&mut self, key: KeyEvent) -> Option<Action> {
-        let matches = self.suggest.matches(&self.input);
+        let catalog = Arc::clone(&self.skills);
+        let matches = self.suggest.matches(&self.input, &catalog);
         if matches.is_empty() {
             return None;
         }
@@ -729,14 +750,14 @@ impl App {
                 Some(Action::None)
             }
             KeyCode::Tab if !shift => {
-                if let Some(spec) = self.suggest.selected_match(&self.input) {
-                    self.apply_slash_completion(spec);
+                if let Some(choice) = self.suggest.selected_match(&self.input, &catalog) {
+                    self.apply_slash_completion(choice);
                 }
                 Some(Action::None)
             }
             KeyCode::Right if !shift && self.cursor == self.input.len() => {
-                if let Some(spec) = self.suggest.selected_match(&self.input) {
-                    self.apply_slash_completion(spec);
+                if let Some(choice) = self.suggest.selected_match(&self.input, &catalog) {
+                    self.apply_slash_completion(choice);
                     return Some(Action::None);
                 }
                 None
@@ -746,12 +767,18 @@ impl App {
                 if commands::find_command(query).is_some() {
                     return None;
                 }
-                let spec = self.suggest.selected_match(&self.input)?;
-                if spec.takes_args {
-                    self.apply_slash_completion(spec);
+                let choice = self.suggest.selected_match(&self.input, &catalog)?;
+                if choice.is_skill() && choice.name().eq_ignore_ascii_case(query) {
+                    self.input = format!("/{}", choice.name());
+                    self.cursor = self.input.len();
+                    self.suggest.reset();
+                    return Some(self.submit_input());
+                }
+                if choice.takes_args() {
+                    self.apply_slash_completion(choice);
                     Some(Action::None)
                 } else {
-                    self.input = format!("/{}", spec.name);
+                    self.input = format!("/{}", choice.name());
                     self.cursor = self.input.len();
                     self.suggest.reset();
                     Some(self.submit_input())
@@ -761,13 +788,13 @@ impl App {
         }
     }
 
-    fn apply_slash_completion(&mut self, spec: &commands::SlashCommandSpec) {
-        if spec.takes_args {
-            self.input = format!("/{} ", spec.name);
+    fn apply_slash_completion(&mut self, choice: commands::SlashChoice<'_>) {
+        if choice.takes_args() {
+            self.input = format!("/{} ", choice.name());
             self.cursor = self.input.len();
             self.suggest.reset();
         } else {
-            self.input = format!("/{}", spec.name);
+            self.input = format!("/{}", choice.name());
             self.cursor = self.input.len();
             self.suggest.dismiss();
         }
@@ -837,9 +864,9 @@ impl App {
         if text.is_empty() {
             return Action::None;
         }
-        if self.is_busy() {
+        if self.is_busy() && text.starts_with('/') {
             self.push_entry(EntryKind::Info(
-                "Wait for this turn to finish, or press Esc to interrupt it.".into(),
+                "Commands are not available while a turn is running.".into(),
             ));
             return Action::None;
         }
@@ -860,7 +887,30 @@ impl App {
         self.cursor = 0;
         self.scroll = 0;
         self.follow_tail = true;
-        self.push_entry(EntryKind::User(text.clone()));
+        if self.is_busy() {
+            self.queued_messages.push_back(text.clone());
+            self.push_entry(EntryKind::QueuedUser(text));
+            Action::None
+        } else {
+            self.push_entry(EntryKind::User(text.clone()));
+            self.begin_turn();
+            Action::send(Op::UserInput(text))
+        }
+    }
+
+    fn start_next_queued(&mut self) -> Action {
+        let Some(text) = self.queued_messages.pop_front() else {
+            return Action::None;
+        };
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| matches!(&entry.kind, EntryKind::QueuedUser(queued) if queued == &text))
+        {
+            entry.kind = EntryKind::User(text.clone());
+        }
+        self.scroll = 0;
+        self.follow_tail = true;
         self.begin_turn();
         Action::send(Op::UserInput(text))
     }
@@ -873,6 +923,7 @@ impl App {
             "quit" | "exit" => Action::Quit,
             "clear" | "new" => {
                 self.entries.clear();
+                self.queued_messages.clear();
                 self.session_name = None;
                 self.context = None;
                 self.usage = None;
@@ -912,13 +963,22 @@ impl App {
                 self.command_keybindings();
                 Action::None
             }
+            "skill" => self.command_skill(rest),
+            "skills" => {
+                self.command_skills();
+                Action::None
+            }
             "help" => {
                 self.command_help();
                 Action::None
             }
             other => {
-                self.push_entry(EntryKind::Info(format!("Unknown command: /{other}")));
-                Action::None
+                let catalog = Arc::clone(&self.skills);
+                let Some(skill) = catalog.get(other) else {
+                    self.push_entry(EntryKind::Info(format!("Unknown command: /{other}")));
+                    return Action::None;
+                };
+                self.invoke_skill(skill, rest)
             }
         }
     }
@@ -1159,6 +1219,90 @@ impl App {
             columns,
             rows,
         )));
+    }
+
+    fn command_skills(&mut self) {
+        let rows = self
+            .skills
+            .skills()
+            .iter()
+            .map(|skill| PopupRow {
+                cells: vec![
+                    skill.name.clone(),
+                    skill.description.clone(),
+                    skill.path.display().to_string(),
+                ],
+                custom: false,
+            })
+            .collect();
+        let name_width = self
+            .skills
+            .skills()
+            .iter()
+            .map(|skill| skill.name.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max("Name".len())
+            .min(64);
+        let columns = vec![
+            BrowserColumn::fixed("Name", name_width),
+            BrowserColumn::fill("Description"),
+            BrowserColumn::fill("Path"),
+        ];
+        self.widget = Some(InteractiveWidget::Popup(Popup::new(
+            "Skills",
+            "No skills loaded.",
+            columns,
+            rows,
+        )));
+    }
+
+    fn command_skill(&mut self, rest: &str) -> Action {
+        let trimmed = rest.trim();
+        if trimmed.is_empty() {
+            self.push_entry(EntryKind::Info("Usage: /skill <name> [arguments]".into()));
+            return Action::None;
+        }
+        let (name, args) = match trimmed.find(char::is_whitespace) {
+            Some(index) => (&trimmed[..index], trimmed[index..].trim()),
+            None => (trimmed, ""),
+        };
+        let catalog = Arc::clone(&self.skills);
+        let Some(skill) = catalog.get(name) else {
+            self.push_entry(EntryKind::Error(format!(
+                "Unknown skill: {name}. Use /skills to list loaded skills."
+            )));
+            return Action::None;
+        };
+        self.invoke_skill(skill, args)
+    }
+
+    fn invoke_skill(&mut self, skill: &Skill, args: &str) -> Action {
+        let directory = skill
+            .path
+            .parent()
+            .map_or_else(String::new, |parent| parent.display().to_string());
+        let arguments = if args.trim().is_empty() {
+            "(none)"
+        } else {
+            args.trim()
+        };
+        let prompt = format!(
+            "Use the following skill.\n\nSkill: {}\nFile: {}\nDirectory: {}\n\n<skill>\n{}\n</skill>\n\nUser arguments:\n{}",
+            skill.name,
+            skill.path.display(),
+            directory,
+            skill.body,
+            arguments
+        );
+        self.push_entry(EntryKind::User(prompt.clone()));
+        self.input.clear();
+        self.cursor = 0;
+        self.suggest.reset();
+        self.scroll = 0;
+        self.follow_tail = true;
+        self.begin_turn();
+        Action::send(Op::UserInput(prompt))
     }
 
     fn command_rename(&mut self, rest: &str) -> Action {
@@ -1739,6 +1883,7 @@ pub async fn run() -> Result<()> {
     let cli = parse_cli(std::env::args().skip(1))?;
     let settings = Settings::load().context("load settings")?;
     let project_path = std::env::current_dir().context("read current directory")?;
+    let skills = Arc::new(SkillCatalog::load(&settings.skills, &project_path));
     let model = settings.model_id()?;
     let effort = settings.effort_level()?;
     let request = session_request(&settings, &project_path, model, effort);
@@ -1758,6 +1903,7 @@ pub async fn run() -> Result<()> {
         &request,
         &settings,
         store.clone(),
+        Arc::clone(&skills),
         Arc::clone(&model_catalog),
     )?;
     let resume_id = if let Some(raw) = &cli.resume {
@@ -1795,7 +1941,9 @@ pub async fn run() -> Result<()> {
     let result = run_ui(
         &mut terminal,
         &mut client,
-        App::new(&project_path, &settings, request).with_store(store),
+        App::new(&project_path, &settings, request)
+            .with_store(store)
+            .with_skills(skills),
         &settings,
         initial_session,
         model_catalog,
@@ -1867,8 +2015,9 @@ async fn run_ui(
         tokio::pin!(tick);
         let action = tokio::select! {
             Some(message) = client.next_event() => {
+                let turn_ended = matches!(message.event, Evt::TurnEnd { .. });
                 app.on_event(message.event);
-                Action::None
+                if turn_ended { app.start_next_queued() } else { Action::None }
             }
             Some(update) = widget_rx.recv() => {
                 app.apply_widget_update(update, model_catalog.get());
@@ -2175,6 +2324,7 @@ fn result_text(result_json: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skills::Skill;
     use ratatui::{Terminal, backend::TestBackend};
 
     fn test_app() -> App {
@@ -2183,6 +2333,37 @@ mod tests {
             &Settings::default(),
             SessionRequest::default(),
         )
+    }
+
+    fn test_skill_catalog() -> Arc<SkillCatalog> {
+        Arc::new(SkillCatalog::new(vec![
+            Skill {
+                name: "demo".into(),
+                description: "Demo helper for testing".into(),
+                path: PathBuf::from("/tmp/skills/demo/SKILL.md"),
+                body: "Do the demo.".into(),
+            },
+            Skill {
+                name: "model".into(),
+                description: "Colliding model helper".into(),
+                path: PathBuf::from("/tmp/skills/model/SKILL.md"),
+                body: "Model skill body.".into(),
+            },
+        ]))
+    }
+
+    fn skill_app() -> App {
+        test_app().with_skills(test_skill_catalog())
+    }
+
+    fn user_prompt(action: Action) -> Option<String> {
+        match action {
+            Action::Send(op) => match *op {
+                Op::UserInput(text) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
@@ -2301,6 +2482,79 @@ mod tests {
         assert_eq!(app.input, "");
         assert!(app.is_busy());
         assert_eq!(app.state, RunState::Thinking);
+    }
+
+    #[test]
+    fn prompts_submitted_during_a_turn_are_sent_in_order_after_turn_end() {
+        let mut app = test_app();
+        app.set_input("first turn".into());
+        assert!(
+            matches!(app.submit_input(), Action::Send(op) if matches!(&*op, Op::UserInput(text) if text == "first turn"))
+        );
+
+        app.set_input("second turn".into());
+        assert!(matches!(app.submit_input(), Action::None));
+        app.set_input("third turn".into());
+        assert!(matches!(app.submit_input(), Action::None));
+        assert_eq!(app.queued_message_count(), 2);
+        assert!(
+            matches!(&app.entries[1].kind, EntryKind::QueuedUser(text) if text == "second turn")
+        );
+        assert!(
+            matches!(&app.entries[2].kind, EntryKind::QueuedUser(text) if text == "third turn")
+        );
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| ui::draw(frame, &mut app))
+            .expect("draw queued prompts");
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("2 queued"));
+        assert!(rendered.contains("second turn"));
+        assert!(rendered.contains("third turn"));
+
+        app.on_event(Evt::TurnEnd {
+            turn_id: Id::op(),
+            status: TurnEndStatus::Completed,
+            steps: 1,
+        });
+        assert!(
+            matches!(app.start_next_queued(), Action::Send(op) if matches!(&*op, Op::UserInput(text) if text == "second turn"))
+        );
+        assert_eq!(app.queued_message_count(), 1);
+        assert!(matches!(&app.entries[1].kind, EntryKind::User(text) if text == "second turn"));
+        assert!(app.is_busy());
+
+        app.on_event(Evt::TurnEnd {
+            turn_id: Id::op(),
+            status: TurnEndStatus::Error("failed".into()),
+            steps: 0,
+        });
+        assert!(
+            matches!(app.start_next_queued(), Action::Send(op) if matches!(&*op, Op::UserInput(text) if text == "third turn"))
+        );
+        assert_eq!(app.queued_message_count(), 0);
+        assert!(matches!(&app.entries[2].kind, EntryKind::User(text) if text == "third turn"));
+        assert!(app.is_busy());
+
+        app.on_event(Evt::TurnEnd {
+            turn_id: Id::op(),
+            status: TurnEndStatus::Interrupted { reason: None },
+            steps: 0,
+        });
+        assert!(matches!(app.start_next_queued(), Action::None));
+        assert!(!app.is_busy());
+    }
+
+    #[test]
+    fn slash_commands_are_not_added_to_the_message_queue() {
+        let mut app = test_app();
+        app.set_input("first turn".into());
+        let _ = app.submit_input();
+        app.set_input("/new".into());
+        assert!(matches!(app.submit_input(), Action::None));
+        assert_eq!(app.queued_message_count(), 0);
+        assert_eq!(app.input, "/new");
     }
 
     #[test]
@@ -3470,10 +3724,10 @@ mod tests {
 
         // First Esc hides suggestions without clearing the draft; second Esc clears the draft.
         app.set_input("/mo".into());
-        assert_ne!(app.suggest.matches(&app.input).len(), 0);
+        assert_ne!(app.suggest.matches(&app.input, &app.skills).len(), 0);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.input, "/mo");
-        assert_eq!(app.suggest.matches(&app.input).len(), 0);
+        assert_eq!(app.suggest.matches(&app.input, &app.skills).len(), 0);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.input, "");
     }
@@ -3636,5 +3890,237 @@ mod tests {
             &entry.kind,
             EntryKind::Info(text) if text.starts_with("Context prefix")
         )));
+    }
+
+    #[test]
+    fn direct_skill_invocation_with_and_without_arguments() -> Result<()> {
+        let mut app = skill_app();
+        app.set_input("/demo do thing\nnext line".into());
+        let action = app.submit_input();
+        let prompt = user_prompt(action).ok_or_else(|| anyhow::anyhow!("expected user input"))?;
+        assert!(prompt.contains("Skill: demo"));
+        assert!(prompt.contains("File: /tmp/skills/demo/SKILL.md"));
+        assert!(prompt.contains("Directory: /tmp/skills/demo"));
+        assert!(prompt.contains("<skill>\nDo the demo.\n</skill>"));
+        assert!(prompt.contains("User arguments:\ndo thing\nnext line"));
+        assert!(
+            app.entries
+                .iter()
+                .any(|entry| matches!(&entry.kind, EntryKind::User(text) if text == &prompt))
+        );
+        assert!(app.is_busy());
+
+        let mut app = skill_app();
+        app.set_input("/demo".into());
+        let action = app.submit_input();
+        let prompt = user_prompt(action).ok_or_else(|| anyhow::anyhow!("expected user input"))?;
+        assert!(prompt.contains("User arguments:\n(none)"));
+        Ok(())
+    }
+
+    #[test]
+    fn skill_command_invocation_with_and_without_arguments() -> Result<()> {
+        let mut app = skill_app();
+        app.set_input("/skill DEMO first\nsecond".into());
+        let action = app.submit_input();
+        let prompt = user_prompt(action).ok_or_else(|| anyhow::anyhow!("expected user input"))?;
+        assert!(prompt.contains("Skill: demo"));
+        assert!(prompt.contains("User arguments:\nfirst\nsecond"));
+        assert!(app.is_busy());
+
+        let mut app = skill_app();
+        app.set_input("/skill demo".into());
+        let action = app.submit_input();
+        let prompt = user_prompt(action).ok_or_else(|| anyhow::anyhow!("expected user input"))?;
+        assert!(prompt.contains("User arguments:\n(none)"));
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_conflict_wins_and_skill_command_still_invokes_skill() -> Result<()> {
+        let mut app = skill_app();
+        app.set_input("/model".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::LoadWidget(WidgetLoad::Models)));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Picker(_))));
+        assert!(
+            !app.entries
+                .iter()
+                .any(|entry| matches!(&entry.kind, EntryKind::User(_)))
+        );
+
+        let mut app = skill_app();
+        app.set_input("/skill model run".into());
+        let action = app.submit_input();
+        let prompt = user_prompt(action).ok_or_else(|| anyhow::anyhow!("expected user input"))?;
+        assert!(prompt.contains("Skill: model"));
+        assert!(prompt.contains("User arguments:\nrun"));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_skill_and_unknown_command_and_missing_skill_name() {
+        let mut app = skill_app();
+        let action = app.handle_slash_command("skill missing");
+        assert!(matches!(action, Action::None));
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Error(text)
+                if text == "Unknown skill: missing. Use /skills to list loaded skills."
+        )));
+
+        let mut app = skill_app();
+        let action = app.handle_slash_command("unknown");
+        assert!(matches!(action, Action::None));
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Info(text) if text == "Unknown command: /unknown"
+        )));
+
+        let mut app = skill_app();
+        let action = app.handle_slash_command("skill");
+        assert!(matches!(action, Action::None));
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Info(text) if text == "Usage: /skill <name> [arguments]"
+        )));
+    }
+
+    #[test]
+    fn skills_popup_lists_rows_and_empty_state() -> Result<()> {
+        let mut app = skill_app();
+        let action = app.handle_slash_command("skills");
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+        let backend = ratatui::backend::TestBackend::new(110, 30);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("Skills"));
+        assert!(rendered.contains("demo"));
+        assert!(rendered.contains("Demo helper for testing"));
+        assert!(rendered.contains("/tmp/skills/demo/SKILL.md"));
+        assert!(!rendered.contains("Do the demo."));
+
+        let mut empty = test_app();
+        let action = empty.handle_slash_command("skills");
+        assert!(matches!(action, Action::None));
+        let backend = ratatui::backend::TestBackend::new(110, 30);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut empty))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("No skills loaded."));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_skill_enter_submits_turn_and_sets_busy_state() -> Result<()> {
+        let mut app = skill_app();
+        app.set_input("/demo".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let prompt =
+            user_prompt(action).ok_or_else(|| anyhow::anyhow!("expected direct skill submit"))?;
+        assert!(prompt.contains("Skill: demo"));
+        assert!(app.is_busy());
+        assert_eq!(app.state, RunState::Thinking);
+        Ok(())
+    }
+
+    #[test]
+    fn slash_skill_is_blocked_while_busy_without_queueing() {
+        let mut app = skill_app();
+        app.set_input("/demo".into());
+        let action = app.submit_input();
+        assert!(matches!(action, Action::Send(_)));
+        assert!(app.is_busy());
+
+        app.set_input("/skill demo again".into());
+        let action = app.submit_input();
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.queued_message_count(), 0);
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Info(text)
+                if text == "Commands are not available while a turn is running."
+        )));
+
+        app.set_input("/demo again".into());
+        let action = app.submit_input();
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.queued_message_count(), 0);
+    }
+
+    #[test]
+    fn suggestions_merge_skills_filter_builtins_and_rank() {
+        let mut app = skill_app();
+
+        app.set_input("/".into());
+        let all = app.suggest.matches(&app.input, &app.skills);
+        assert_eq!(all.len(), commands::COMMANDS.len() + 1);
+        assert!(all.iter().any(|choice| choice.name() == "demo"));
+        assert!(
+            !all.iter()
+                .any(|choice| choice.is_skill() && choice.name() == "model")
+        );
+        assert!(
+            all.iter()
+                .any(|choice| !choice.is_skill() && choice.name() == "model")
+        );
+
+        app.set_input("/ski".into());
+        let names: Vec<String> = app
+            .suggest
+            .matches(&app.input, &app.skills)
+            .iter()
+            .map(|choice| choice.name().to_string())
+            .collect();
+        assert_eq!(names, vec!["skill", "skills"]);
+
+        app.set_input("/skills".into());
+        let first = app
+            .suggest
+            .matches(&app.input, &app.skills)
+            .first()
+            .map(|choice| choice.name().to_string());
+        assert_eq!(first.as_deref(), Some("skills"));
+
+        app.set_input("/dem".into());
+        assert_eq!(app.inline_slash_hint().as_deref(), Some("o [args]"));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input, "/demo ");
+        assert_eq!(app.cursor, app.input.len());
+
+        app.set_input("/testing".into());
+        let first = app
+            .suggest
+            .matches(&app.input, &app.skills)
+            .first()
+            .map(|choice| choice.name().to_string());
+        assert_eq!(first.as_deref(), Some("demo"));
+    }
+
+    #[test]
+    fn skills_load_warnings_show_once_as_errors() -> Result<()> {
+        use crate::settings::SkillsSettings;
+        let temp = tempfile::TempDir::new()?;
+        let dir = temp.path().join("broken");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("SKILL.md"), "---\nname: [bad\n---\nBody")?;
+        let settings = SkillsSettings::builder()
+            .paths(vec![temp.path().to_path_buf()])
+            .build();
+        let catalog = Arc::new(SkillCatalog::load(&settings, temp.path()));
+        let app = test_app().with_skills(catalog);
+        let errors: Vec<&str> = app
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::Error(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("invalid frontmatter"));
+        Ok(())
     }
 }

@@ -1,5 +1,7 @@
 //! Slash command registry and autosuggest matching with inline hints.
 
+use crate::skills::{Skill, SkillCatalog};
+
 /// Metadata for a built-in slash command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SlashCommandSpec {
@@ -8,6 +10,55 @@ pub(crate) struct SlashCommandSpec {
     pub(crate) args_hint: &'static str,
     pub(crate) description: &'static str,
     pub(crate) takes_args: bool,
+}
+
+/// One autosuggest choice: a built-in command or a loaded skill command.
+#[derive(Clone, Copy)]
+pub(crate) enum SlashChoice<'a> {
+    Builtin(&'static SlashCommandSpec),
+    Skill(&'a Skill),
+}
+
+impl SlashChoice<'_> {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Builtin(spec) => spec.name,
+            Self::Skill(skill) => &skill.name,
+        }
+    }
+
+    pub(crate) fn args_hint(&self) -> &str {
+        match self {
+            Self::Builtin(spec) => spec.args_hint,
+            Self::Skill(_) => "[args]",
+        }
+    }
+
+    pub(crate) fn description(&self) -> &str {
+        match self {
+            Self::Builtin(spec) => spec.description,
+            Self::Skill(skill) => &skill.description,
+        }
+    }
+
+    pub(crate) fn takes_args(&self) -> bool {
+        match self {
+            Self::Builtin(spec) => spec.takes_args,
+            Self::Skill(_) => true,
+        }
+    }
+
+    pub(crate) fn is_skill(&self) -> bool {
+        matches!(self, Self::Skill(_))
+    }
+}
+
+fn skill_choices(skills: &SkillCatalog) -> impl Iterator<Item = SlashChoice<'_>> {
+    skills
+        .skills()
+        .iter()
+        .filter(|skill| find_command(&skill.name).is_none())
+        .map(SlashChoice::Skill)
 }
 
 /// All built-in slash commands in display order.
@@ -90,6 +141,20 @@ pub(crate) const COMMANDS: &[SlashCommandSpec] = &[
         takes_args: true,
     },
     SlashCommandSpec {
+        name: "skill",
+        aliases: &[],
+        args_hint: "<name> [args]",
+        description: "Use a loaded skill in the conversation",
+        takes_args: true,
+    },
+    SlashCommandSpec {
+        name: "skills",
+        aliases: &[],
+        args_hint: "",
+        description: "List loaded skills",
+        takes_args: false,
+    },
+    SlashCommandSpec {
         name: "help",
         aliases: &[],
         args_hint: "",
@@ -154,7 +219,11 @@ impl SlashSuggest {
 
     /// Return ranked command matches for the current draft, or empty when inactive.
     #[must_use]
-    pub(crate) fn matches(&self, input: &str) -> Vec<&'static SlashCommandSpec> {
+    pub(crate) fn matches<'a>(
+        &self,
+        input: &str,
+        skills: &'a SkillCatalog,
+    ) -> Vec<SlashChoice<'a>> {
         if self.dismissed || input.contains('\n') || input.chars().any(char::is_whitespace) {
             return Vec::new();
         }
@@ -162,7 +231,9 @@ impl SlashSuggest {
             return Vec::new();
         };
         if query.is_empty() {
-            return COMMANDS.iter().collect();
+            let mut all: Vec<SlashChoice<'a>> = COMMANDS.iter().map(SlashChoice::Builtin).collect();
+            all.extend(skill_choices(skills));
+            return all;
         }
         let query_lower = query.to_ascii_lowercase();
         let mut name_prefix = Vec::new();
@@ -171,13 +242,13 @@ impl SlashSuggest {
 
         for spec in COMMANDS {
             if spec.name.starts_with(&query_lower) {
-                name_prefix.push(spec);
+                name_prefix.push(SlashChoice::Builtin(spec));
             } else if spec
                 .aliases
                 .iter()
                 .any(|alias| alias.starts_with(&query_lower))
             {
-                alias_prefix.push(spec);
+                alias_prefix.push(SlashChoice::Builtin(spec));
             } else if spec.name.contains(&query_lower)
                 || spec
                     .aliases
@@ -185,24 +256,43 @@ impl SlashSuggest {
                     .any(|alias| alias.contains(&query_lower))
                 || spec.description.to_ascii_lowercase().contains(&query_lower)
             {
-                substring.push(spec);
+                substring.push(SlashChoice::Builtin(spec));
             }
         }
 
-        name_prefix.extend(alias_prefix);
-        name_prefix.extend(substring);
-        name_prefix
+        let mut skill_prefix = Vec::new();
+        let mut skill_substring = Vec::new();
+        for choice in skill_choices(skills) {
+            if choice.name().starts_with(&query_lower) {
+                skill_prefix.push(choice);
+            } else if choice.name().contains(&query_lower)
+                || choice
+                    .description()
+                    .to_ascii_lowercase()
+                    .contains(&query_lower)
+            {
+                skill_substring.push(choice);
+            }
+        }
+
+        let mut out = name_prefix;
+        out.extend(alias_prefix);
+        out.extend(skill_prefix);
+        out.extend(substring);
+        out.extend(skill_substring);
+        out
     }
 
     /// Return the currently highlighted suggestion, clamping `selected` cleanly.
     #[must_use]
-    pub(crate) fn selected_match(&self, input: &str) -> Option<&'static SlashCommandSpec> {
-        let matches = self.matches(input);
-        if matches.is_empty() {
-            return None;
-        }
-        let index = self.selected.min(matches.len() - 1);
-        Some(matches[index])
+    pub(crate) fn selected_match<'a>(
+        &self,
+        input: &str,
+        skills: &'a SkillCatalog,
+    ) -> Option<SlashChoice<'a>> {
+        let matches = self.matches(input, skills);
+        let last = matches.len().checked_sub(1)?;
+        matches.get(self.selected.min(last)).copied()
     }
 
     /// Move selection up by one row, wrapping to the bottom.
@@ -250,8 +340,13 @@ impl SlashSuggest {
 
     /// Desired vertical height (including top border and header) for the suggestion pane.
     #[must_use]
-    pub(crate) fn desired_height(&self, input: &str, max_height: u16) -> u16 {
-        let count = self.matches(input).len();
+    pub(crate) fn desired_height(
+        &self,
+        input: &str,
+        skills: &SkillCatalog,
+        max_height: u16,
+    ) -> u16 {
+        let count = self.matches(input, skills).len();
         if count == 0 {
             return 0;
         }
@@ -263,7 +358,7 @@ impl SlashSuggest {
 
     /// Inline ghost hint appended after the cursor in the composer.
     #[must_use]
-    pub(crate) fn inline_hint(&self, input: &str) -> Option<String> {
+    pub(crate) fn inline_hint(&self, input: &str, skills: &SkillCatalog) -> Option<String> {
         if input.contains('\n') {
             return None;
         }
@@ -272,30 +367,37 @@ impl SlashSuggest {
             if !rest.is_empty() {
                 return None;
             }
-            let spec = find_command(cmd)?;
-            return (!spec.args_hint.is_empty()).then(|| spec.args_hint.to_string());
+            if let Some(spec) = find_command(cmd) {
+                return (!spec.args_hint.is_empty()).then(|| spec.args_hint.to_string());
+            }
+            return skills.get(cmd).map(|_| "[args]".to_string());
         }
 
-        let spec = self.selected_match(input)?;
+        let choice = self.selected_match(input, skills)?;
         let query_lower = slash.to_ascii_lowercase();
         if slash.is_empty() {
-            let mut hint = spec.name.to_string();
-            if !spec.args_hint.is_empty() {
+            let mut hint = choice.name().to_string();
+            let args = choice.args_hint();
+            if !args.is_empty() {
                 hint.push(' ');
-                hint.push_str(spec.args_hint);
+                hint.push_str(args);
             }
             return Some(hint);
         }
-        if spec.name.starts_with(&query_lower) {
-            let suffix = &spec.name[slash.len()..];
+        if choice.name().starts_with(&query_lower) {
+            let suffix = &choice.name()[slash.len()..];
             let mut hint = suffix.to_string();
-            if !spec.args_hint.is_empty() {
+            let args = choice.args_hint();
+            if !args.is_empty() {
                 hint.push(' ');
-                hint.push_str(spec.args_hint);
+                hint.push_str(args);
             }
             return (!hint.is_empty()).then_some(hint);
         }
-        if spec.aliases.contains(&query_lower.as_str()) && !spec.args_hint.is_empty() {
+        if let SlashChoice::Builtin(spec) = choice
+            && spec.aliases.contains(&query_lower.as_str())
+            && !spec.args_hint.is_empty()
+        {
             return Some(format!(" {}", spec.args_hint));
         }
         None
@@ -309,40 +411,52 @@ mod tests {
     #[test]
     fn matches_rank_name_prefix_before_alias_and_substring() {
         let suggest = SlashSuggest::default();
-        let all = suggest.matches("/");
+        let skills = SkillCatalog::default();
+        let all = suggest.matches("/", &skills);
         assert_eq!(all.len(), COMMANDS.len());
 
-        let m = suggest.matches("/mo");
-        assert_eq!(m.first().map(|spec| spec.name), Some("model"));
+        let m = suggest.matches("/mo", &skills);
+        assert_eq!(m.first().map(SlashChoice::name), Some("model"));
 
-        let alias = suggest.matches("/exi");
-        assert_eq!(alias.first().map(|spec| spec.name), Some("quit"));
+        let alias = suggest.matches("/exi", &skills);
+        assert_eq!(alias.first().map(SlashChoice::name), Some("quit"));
 
-        let desc = suggest.matches("/clipboard");
+        let desc = suggest.matches("/clipboard", &skills);
         assert_eq!(desc.len(), 0);
-        let desc_output = suggest.matches("/output");
-        assert_eq!(desc_output.first().map(|spec| spec.name), Some("copy"));
+        let desc_output = suggest.matches("/output", &skills);
+        assert_eq!(desc_output.first().map(SlashChoice::name), Some("copy"));
     }
 
     #[test]
     fn inline_hint_completes_prefix_and_shows_argument_hint() {
         let suggest = SlashSuggest::default();
-        assert_eq!(suggest.inline_hint("/ren").as_deref(), Some("ame <name>"));
-        assert_eq!(suggest.inline_hint("/rename").as_deref(), Some(" <name>"));
-        assert_eq!(suggest.inline_hint("/rename ").as_deref(), Some("<name>"));
-        assert_eq!(suggest.inline_hint("/rename my chat"), None);
-        assert_eq!(suggest.inline_hint("/cop").as_deref(), Some("y"));
-        assert_eq!(suggest.inline_hint("/copy"), None);
+        let skills = SkillCatalog::default();
+        assert_eq!(
+            suggest.inline_hint("/ren", &skills).as_deref(),
+            Some("ame <name>")
+        );
+        assert_eq!(
+            suggest.inline_hint("/rename", &skills).as_deref(),
+            Some(" <name>")
+        );
+        assert_eq!(
+            suggest.inline_hint("/rename ", &skills).as_deref(),
+            Some("<name>")
+        );
+        assert_eq!(suggest.inline_hint("/rename my chat", &skills), None);
+        assert_eq!(suggest.inline_hint("/cop", &skills).as_deref(), Some("y"));
+        assert_eq!(suggest.inline_hint("/copy", &skills), None);
     }
 
     #[test]
     fn dismissed_hides_matches_until_reset() {
         let mut suggest = SlashSuggest::default();
-        assert_ne!(suggest.matches("/m").len(), 0);
+        let skills = SkillCatalog::default();
+        assert_ne!(suggest.matches("/m", &skills).len(), 0);
         suggest.dismiss();
-        assert_eq!(suggest.matches("/m").len(), 0);
-        assert_eq!(suggest.inline_hint("/m"), None);
+        assert_eq!(suggest.matches("/m", &skills).len(), 0);
+        assert_eq!(suggest.inline_hint("/m", &skills), None);
         suggest.reset();
-        assert_ne!(suggest.matches("/m").len(), 0);
+        assert_ne!(suggest.matches("/m", &skills).len(), 0);
     }
 }

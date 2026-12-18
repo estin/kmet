@@ -24,6 +24,7 @@ use crate::settings::{
     ContextSettings, DEFAULT_BASH_DESCRIPTION, DEFAULT_SYSTEM_PROMPT, GlobalAgentsSettings,
     ProjectAgentsSettings, SystemPromptSettings, ToolDefinitionSettings, ToolsSettings,
 };
+use crate::skills::SkillCatalog;
 
 /// Default built-in Bash tool name.
 pub const BASH_TOOL_NAME: &str = "Bash";
@@ -44,6 +45,7 @@ pub struct PrefixSummary {
     pub system_prompt: Vec<PrefixSource>,
     pub global_agents: Vec<PrefixSource>,
     pub project_agents: Vec<PrefixSource>,
+    pub skills: usize,
     pub tools: Vec<String>,
 }
 
@@ -62,6 +64,9 @@ impl PrefixSummary {
         format_source_section(&mut out, "System prompt", &self.system_prompt);
         format_source_section(&mut out, "Global AGENTS.md", &self.global_agents);
         format_source_section(&mut out, "Project AGENTS.md", &self.project_agents);
+        if self.skills > 0 {
+            let _ = write!(out, "\n  Skills: {}", self.skills);
+        }
 
         if self.tools.is_empty() {
             out.push_str(
@@ -99,6 +104,7 @@ pub struct PrefixInputs<'a> {
     pub transcript_path: &'a Path,
     pub fallback_system_prompt: &'a str,
     pub context: &'a ContextSettings,
+    pub skills: &'a SkillCatalog,
 }
 
 impl StablePrefix {
@@ -146,11 +152,28 @@ impl StablePrefix {
             )));
         }
 
+        if !inputs.skills.is_empty() {
+            let mut block = String::from(
+                "# Skills\n\nRead a skill's SKILL.md with Bash when you need its full instructions.",
+            );
+            for skill in inputs.skills.skills() {
+                let _ = write!(
+                    block,
+                    "\n- `{}`: {} (file: {})",
+                    skill.name,
+                    skill.description,
+                    skill.path.display()
+                );
+            }
+            system_blocks.push(Arc::from(block));
+        }
+
         let summary = PrefixSummary {
             cwd: inputs.cwd.to_path_buf(),
             system_prompt: system_prompt_sources,
             global_agents,
             project_agents,
+            skills: inputs.skills.len(),
             tools: tools.iter().map(|tool| tool.name.clone()).collect(),
         };
 
@@ -391,7 +414,7 @@ fn load_project_agents(
     Ok(loaded)
 }
 
-fn project_search_dirs(cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn project_search_dirs(cwd: &Path) -> Vec<PathBuf> {
     let mut chain = Vec::new();
     let mut current = Some(cwd);
     let mut found_git = false;
@@ -570,7 +593,7 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
+pub(crate) fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     let expanded = expand_tilde(path);
     if expanded.is_absolute() {
         expanded
@@ -612,6 +635,8 @@ mod tests {
     use super::*;
     use ante_llm::types::{Content, Role, ToolResult, ToolUse};
     use tempfile::TempDir;
+
+    use crate::skills::Skill;
 
     #[test]
     fn stable_prefix_orders_system_agents_and_tools() -> Result<()> {
@@ -659,6 +684,7 @@ mod tests {
             transcript_path: Path::new("/tmp/transcript.json"),
             fallback_system_prompt: "Base system prompt",
             context: &context,
+            skills: &SkillCatalog::default(),
         })?;
 
         assert_eq!(prefix.cache_ttl, Some(CacheTtl::Long));
@@ -697,6 +723,7 @@ mod tests {
             transcript_path: Path::new("/tmp/t.json"),
             fallback_system_prompt: "Fallback",
             context: &context,
+            skills: &SkillCatalog::default(),
         })?;
 
         assert_eq!(prefix.system_blocks.len(), 1);
@@ -749,6 +776,69 @@ mod tests {
     }
 
     #[test]
+    fn skills_block_lists_index_without_body_and_summary_counts_skills() -> Result<()> {
+        let dir = TempDir::new()?;
+        let context = ContextSettings::builder()
+            .global_agents(GlobalAgentsSettings::builder().enabled(false).build())
+            .project_agents(ProjectAgentsSettings::builder().enabled(false).build())
+            .build();
+        let catalog = SkillCatalog::new(vec![
+            Skill {
+                name: "alpha".into(),
+                description: "First skill".into(),
+                path: PathBuf::from("/skills/alpha/SKILL.md"),
+                body: "SECRET BODY TEXT".into(),
+            },
+            Skill {
+                name: "beta".into(),
+                description: String::new(),
+                path: PathBuf::from("/skills/beta/SKILL.md"),
+                body: "Other body".into(),
+            },
+        ]);
+
+        let prefix = StablePrefix::build(&PrefixInputs {
+            cwd: dir.path(),
+            transcript_path: Path::new("/tmp/t.json"),
+            fallback_system_prompt: "Base",
+            context: &context,
+            skills: &catalog,
+        })?;
+
+        assert_eq!(prefix.system_blocks.len(), 2);
+        let block = prefix.system_blocks[1].as_ref();
+        assert!(block.starts_with("# Skills"));
+        assert!(block.contains("- `alpha`: First skill (file: /skills/alpha/SKILL.md)"));
+        assert!(block.contains("- `beta`:  (file: /skills/beta/SKILL.md)"));
+        assert!(!block.contains("SECRET BODY TEXT"));
+        assert_eq!(prefix.summary.skills, 2);
+        let rendered = prefix.summary.format_message();
+        assert!(rendered.contains("Skills: 2"));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_skill_catalog_adds_no_block_and_no_summary_line() -> Result<()> {
+        let dir = TempDir::new()?;
+        let context = ContextSettings::builder()
+            .global_agents(GlobalAgentsSettings::builder().enabled(false).build())
+            .project_agents(ProjectAgentsSettings::builder().enabled(false).build())
+            .build();
+        let prefix = StablePrefix::build(&PrefixInputs {
+            cwd: dir.path(),
+            transcript_path: Path::new("/tmp/t.json"),
+            fallback_system_prompt: "Base",
+            context: &context,
+            skills: &SkillCatalog::default(),
+        })?;
+
+        assert_eq!(prefix.system_blocks.len(), 1);
+        assert_eq!(prefix.summary.skills, 0);
+        assert!(!prefix.summary.format_message().contains("Skills:"));
+        Ok(())
+    }
+
+    #[test]
     fn prefix_summary_records_sources_word_counts_tools_and_cwd() -> Result<()> {
         let dir = TempDir::new()?;
         fs::create_dir(dir.path().join(".git"))?;
@@ -778,6 +868,7 @@ mod tests {
             transcript_path: &dir.path().join("transcript.json"),
             fallback_system_prompt: "unused",
             context: &context,
+            skills: &SkillCatalog::default(),
         })?;
 
         assert_eq!(prefix.summary.cwd, dir.path());

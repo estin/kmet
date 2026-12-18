@@ -8,7 +8,8 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::commands::{SlashCommandSpec, SlashSuggest};
+use crate::commands::{SlashChoice, SlashSuggest};
+use crate::skills::SkillCatalog;
 use crate::ui::layout::HORIZONTAL_INSET;
 use crate::ui::styles::Styles;
 use crate::ui::truncate_to_width;
@@ -20,9 +21,10 @@ pub(crate) fn draw(
     area: Rect,
     input: &str,
     suggest: &mut SlashSuggest,
+    skills: &SkillCatalog,
     styles: Styles,
 ) {
-    let matches = suggest.matches(input);
+    let matches = suggest.matches(input, skills);
     if matches.is_empty() {
         return;
     }
@@ -46,9 +48,16 @@ pub(crate) fn draw(
     if list_rows > 0 {
         suggest.sync_scroll(matches.len(), list_rows);
         let end = (suggest.scroll + list_rows).min(matches.len());
-        for (offset, spec) in matches[suggest.scroll..end].iter().enumerate() {
+        let name_width = matches
+            .iter()
+            .map(|choice| choice.name().chars().count() + 1)
+            .max()
+            .unwrap_or(COMMAND_COL_WIDTH)
+            .max(COMMAND_COL_WIDTH)
+            .min(width.saturating_sub(10).max(COMMAND_COL_WIDTH));
+        for (offset, choice) in matches[suggest.scroll..end].iter().enumerate() {
             let selected = suggest.scroll + offset == suggest.selected;
-            lines.push(item_line(spec, selected, width, styles));
+            lines.push(item_line(*choice, selected, width, name_width, styles));
         }
     }
 
@@ -73,14 +82,15 @@ fn header_line(count: usize, width: usize, styles: Styles) -> Line<'static> {
 }
 
 fn item_line(
-    spec: &SlashCommandSpec,
+    choice: SlashChoice<'_>,
     selected: bool,
     width: usize,
+    name_width: usize,
     styles: Styles,
 ) -> Line<'static> {
     let marker = if selected { "▸ " } else { "  " };
-    let name = format!("/{}", spec.name);
-    let padded_name = pad_text(&name, COMMAND_COL_WIDTH);
+    let name = format!("/{}", choice.name());
+    let padded_name = pad_text(&name, name_width);
 
     let mut used = marker.width() + padded_name.width();
     let mut spans = if selected {
@@ -95,9 +105,10 @@ fn item_line(
         ]
     };
 
-    if !spec.args_hint.is_empty() && used + 2 < width {
+    let args_hint = choice.args_hint();
+    if !args_hint.is_empty() && used + 2 < width {
         let remaining = width - used;
-        let args_text = truncate_to_width(spec.args_hint, remaining.min(28));
+        let args_text = truncate_to_width(args_hint, remaining.min(28));
         used += args_text.width() + 2;
         let args_style = if selected {
             styles.picker_selected()
@@ -109,7 +120,7 @@ fn item_line(
     }
 
     if used < width {
-        let desc = truncate_to_width(spec.description, width - used);
+        let desc = truncate_to_width(choice.description(), width - used);
         used += desc.width();
         let desc_style = if selected {
             styles.picker_selected()

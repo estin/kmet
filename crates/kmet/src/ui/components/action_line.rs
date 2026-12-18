@@ -37,7 +37,13 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
 
     let elapsed = app.turn_elapsed().unwrap_or_default();
     let symbol = symbol_for_elapsed(&app.symbols, elapsed);
-    let lead = format!("{symbol} {action}");
+    let queued = app.queued_message_count();
+    let queue_label = if queued == 0 {
+        String::new()
+    } else {
+        format!("{queued} queued · ")
+    };
+    let lead = format!("{symbol} {queue_label}{action}");
     let width = usize::from(area.width);
     let lead_text = truncate_to_width(&lead, width);
     let mut spans = vec![Span::styled(lead_text.clone(), styles.accent())];

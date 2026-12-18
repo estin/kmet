@@ -30,6 +30,7 @@ pub(crate) fn entry_paragraph(
 ) -> (Paragraph<'static>, usize) {
     let text = match &entry.kind {
         EntryKind::User(text) => message::user_text(text, symbols, styles),
+        EntryKind::QueuedUser(text) => message::queued_user_text(text, symbols, styles),
         EntryKind::Assistant(text) => message::assistant_text(text, symbols, styles, streaming),
         EntryKind::Thinking { text, duration } => {
             let effective = match (*duration, live_thinking) {
