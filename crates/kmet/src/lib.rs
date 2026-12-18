@@ -11,26 +11,28 @@ use ante_protocol_shape::{
     ContextWindow, Effort, Evt, Op, SessionInfo, SessionRequest, ToolUse, TurnEndStatus,
 };
 use anyhow::{Context as _, Result};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::{
+    cursor::MoveTo,
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{Clear as TerminalClear, ClearType},
+};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout, Margin, Rect},
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Padding, Paragraph, Wrap},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 mod client;
+mod editor;
 mod freehand;
-mod logo;
 mod settings;
 
 use client::Client;
-use logo::{Logo, LogoPalette, LogoVariant};
 use settings::Settings;
-
-const APP_TITLE: &str = "Kmet";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Theme {
@@ -46,14 +48,6 @@ impl Theme {
             Self::Ante => Self::Midnight,
             Self::Midnight => Self::Light,
             Self::Light => Self::Ante,
-        }
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Ante => "Ante dark",
-            Self::Midnight => "Midnight",
-            Self::Light => "Light",
         }
     }
 
@@ -119,6 +113,7 @@ enum Action {
     None,
     Quit,
     Send(Box<Op>),
+    OpenEditor,
 }
 
 impl Action {
@@ -128,12 +123,14 @@ impl Action {
 }
 
 struct App {
-    project_path: PathBuf,
     base_request: SessionRequest,
     messages: Vec<Message>,
     session_name: Option<String>,
     provider_id: String,
     model_id: String,
+    project_name: String,
+    prompt_symbol: String,
+    branch: String,
     context: Option<ContextWindow>,
     busy: bool,
     streaming: bool,
@@ -146,14 +143,22 @@ struct App {
 }
 
 impl App {
-    fn new(project_path: PathBuf, settings: &Settings, base_request: SessionRequest) -> Self {
+    fn new(project_path: &Path, settings: &Settings, base_request: SessionRequest) -> Self {
+        let branch = git_branch(project_path).unwrap_or_else(|| "-".to_string());
+        let project_name = project_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("-")
+            .to_string();
         Self {
-            project_path,
             base_request,
             messages: Vec::new(),
             session_name: None,
             provider_id: settings.provider.clone(),
             model_id: settings.model.clone(),
+            project_name,
+            prompt_symbol: settings.prompt_symbol.clone(),
+            branch,
             context: None,
             busy: false,
             streaming: false,
@@ -168,6 +173,21 @@ impl App {
 
     fn push_message(&mut self, speaker: Speaker, text: String) {
         self.messages.push(Message { speaker, text });
+    }
+
+    fn set_input(&mut self, text: String) {
+        self.cursor = text.len();
+        self.input = text;
+    }
+
+    fn context_percent(&self) -> u32 {
+        self.context.map_or(0, |context| {
+            context
+                .used_tokens
+                .saturating_mul(100)
+                .checked_div(context.limit_tokens)
+                .unwrap_or(0)
+        })
     }
 
     fn scroll_up(&mut self, lines: usize) {
@@ -211,6 +231,7 @@ impl App {
 
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
+                KeyCode::Char('g') => return Action::OpenEditor,
                 KeyCode::Char('t') => self.theme = self.theme.next(),
                 KeyCode::Char('a') => self.cursor = 0,
                 KeyCode::Char('e') => self.cursor = self.input.len(),
@@ -297,10 +318,11 @@ impl App {
                 self.max_scroll = 0;
                 Action::send(Op::StartSession(self.base_request.clone()))
             }
+            "editor" | "edit" => Action::OpenEditor,
             "help" => {
                 self.push_message(
                     Speaker::Info,
-                    "Enter sends, Shift+Enter adds a newline, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /quit exits."
+                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /quit exits."
                         .into(),
                 );
                 Action::None
@@ -523,7 +545,7 @@ async fn run_ui(
     settings: &Settings,
     base_request: SessionRequest,
 ) -> Result<()> {
-    let mut app = App::new(project_path, settings, base_request);
+    let mut app = App::new(&project_path, settings, base_request);
     let mut keys = KeyReader::spawn();
 
     loop {
@@ -550,6 +572,23 @@ async fn run_ui(
                     break;
                 }
             }
+            Action::OpenEditor => {
+                keys.shutdown().await;
+                ratatui::restore();
+                let edited = editor::edit_in_external_editor(&app.input);
+                *terminal = ratatui::init();
+                execute!(
+                    std::io::stdout(),
+                    TerminalClear(ClearType::All),
+                    MoveTo(0, 0)
+                )?;
+                keys = KeyReader::spawn();
+
+                match edited {
+                    Ok(text) => app.set_input(text),
+                    Err(error) => app.push_message(Speaker::Error, error),
+                }
+            }
         }
     }
 
@@ -564,32 +603,36 @@ fn draw(frame: &mut Frame, app: &mut App) {
         frame.area(),
     );
 
-    let [header, conversation, composer, footer] = Layout::vertical([
-        Constraint::Length(3),
+    let composer_height = to_u16(app.input.split('\n').count()).clamp(1, 6) + 2;
+    let [conversation, composer, footer] = Layout::vertical([
         Constraint::Fill(1),
-        Constraint::Length(4),
-        Constraint::Length(3),
+        Constraint::Length(composer_height),
+        Constraint::Length(1),
     ])
     .areas(frame.area());
 
-    draw_header(frame, header, app, palette);
     draw_conversation(frame, conversation, app, palette);
     draw_composer(frame, composer, app, palette);
     draw_footer(frame, footer, app, palette);
 }
 
-fn abbreviated_path(path: &Path) -> String {
-    let suffix = path
-        .components()
-        .rev()
-        .take(3)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
-    format!(".../{suffix}")
+fn git_branch(path: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8(output.stdout).ok()?;
+    let branch = branch.trim();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch.to_string())
+    }
 }
 
 fn to_u16(value: usize) -> u16 {
@@ -606,32 +649,6 @@ fn usize_to_isize(value: usize) -> isize {
 
 fn isize_to_u16(value: isize) -> u16 {
     u16::try_from(value.max(0)).unwrap_or(u16::MAX)
-}
-
-fn model_width(app: &App) -> u16 {
-    to_u16(app.model_id.width() + app.provider_id.width() + 3)
-}
-
-fn logo_palette(theme: Theme) -> LogoPalette {
-    if matches!(theme, Theme::Light) {
-        LogoPalette {
-            parchment: Color::Rgb(178, 112, 45),
-            gold: Color::Rgb(154, 88, 38),
-            red: Color::Rgb(168, 50, 40),
-            rust: Color::Rgb(176, 104, 62),
-            dark_wood: Color::Rgb(73, 49, 36),
-            muted: Color::Rgb(121, 88, 63),
-        }
-    } else {
-        LogoPalette {
-            parchment: Color::Rgb(242, 213, 160),
-            gold: Color::Rgb(217, 161, 95),
-            red: Color::Rgb(168, 50, 40),
-            rust: Color::Rgb(166, 90, 50),
-            dark_wood: Color::Rgb(73, 49, 36),
-            muted: Color::Rgb(169, 149, 122),
-        }
-    }
 }
 
 fn truncate_to_width(text: &str, max_width: usize) -> String {
@@ -653,107 +670,6 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
     }
     result.push('…');
     result
-}
-
-fn draw_model_provider(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(&app.model_id, Style::default().fg(palette.text)),
-            Span::styled(" - ", Style::default().fg(palette.muted)),
-            Span::styled(&app.provider_id, Style::default().fg(palette.muted)),
-        ])),
-        area,
-    );
-}
-
-fn draw_session_name(frame: &mut Frame, area: Rect, session_name: &str, palette: Palette) {
-    if area.width == 0 {
-        return;
-    }
-    let name = truncate_to_width(session_name, area.width.saturating_sub(1) as usize);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            name,
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ))),
-        area,
-    );
-}
-
-fn draw_header(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
-    if let Some(session_name) = &app.session_name {
-        let (logo_width, _) = LogoVariant::Compact.cells();
-        let [logo_area, _gap, info_area] = Layout::horizontal([
-            Constraint::Length(logo_width),
-            Constraint::Length(2),
-            Constraint::Fill(1),
-        ])
-        .areas(area);
-        frame.render_widget(
-            Logo {
-                variant: LogoVariant::Compact,
-                palette: logo_palette(app.theme),
-                background: palette.background,
-            },
-            logo_area,
-        );
-
-        let [session_row, path_row, _space] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Fill(1),
-        ])
-        .areas(info_area);
-        let model_width = model_width(app);
-        if session_row.width > model_width.saturating_add(1) {
-            let [name_area, model_area] =
-                Layout::horizontal([Constraint::Fill(1), Constraint::Length(model_width)])
-                    .areas(session_row);
-            draw_session_name(frame, name_area, session_name, palette);
-            draw_model_provider(frame, model_area, app, palette);
-        } else if session_row.width > 0 {
-            draw_session_name(frame, session_row, session_name, palette);
-        }
-        if path_row.width > 0 {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    abbreviated_path(&app.project_path),
-                    Style::default().fg(palette.muted),
-                ))),
-                path_row,
-            );
-        }
-        return;
-    }
-
-    let [top, path, _space] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-    ])
-    .areas(area);
-    let [title_area, model_area] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(model_width(app))]).areas(top);
-
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            APP_TITLE,
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ))),
-        title_area,
-    );
-    draw_model_provider(frame, model_area, app, palette);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            abbreviated_path(&app.project_path),
-            Style::default().fg(palette.muted),
-        ))),
-        path,
-    );
 }
 
 fn prefixed_text(
@@ -778,11 +694,13 @@ fn message_paragraph(
     message: &Message,
     width: u16,
     palette: Palette,
+    prompt_symbol: &str,
 ) -> (Paragraph<'static>, usize) {
+    let prompt_prefix = format!("{prompt_symbol} ");
     let (text, style, padding) = match message.speaker {
         Speaker::User => (
             prefixed_text(
-                "› ",
+                &prompt_prefix,
                 &message.text,
                 Style::default().fg(palette.text),
                 Style::default().fg(palette.accent),
@@ -843,32 +761,12 @@ fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App, palette: Pale
         horizontal: 1,
         vertical: 0,
     });
-    if app.session_name.is_none() && app.messages.is_empty() {
-        let (full_width, full_height) = LogoVariant::Full.cells();
-        let variant = if inner.width >= full_width && inner.height >= full_height {
-            Some(LogoVariant::Full)
-        } else {
-            let (compact_width, compact_height) = LogoVariant::Compact.cells();
-            (inner.width >= compact_width && inner.height >= compact_height)
-                .then_some(LogoVariant::Compact)
-        };
-        if let Some(variant) = variant {
-            frame.render_widget(
-                Logo {
-                    variant,
-                    palette: logo_palette(app.theme),
-                    background: palette.background,
-                },
-                inner,
-            );
-        }
-        return;
-    }
     let mut paragraphs = Vec::with_capacity(app.messages.len());
     let mut total_height = 0usize;
 
     for message in &app.messages {
-        let (paragraph, height) = message_paragraph(message, inner.width, palette);
+        let (paragraph, height) =
+            message_paragraph(message, inner.width, palette, &app.prompt_symbol);
         total_height += height + 1;
         paragraphs.push((paragraph, height));
     }
@@ -910,6 +808,7 @@ fn tool_command(tool: &ToolUse) -> String {
 fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
     let block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
+        .padding(Padding::horizontal(3))
         .border_style(Style::default().fg(palette.border))
         .style(Style::default().bg(palette.background));
     let inner = block.inner(area);
@@ -918,29 +817,37 @@ fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
         return;
     }
 
+    let prompt = format!("{} ", app.prompt_symbol);
     let input = if app.input.is_empty() {
-        Line::from(vec![
-            Span::styled("› ", Style::default().fg(palette.accent)),
-            Span::styled("Send a message...", Style::default().fg(palette.muted)),
-        ])
+        prefixed_text(
+            &prompt,
+            "Send a message...",
+            Style::default().fg(palette.muted),
+            Style::default().fg(palette.accent),
+        )
     } else {
-        Line::from(vec![
-            Span::styled("› ", Style::default().fg(palette.accent)),
-            Span::styled(&app.input, Style::default().fg(palette.text)),
-        ])
+        prefixed_text(
+            &prompt,
+            &app.input,
+            Style::default().fg(palette.text),
+            Style::default().fg(palette.accent),
+        )
     };
     frame.render_widget(Paragraph::new(input).wrap(Wrap { trim: false }), inner);
 
     let before_cursor = &app.input[..app.cursor];
     let row = to_u16(before_cursor.chars().filter(|&ch| ch == '\n').count());
-    let col = to_u16(
-        before_cursor
-            .rsplit('\n')
-            .next()
-            .unwrap_or_default()
-            .width()
-            .saturating_add(2),
-    );
+    let line_width = before_cursor
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .width();
+    let col = if row == 0 {
+        line_width.saturating_add(app.prompt_symbol.width() + 1)
+    } else {
+        line_width
+    };
+    let col = to_u16(col);
     let cursor_y = inner.y.saturating_add(row);
     let cursor_x = inner
         .x
@@ -982,46 +889,33 @@ fn tool_result_excerpt(result_json: &serde_json::Value) -> String {
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
-    let [context, mode, help] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(area);
-    let context_tag = app.context.map_or_else(String::new, |context| {
-        let percent = context
-            .used_tokens
-            .saturating_mul(100)
-            .checked_div(context.limit_tokens)
-            .unwrap_or(0);
-        format!(" - {percent}% ctx")
+    let area = area.inner(Margin {
+        horizontal: 3,
+        vertical: 0,
     });
-    let status = format!("{} - {}{context_tag}", app.model_id, app.provider_id);
-    frame.render_widget(
-        Paragraph::new(Span::styled(status, Style::default().fg(palette.muted))),
-        context,
+    let mut line = format!(
+        "{} {} · {} · {}% ctx · {}",
+        app.model_id,
+        app.provider_id,
+        app.project_name,
+        app.context_percent(),
+        app.branch
     );
-    let state = if app.busy {
-        "working... (esc interrupts)".to_string()
-    } else {
-        "enter send  ·  shift+enter newline  ·  /clear new session".to_string()
-    };
+    if app.busy {
+        line.push_str(" · working...");
+    }
+    if let Some(session_name) = &app.session_name {
+        let separator = " · ";
+        let remaining = usize::from(area.width).saturating_sub(line.width() + separator.width());
+        let name = truncate_to_width(session_name, remaining);
+        if !name.is_empty() {
+            line.push_str(separator);
+            line.push_str(&name);
+        }
+    }
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("»» ", Style::default().fg(palette.accent)),
-            Span::styled(state, Style::default().fg(palette.text)),
-        ])),
-        mode,
-    );
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            format!(
-                "theme: {} (ctrl+t)  ·  esc interrupt  ·  ctrl+c quit",
-                app.theme.name()
-            ),
-            Style::default().fg(palette.muted),
-        )),
-        help,
+        Paragraph::new(Span::styled(line, Style::default().fg(palette.muted))),
+        area,
     );
 }
 
@@ -1032,7 +926,7 @@ mod tests {
 
     fn test_app() -> App {
         App::new(
-            PathBuf::from("/tmp/project"),
+            Path::new("/tmp/project"),
             &Settings::default(),
             SessionRequest::default(),
         )
@@ -1085,11 +979,65 @@ mod tests {
     }
 
     #[test]
-    fn header_path_keeps_the_project_name_and_shortens_parent_directories() {
-        assert_eq!(
-            abbreviated_path(Path::new("/home/user/prj/kmet")),
-            ".../user/prj/kmet"
+    fn multiline_input_renders_one_line_per_input_line() -> Result<()> {
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.input = "one\ntwo".into();
+        app.cursor = app.input.len();
+
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let first: String = (3..12).map(|x| buffer[(x, 8)].symbol()).collect();
+        let second: String = (3..12).map(|x| buffer[(x, 9)].symbol()).collect();
+        assert!(first.starts_with("❯ one"));
+        assert!(second.starts_with("two"));
+        Ok(())
+    }
+
+    #[test]
+    fn footer_shows_busy_indicator() -> Result<()> {
+        let backend = TestBackend::new(80, 10);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.busy = true;
+
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let row: String = (3..77).map(|x| buffer[(x, 9)].symbol()).collect();
+        assert!(row.contains("working..."));
+        Ok(())
+    }
+
+    #[test]
+    fn ctrl_g_opens_the_external_editor() {
+        let mut app = test_app();
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(matches!(action, Action::OpenEditor));
+    }
+
+    #[test]
+    fn custom_prompt_symbol_is_rendered_with_theme_accent() -> Result<()> {
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let settings = Settings {
+            prompt_symbol: "λ".into(),
+            ..Settings::default()
+        };
+        let mut app = App::new(
+            Path::new("/tmp/project"),
+            &settings,
+            SessionRequest::default(),
         );
+
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let cell = &buffer[(3, 9)];
+        assert_eq!(cell.symbol(), "λ");
+        assert_eq!(cell.fg, Theme::Ante.palette().accent);
+        assert_eq!(buffer[(0, 8)].symbol(), "─");
+        assert_eq!(buffer[(0, 10)].symbol(), "─");
+        Ok(())
     }
 
     #[test]
@@ -1118,53 +1066,6 @@ mod tests {
                     .any(|cell| cell.bg == palette.user_background)
             );
         }
-        Ok(())
-    }
-
-    fn count_logo_cells(buffer: &ratatui::buffer::Buffer, area: Rect) -> usize {
-        let mut count = 0;
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                let symbol = buffer[(x, y)].symbol();
-                if symbol == "▀" || symbol == "▄" {
-                    count += 1;
-                }
-            }
-        }
-        count
-    }
-
-    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
-        let mut text = String::new();
-        for y in buffer.area.y..buffer.area.bottom() {
-            for x in buffer.area.x..buffer.area.right() {
-                text.push_str(buffer[(x, y)].symbol());
-            }
-            text.push('\n');
-        }
-        text
-    }
-
-    #[test]
-    fn empty_session_shows_full_logo_then_compact_logo_with_session_name() -> Result<()> {
-        let backend = TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend)?;
-        let mut app = test_app();
-
-        terminal.draw(|frame| draw(frame, &mut app))?;
-        let buffer = terminal.backend().buffer();
-        assert!(count_logo_cells(buffer, Rect::new(0, 3, 100, 14)) > 0);
-        assert_eq!(count_logo_cells(buffer, Rect::new(0, 0, 100, 3)), 0);
-        assert!(!buffer_text(buffer).contains("fix the parser"));
-
-        app.input = "fix the parser".into();
-        app.cursor = app.input.len();
-        let _ = app.submit_input();
-        terminal.draw(|frame| draw(frame, &mut app))?;
-        let buffer = terminal.backend().buffer();
-        assert!(count_logo_cells(buffer, Rect::new(0, 0, 100, 3)) > 0);
-        assert_eq!(count_logo_cells(buffer, Rect::new(0, 3, 100, 14)), 0);
-        assert!(buffer_text(buffer).contains("fix the parser"));
         Ok(())
     }
 
@@ -1210,6 +1111,35 @@ mod tests {
             let _ = app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
         }
         assert!(app.follow_tail);
+        Ok(())
+    }
+
+    #[test]
+    fn footer_shows_status_and_cuts_long_session_name() -> Result<()> {
+        let backend = TestBackend::new(90, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.model_id = "opencodego-fx:deepseek-v4.1-flash".into();
+        app.provider_id = "openai-compatible".into();
+        app.branch = "main".into();
+        app.context = Some(ContextWindow {
+            used_tokens: 42,
+            limit_tokens: 100,
+        });
+        app.input = "a very long session name that should be cut".into();
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        app.busy = false;
+
+        terminal.draw(|frame| draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let row: String = (3..87).map(|x| buffer[(x, 11)].symbol()).collect();
+        let line = row.trim_end();
+        assert!(line.starts_with(
+            "opencodego-fx:deepseek-v4.1-flash openai-compatible · project · 42% ctx · main · "
+        ));
+        assert!(line.ends_with('…'));
+        assert!(line.chars().count() <= 84);
         Ok(())
     }
 

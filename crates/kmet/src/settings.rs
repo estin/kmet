@@ -8,6 +8,9 @@ use bonfig::{Loader, Secret};
 /// The prefix the settings' environment variables share.
 pub const ENV_PREFIX: &str = "KMET";
 
+/// The default prompt symbol shown before user input.
+pub const DEFAULT_PROMPT_SYMBOL: &str = "❯";
+
 /// The default system prompt for the `FreeHand` agent.
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are a coding agent working in the user's current directory. \
@@ -28,6 +31,9 @@ pub struct Settings {
     pub model: String,
     /// Reasoning effort: `min`, `low`, `medium`, `high`, `xhigh`, or `max`.
     pub effort: Option<String>,
+    /// Prompt symbol shown before input and user messages.
+    #[builder(default = DEFAULT_PROMPT_SYMBOL)]
+    pub prompt_symbol: String,
     /// Maximum model calls in one turn.
     #[builder(default = 30)]
     pub max_steps: usize,
@@ -91,13 +97,21 @@ mod tests {
 
     #[test]
     fn toml_overrides_defaults() -> bonfig::Result<()> {
-        let settings =
-            Settings::from_toml("provider = \"anthropic\"\nmodel = \"claude\"\nmax_steps = 5")?;
+        let settings = Settings::from_toml(
+            "provider = \"anthropic\"\nmodel = \"claude\"\nmax_steps = 5\nprompt_symbol = \"λ\"",
+        )?;
         assert_eq!(settings.provider, "anthropic");
         assert_eq!(settings.model, "claude");
         assert_eq!(settings.max_steps, 5);
+        assert_eq!(settings.prompt_symbol, "λ");
         assert_eq!(settings.bash_timeout_secs, 120);
         Ok(())
+    }
+
+    #[test]
+    fn prompt_symbol_defaults_to_chevron() {
+        let settings = Settings::default();
+        assert_eq!(settings.prompt_symbol, "❯");
     }
 
     #[test]
