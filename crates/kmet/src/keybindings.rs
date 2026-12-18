@@ -196,6 +196,8 @@ pub(crate) enum KeyCommand {
     MoveRight,
     MoveUpOrScrollUp,
     MoveDownOrScrollDown,
+    HistoryPrev,
+    HistoryNext,
     DeleteCharBackward,
     DeleteCharForward,
     ScrollUpPage,
@@ -242,6 +244,8 @@ impl KeyCommand {
             "move_right" => Self::MoveRight,
             "move_up_or_scroll_up" => Self::MoveUpOrScrollUp,
             "move_down_or_scroll_down" => Self::MoveDownOrScrollDown,
+            "history_prev" => Self::HistoryPrev,
+            "history_next" => Self::HistoryNext,
             "delete_char_backward" => Self::DeleteCharBackward,
             "delete_char_forward" => Self::DeleteCharForward,
             "scroll_up_page" => Self::ScrollUpPage,
@@ -276,6 +280,8 @@ impl KeyCommand {
             Self::MoveRight => "move_right".into(),
             Self::MoveUpOrScrollUp => "move_up_or_scroll_up".into(),
             Self::MoveDownOrScrollDown => "move_down_or_scroll_down".into(),
+            Self::HistoryPrev => "history_prev".into(),
+            Self::HistoryNext => "history_next".into(),
             Self::DeleteCharBackward => "delete_char_backward".into(),
             Self::DeleteCharForward => "delete_char_forward".into(),
             Self::ScrollUpPage => "scroll_up_page".into(),
@@ -307,8 +313,14 @@ impl KeyCommand {
             Self::MoveLineEnd => "Move cursor to end of input".into(),
             Self::MoveLeft => "Move cursor left".into(),
             Self::MoveRight => "Move cursor right".into(),
-            Self::MoveUpOrScrollUp => "Move up in multiline draft, or scroll up".into(),
-            Self::MoveDownOrScrollDown => "Move down in multiline draft, or scroll down".into(),
+            Self::MoveUpOrScrollUp => {
+                "Move up in draft, previous prompt history, or scroll up".into()
+            }
+            Self::MoveDownOrScrollDown => {
+                "Move down in draft, next prompt history, or scroll down".into()
+            }
+            Self::HistoryPrev => "Recall previous prompt from history".into(),
+            Self::HistoryNext => "Recall next prompt from history".into(),
             Self::DeleteCharBackward => "Delete character before cursor".into(),
             Self::DeleteCharForward => "Delete character at cursor".into(),
             Self::ScrollUpPage => "Scroll conversation up".into(),
@@ -365,6 +377,8 @@ const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("right", "move_right"),
     ("up", "move_up_or_scroll_up"),
     ("down", "move_down_or_scroll_down"),
+    ("C-p", "history_prev"),
+    ("C-n", "history_next"),
     ("backspace", "delete_char_backward"),
     ("del", "delete_char_forward"),
     ("pageup", "scroll_up_page"),

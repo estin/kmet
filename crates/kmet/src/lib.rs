@@ -31,6 +31,7 @@ mod context;
 mod editor;
 mod freehand;
 mod herdr;
+mod history;
 mod keybindings;
 pub mod session_store;
 mod settings;
@@ -40,6 +41,7 @@ mod widget;
 use chrono::{DateTime, Local, Utc};
 use client::Client;
 use commands::SlashSuggest;
+use history::PromptHistory;
 use keybindings::{KeyBindings, KeyCommand};
 use session_store::{
     ExportFormat, ListFilter, LoadedSession, SearchHit, SearchQuery, SessionStore,
@@ -144,6 +146,7 @@ pub(crate) struct App {
     active_session: Option<Id>,
     pub(crate) widget: Option<InteractiveWidget>,
     pub(crate) suggest: SlashSuggest,
+    history: PromptHistory,
     available_models: Vec<ModelSpec>,
     keybindings: KeyBindings,
 }
@@ -196,6 +199,7 @@ impl App {
             active_session: None,
             widget: None,
             suggest: SlashSuggest::default(),
+            history: PromptHistory::new(),
             available_models: Vec::new(),
             keybindings,
         };
@@ -212,6 +216,11 @@ impl App {
 
     fn with_store(mut self, store: Option<Arc<SessionStore>>) -> Self {
         self.store = store;
+        self
+    }
+
+    fn with_history(mut self, history: PromptHistory) -> Self {
+        self.history = history;
         self
     }
 
@@ -238,6 +247,13 @@ impl App {
         self.thinking_index = None;
         self.thinking_started = None;
         self.turn_started = None;
+        self.history.seed(
+            session
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .map(|message| message.content.as_text()),
+        );
     }
 
     pub(crate) fn theme(&self) -> &Theme {
@@ -336,7 +352,38 @@ impl App {
     fn set_input(&mut self, text: String) {
         self.cursor = text.len();
         self.input = text;
+        self.history.stop_browsing();
         self.suggest.reset();
+    }
+
+    fn clear_input(&mut self) {
+        if !self.history.is_browsing() && !self.input.trim().is_empty() {
+            self.history.push(&self.input);
+        }
+        self.input.clear();
+        self.cursor = 0;
+        self.history.stop_browsing();
+        self.suggest.reset();
+    }
+
+    fn recall_history_prev(&mut self) -> bool {
+        let Some(text) = self.history.prev(&self.input) else {
+            return false;
+        };
+        self.input = text;
+        self.cursor = self.input.len();
+        self.suggest.dismiss();
+        true
+    }
+
+    fn recall_history_next(&mut self) -> bool {
+        let Some(text) = self.history.next() else {
+            return false;
+        };
+        self.input = text;
+        self.cursor = self.input.len();
+        self.suggest.dismiss();
+        true
     }
 
     pub(crate) fn inline_slash_hint(&self) -> Option<String> {
@@ -647,9 +694,7 @@ impl App {
                 if self.is_busy() {
                     return Action::send(Op::Interrupt);
                 }
-                self.input.clear();
-                self.cursor = 0;
-                self.suggest.reset();
+                self.clear_input();
             }
             KeyCommand::Quit => return Action::Quit,
             KeyCommand::QuitIfEmpty if self.input.is_empty() && !self.is_busy() => {
@@ -664,18 +709,20 @@ impl App {
             KeyCommand::MoveLeft => self.move_left(),
             KeyCommand::MoveRight => self.move_right(),
             KeyCommand::MoveUpOrScrollUp => {
-                if self.input.contains('\n') {
-                    self.move_vertical(true);
-                } else {
+                if !self.move_vertical(true) && !self.recall_history_prev() {
                     self.scroll_up(1);
                 }
             }
             KeyCommand::MoveDownOrScrollDown => {
-                if self.input.contains('\n') {
-                    self.move_vertical(false);
-                } else {
+                if !self.move_vertical(false) && !self.recall_history_next() {
                     self.scroll_down(1);
                 }
+            }
+            KeyCommand::HistoryPrev => {
+                let _ = self.recall_history_prev();
+            }
+            KeyCommand::HistoryNext => {
+                let _ = self.recall_history_next();
             }
             KeyCommand::DeleteCharBackward => self.delete_before_cursor(),
             KeyCommand::DeleteCharForward => self.delete_at_cursor(),
@@ -683,11 +730,7 @@ impl App {
             KeyCommand::ScrollDownPage => self.scroll_down(4),
             KeyCommand::ScrollUp => self.scroll_up(1),
             KeyCommand::ScrollDown => self.scroll_down(1),
-            KeyCommand::ClearInput => {
-                self.input.clear();
-                self.cursor = 0;
-                self.suggest.reset();
-            }
+            KeyCommand::ClearInput => self.clear_input(),
             KeyCommand::ShowKeybindings => self.command_keybindings(),
             KeyCommand::CopyLastOutput => return self.command_copy(),
             KeyCommand::Slash(cmd) => return self.handle_slash_command(cmd),
@@ -706,6 +749,7 @@ impl App {
             ));
             return Action::None;
         }
+        self.history.push(&text);
         if let Some(slash) = text.strip_prefix('/') {
             self.input.clear();
             self.cursor = 0;
@@ -1297,6 +1341,7 @@ impl App {
     fn insert(&mut self, ch: char) {
         self.input.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
+        self.history.stop_browsing();
         self.suggest.reset();
     }
 
@@ -1310,6 +1355,7 @@ impl App {
             .map_or(0, |(index, _)| index);
         self.input.drain(previous..self.cursor);
         self.cursor = previous;
+        self.history.stop_browsing();
         self.suggest.reset();
     }
 
@@ -1319,6 +1365,7 @@ impl App {
         };
         let next = self.cursor + ch.len_utf8();
         self.input.drain(self.cursor..next);
+        self.history.stop_browsing();
         self.suggest.reset();
     }
 
@@ -1335,7 +1382,7 @@ impl App {
         }
     }
 
-    fn move_vertical(&mut self, up: bool) {
+    fn move_vertical(&mut self, up: bool) -> bool {
         let cursor = self.cursor;
         let line_start = self.input[..cursor]
             .rfind('\n')
@@ -1343,7 +1390,7 @@ impl App {
         let column = self.input[line_start..cursor].chars().count();
         if up {
             if line_start == 0 {
-                return;
+                return false;
             }
             let previous_end = line_start - 1;
             let previous_start = self.input[..previous_end]
@@ -1356,12 +1403,13 @@ impl App {
                 .nth(target)
                 .map_or(previous_line.len(), |(index, _)| index);
             self.cursor = previous_start + byte;
+            true
         } else {
             let line_end = self.input[cursor..]
                 .find('\n')
                 .map_or(self.input.len(), |index| cursor + index);
             if line_end == self.input.len() {
-                return;
+                return false;
             }
             let next_start = line_end + 1;
             let next_end = self.input[next_start..]
@@ -1374,6 +1422,7 @@ impl App {
                 .nth(target)
                 .map_or(next_line.len(), |(index, _)| index);
             self.cursor = next_start + byte;
+            true
         }
     }
 }
@@ -1645,7 +1694,11 @@ async fn run_ui(
     store: Option<Arc<SessionStore>>,
     initial_session: Option<LoadedSession>,
 ) -> Result<()> {
-    let mut app = App::new(&project_path, settings, base_request).with_store(store);
+    let history =
+        PromptHistory::default_path().map_or_else(PromptHistory::new, PromptHistory::load);
+    let mut app = App::new(&project_path, settings, base_request)
+        .with_store(store)
+        .with_history(history);
     if let Some(session) = &initial_session {
         app.restore_session(session);
     }
@@ -3177,5 +3230,71 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.widget.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn prompt_history_recalls_reset_and_submitted_prompts_for_edit_or_repeat() {
+        let mut app = test_app();
+
+        // Type a draft, then reset it with Esc.
+        for ch in "fix parser bug".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input, "");
+
+        // Up recalls the previously reset prompt so the user can edit and submit it.
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input, "fix parser bug");
+        for ch in " now".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(action, Action::Send(op) if matches!(*op, Op::UserInput(ref text) if text == "fix parser bug now"))
+        );
+        assert_eq!(app.input, "");
+
+        // Finish the turn so another prompt can be repeated.
+        app.state = RunState::Idle;
+
+        // Start a new draft, browse back with Up, then return to draft with Down.
+        for ch in "work in progress".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input, "fix parser bug now");
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input, "fix parser bug");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.input, "fix parser bug now");
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.input, "work in progress");
+
+        // C-p recalls history and Enter repeats the prompt.
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(app.input, "fix parser bug now");
+        let repeat = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(repeat, Action::Send(op) if matches!(*op, Op::UserInput(ref text) if text == "fix parser bug now"))
+        );
+    }
+
+    #[test]
+    fn prompt_history_recalling_slash_command_keeps_up_navigating_history() {
+        let mut app = test_app();
+
+        app.set_input("regular prompt".into());
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.state = RunState::Idle;
+
+        app.set_input("/copy".into());
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        // First Up recalls /copy without opening the slash dropdown, so second Up reaches regular prompt.
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input, "/copy");
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input, "regular prompt");
     }
 }
