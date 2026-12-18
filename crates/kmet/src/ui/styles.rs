@@ -126,8 +126,6 @@ impl Styles {
     }
 
     pub(crate) fn status_text(self) -> Style {
-        Style::new()
-            .fg(self.palette.secondary)
-            .add_modifier(Modifier::DIM)
+        Style::new().fg(self.palette.secondary)
     }
 }

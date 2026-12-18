@@ -1063,7 +1063,7 @@ mod tests {
         assert!(!text.contains("esc / ctrl-c to interrupt"));
         let status = &buffer[(3, 11)];
         assert_eq!(status.fg, Theme::dark().palette.secondary);
-        assert!(status.modifier.contains(ratatui::style::Modifier::DIM));
+        assert!(!status.modifier.contains(ratatui::style::Modifier::DIM));
         assert_ne!(status.fg, Theme::dark().palette.accent);
         Ok(())
     }
