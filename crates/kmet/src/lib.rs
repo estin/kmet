@@ -17,12 +17,15 @@ use ante_protocol_shape::{
 use anyhow::{Context as _, Result, bail};
 use crossterm::{
     cursor::{MoveTo, SetCursorStyle},
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     execute,
     style::Print,
     terminal::{Clear as TerminalClear, ClearType},
 };
-use ratatui::DefaultTerminal;
+use ratatui::{DefaultTerminal, layout::Rect};
 
 mod client;
 mod clipboard;
@@ -82,6 +85,13 @@ pub(crate) struct ToolEntry {
     pub(crate) status: ToolStatus,
     pub(crate) duration: Option<Duration>,
     pub(crate) started: Option<Instant>,
+    pub(crate) expanded: Option<bool>,
+}
+
+impl ToolEntry {
+    pub(crate) fn is_expanded(&self, global: bool) -> bool {
+        self.expanded.unwrap_or(global)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +151,8 @@ pub(crate) struct App {
     pub(crate) scroll: usize,
     pub(crate) follow_tail: bool,
     pub(crate) max_scroll: usize,
+    pub(crate) conversation_area: Rect,
+    pub(crate) entry_bounds: Vec<(usize, u16, u16)>,
     pub(crate) symbols: Symbols,
     themes: Vec<Theme>,
     theme_index: usize,
@@ -194,6 +206,8 @@ impl App {
             scroll: 0,
             follow_tail: true,
             max_scroll: 0,
+            conversation_area: Rect::default(),
+            entry_bounds: Vec::new(),
             symbols: Symbols::from_settings(settings),
             themes,
             theme_index: 0,
@@ -248,6 +262,8 @@ impl App {
         self.scroll = 0;
         self.follow_tail = true;
         self.max_scroll = 0;
+        self.conversation_area = Rect::default();
+        self.entry_bounds.clear();
         self.thinking_index = None;
         self.thinking_started = None;
         self.turn_started = None;
@@ -475,6 +491,7 @@ impl App {
             status: ToolStatus::Running,
             duration: None,
             started: Some(Instant::now()),
+            expanded: None,
         }));
         self.state = RunState::ExecutingTool;
     }
@@ -529,6 +546,76 @@ impl App {
                     tool.output = "interrupted".to_string();
                 }
             }
+        }
+    }
+
+    const MOUSE_SCROLL_LINES: usize = 3;
+
+    fn toggle_all_output(&mut self) {
+        self.expanded_output = !self.expanded_output;
+        for entry in &mut self.entries {
+            if let EntryKind::Tool(tool) = &mut entry.kind {
+                tool.expanded = None;
+            }
+        }
+    }
+
+    fn toggle_tool_entry(&mut self, index: usize) {
+        let global = self.expanded_output;
+        if let Some(Entry {
+            kind: EntryKind::Tool(tool),
+        }) = self.entries.get_mut(index)
+        {
+            tool.expanded = Some(!tool.is_expanded(global));
+        }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if let Some(
+                    widget @ (InteractiveWidget::Popup(_) | InteractiveWidget::Browser(_)),
+                ) = self.widget.as_mut()
+                {
+                    widget.scroll_up(Self::MOUSE_SCROLL_LINES);
+                } else {
+                    self.scroll_up(Self::MOUSE_SCROLL_LINES);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if let Some(
+                    widget @ (InteractiveWidget::Popup(_) | InteractiveWidget::Browser(_)),
+                ) = self.widget.as_mut()
+                {
+                    widget.scroll_down(Self::MOUSE_SCROLL_LINES);
+                } else {
+                    self.scroll_down(Self::MOUSE_SCROLL_LINES);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if matches!(
+                    self.widget,
+                    Some(InteractiveWidget::Popup(_) | InteractiveWidget::Browser(_))
+                ) {
+                    return;
+                }
+                let area = self.conversation_area;
+                let inside = mouse.column >= area.x
+                    && mouse.column < area.right()
+                    && mouse.row >= area.y
+                    && mouse.row < area.bottom();
+                if !inside {
+                    return;
+                }
+                if let Some(&(index, _, _)) = self
+                    .entry_bounds
+                    .iter()
+                    .find(|&&(_, top, bottom)| mouse.row >= top && mouse.row < bottom)
+                {
+                    self.toggle_tool_entry(index);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -706,7 +793,7 @@ impl App {
             }
             KeyCommand::QuitIfEmpty | KeyCommand::NoOp => {}
             KeyCommand::OpenEditor => return Action::OpenEditor,
-            KeyCommand::ToggleOutput => self.expanded_output = !self.expanded_output,
+            KeyCommand::ToggleOutput => self.toggle_all_output(),
             KeyCommand::NextTheme => self.next_theme(),
             KeyCommand::MoveLineStart => self.cursor = 0,
             KeyCommand::MoveLineEnd => self.cursor = self.input.len(),
@@ -1592,6 +1679,7 @@ fn entries_from_messages(messages: &[Message]) -> Vec<Entry> {
                                     status: ToolStatus::Completed,
                                     duration: None,
                                     started: None,
+                                    expanded: None,
                                 }),
                             });
                             tool_indices.insert(call.id.clone(), index);
@@ -1683,6 +1771,7 @@ pub async fn run() -> Result<()> {
     };
 
     let mut terminal = ratatui::init();
+    execute!(std::io::stdout(), EnableMouseCapture)?;
     let result = run_ui(
         &mut terminal,
         &mut client,
@@ -1693,10 +1782,40 @@ pub async fn run() -> Result<()> {
         initial_session,
     )
     .await;
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     reset_cursor_theme();
     client.close().await;
     result
+}
+
+async fn open_external_editor(
+    terminal: &mut DefaultTerminal,
+    keys: KeyReader,
+    app: &mut App,
+    cursor_theme: &mut String,
+) -> Result<KeyReader> {
+    keys.shutdown().await;
+    reset_cursor_theme();
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+    let edited = editor::edit_in_external_editor(&app.input);
+    *terminal = ratatui::init();
+    execute!(
+        std::io::stdout(),
+        EnableMouseCapture,
+        TerminalClear(ClearType::All),
+        MoveTo(0, 0)
+    )?;
+    let keys = KeyReader::spawn();
+    apply_cursor_theme(app.theme())?;
+    cursor_theme.clone_from(&app.theme().name);
+
+    match edited {
+        Ok(text) => app.set_input(text),
+        Err(error) => app.push_entry(EntryKind::Error(error)),
+    }
+    Ok(keys)
 }
 
 async fn run_ui(
@@ -1741,6 +1860,10 @@ async fn run_ui(
             }
             Some(event) = keys.receiver.recv() => match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+                Event::Mouse(mouse) => {
+                    app.handle_mouse(mouse);
+                    Action::None
+                }
                 _ => Action::None,
             },
             () = &mut tick, if busy => Action::None,
@@ -1757,24 +1880,7 @@ async fn run_ui(
                 }
             }
             Action::OpenEditor => {
-                keys.shutdown().await;
-                reset_cursor_theme();
-                ratatui::restore();
-                let edited = editor::edit_in_external_editor(&app.input);
-                *terminal = ratatui::init();
-                execute!(
-                    std::io::stdout(),
-                    TerminalClear(ClearType::All),
-                    MoveTo(0, 0)
-                )?;
-                keys = KeyReader::spawn();
-                apply_cursor_theme(app.theme())?;
-                cursor_theme.clone_from(&app.theme().name);
-
-                match edited {
-                    Ok(text) => app.set_input(text),
-                    Err(error) => app.push_entry(EntryKind::Error(error)),
-                }
+                keys = open_external_editor(terminal, keys, &mut app, &mut cursor_theme).await?;
             }
             Action::Copy(text) => match clipboard::copy_text(&text) {
                 Ok(method) => app.push_entry(EntryKind::Info(format!(
@@ -2716,7 +2822,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_execution_uses_tree_and_collapses_long_output() -> Result<()> {
+    fn tool_execution_collapses_one_to_one_and_expands_individually() -> Result<()> {
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend)?;
         let mut app = test_app();
@@ -2732,22 +2838,99 @@ mod tests {
             status: ToolStatus::Completed,
             duration: Some(Duration::from_millis(58400)),
             started: None,
+            expanded: None,
+        }));
+        app.push_entry(EntryKind::Tool(ToolEntry {
+            id: "t2".into(),
+            name: "Bash".into(),
+            command: "echo second".into(),
+            output: "second output".into(),
+            status: ToolStatus::Completed,
+            duration: Some(Duration::from_millis(1200)),
+            started: None,
+            expanded: None,
         }));
 
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let collapsed = buffer_text(terminal.backend().buffer());
-        assert!(collapsed.contains("● Bash: cd /tmp && echo hi · 58.4s"));
-        assert!(collapsed.contains("line 0"));
-        assert!(collapsed.contains("… +6 lines · ctrl+o for full"));
-        assert!(collapsed.contains("└─ $ cd /tmp && echo hi"));
-        assert!(!collapsed.contains("completed"));
-        assert!(!collapsed.contains("line 9"));
+        assert!(
+            collapsed.contains("● Bash: cd /tmp && echo hi · 58.4s · … 10 lines (ctrl+o expand)")
+        );
+        assert!(collapsed.contains("● Bash: echo second · 1.2s · … 1 line (ctrl+o expand)"));
+        assert!(!collapsed.contains("└─ $ cd /tmp && echo hi"));
+        assert!(!collapsed.contains("line 0"));
+        assert!(!collapsed.contains("second output"));
 
+        // Click on the first tool call to expand only it.
+        let &(_, first_top, _) = app
+            .entry_bounds
+            .iter()
+            .find(|&&(index, _, _)| index == 0)
+            .ok_or_else(|| anyhow::anyhow!("missing first tool bounds"))?;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app.conversation_area.x,
+            row: first_top,
+            modifiers: KeyModifiers::NONE,
+        });
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let one_expanded = buffer_text(terminal.backend().buffer());
+        assert!(one_expanded.contains("└─ $ cd /tmp && echo hi"));
+        assert!(one_expanded.contains("line 9"));
+        assert!(!one_expanded.contains("second output"));
+
+        // Global Ctrl+O expands all and resets per-tool overrides.
         let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
-        let expanded = buffer_text(terminal.backend().buffer());
-        assert!(expanded.contains("line 9"));
-        assert!(expanded.contains("ctrl+o collapse"));
+        let all_expanded = buffer_text(terminal.backend().buffer());
+        assert!(all_expanded.contains("line 9"));
+        assert!(all_expanded.contains("second output"));
+        assert!(all_expanded.contains("(ctrl+o collapse)"));
+        Ok(())
+    }
+
+    #[test]
+    fn mouse_scroll_scrolls_main_section_not_user_input() -> Result<()> {
+        let backend = TestBackend::new(80, 14);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.history.seed(["previous prompt".to_string()]);
+        app.input = "first line\nsecond line".into();
+        app.cursor = app.input.len();
+        for index in 0..20 {
+            app.push_entry(EntryKind::Info(format!("entry {index}")));
+        }
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let initial_scroll = app.scroll;
+        assert!(app.max_scroll > 0);
+        assert!(app.follow_tail);
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 10,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.follow_tail);
+        assert_eq!(
+            app.scroll,
+            initial_scroll.saturating_sub(App::MOUSE_SCROLL_LINES)
+        );
+        assert_eq!(app.input, "first line\nsecond line");
+        assert_eq!(app.cursor, app.input.len());
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 10,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.follow_tail);
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        assert_eq!(app.scroll, app.max_scroll);
+        assert_eq!(app.input, "first line\nsecond line");
+        assert_eq!(app.cursor, app.input.len());
         Ok(())
     }
 

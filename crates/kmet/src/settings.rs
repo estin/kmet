@@ -42,7 +42,7 @@ pub struct Settings {
     #[builder(default = DEFAULT_PROMPT_SYMBOL)]
     pub prompt_symbol: String,
     /// Maximum model calls in one turn.
-    #[builder(default = 30)]
+    #[builder(default = 120)]
     pub max_steps: usize,
     /// Model context window size in tokens, used for the context percentage.
     #[builder(default = 200_000)]
@@ -296,6 +296,12 @@ mod tests {
     fn prompt_symbol_defaults_to_chevron() {
         let settings = Settings::default();
         assert_eq!(settings.prompt_symbol, "❯");
+    }
+
+    #[test]
+    fn max_steps_defaults_to_120() {
+        let settings = Settings::default();
+        assert_eq!(settings.max_steps, 120);
     }
 
     #[test]

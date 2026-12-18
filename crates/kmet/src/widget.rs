@@ -150,6 +150,34 @@ impl InteractiveWidget {
             Self::Browser(_) | Self::Popup(_) => 0,
         }
     }
+
+    pub(crate) fn scroll_up(&mut self, lines: usize) {
+        let delta = -isize::try_from(lines).unwrap_or(isize::MAX);
+        match self {
+            Self::Popup(popup) => popup.scroll_up(lines),
+            Self::Browser(browser) if matches!(browser.state, BrowserState::Ready) => {
+                browser.move_selection(delta);
+            }
+            Self::Picker(picker) if matches!(picker.state, PickerState::Ready) => {
+                picker.move_selection(delta);
+            }
+            Self::Browser(_) | Self::Picker(_) => {}
+        }
+    }
+
+    pub(crate) fn scroll_down(&mut self, lines: usize) {
+        let delta = isize::try_from(lines).unwrap_or(isize::MAX);
+        match self {
+            Self::Popup(popup) => popup.scroll_down(lines),
+            Self::Browser(browser) if matches!(browser.state, BrowserState::Ready) => {
+                browser.move_selection(delta);
+            }
+            Self::Picker(picker) if matches!(picker.state, PickerState::Ready) => {
+                picker.move_selection(delta);
+            }
+            Self::Browser(_) | Self::Picker(_) => {}
+        }
+    }
 }
 
 /// One read-only row displayed in a [`Popup`].

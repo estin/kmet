@@ -31,11 +31,27 @@ pub(crate) fn text(
         )
     };
 
-    let mut lines = vec![Line::from(vec![
+    let mut header_spans = vec![
         Span::styled(format!("{} ", symbols.assistant), styles.assistant_prefix()),
         Span::styled(description, styles.primary()),
         Span::styled(format!(" · {}", format_duration(duration)), styles.muted()),
-    ])];
+    ];
+
+    if !expanded {
+        let output_lines = tool_output::line_count(&tool.output);
+        if output_lines > 0 {
+            let unit = if output_lines == 1 { "line" } else { "lines" };
+            header_spans.push(Span::styled(
+                format!(" · {} {output_lines} {unit}", symbols.collapsed),
+                styles.muted(),
+            ));
+        }
+        header_spans.push(Span::styled(" (ctrl+o expand)", styles.muted()));
+        return Text::from(vec![Line::from(header_spans)]);
+    }
+
+    header_spans.push(Span::styled(" (ctrl+o collapse)", styles.muted()));
+    let mut lines = vec![Line::from(header_spans)];
 
     let command_lines: Vec<&str> = tool.command.split('\n').collect();
     let first_prefix = format!("  {} $ ", symbols.last_branch);
@@ -52,7 +68,7 @@ pub(crate) fn text(
         )));
     }
 
-    let output_lines = tool_output::lines(&tool.output, expanded, &continuation, styles, symbols);
+    let output_lines = tool_output::lines(&tool.output, &continuation, styles);
     lines.extend(output_lines);
 
     Text::from(lines)

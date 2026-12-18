@@ -40,7 +40,9 @@ pub(crate) fn entry_paragraph(
             };
             thinking::text(text, effective, expanded, styles, symbols)
         }
-        EntryKind::Tool(tool) => tool_execution::text(tool, expanded, styles, symbols),
+        EntryKind::Tool(tool) => {
+            tool_execution::text(tool, tool.is_expanded(expanded), styles, symbols)
+        }
         EntryKind::ContextEdit { summary, details } => {
             context_edit::text(summary, details, expanded, styles, symbols)
         }

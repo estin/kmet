@@ -74,6 +74,8 @@ fn draw_conversation(
     styles: Styles,
 ) {
     let inner = content_area(area);
+    app.conversation_area = inner;
+    app.entry_bounds.clear();
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -102,7 +104,7 @@ fn draw_conversation(
                 symbols,
             );
             total_height += height + 1;
-            paragraphs.push((paragraph, height));
+            paragraphs.push((index, paragraph, height));
         }
     }
     total_height = total_height.saturating_sub(1);
@@ -125,7 +127,7 @@ fn draw_conversation(
     let inner_bottom = isize::try_from(inner.bottom()).unwrap_or(isize::MAX);
     let mut y = inner_top + isize::try_from(top_padding).unwrap_or(isize::MAX)
         - isize::try_from(offset).unwrap_or(isize::MAX);
-    for (paragraph, height) in paragraphs {
+    for (index, paragraph, height) in paragraphs {
         let bottom = y + isize::try_from(height).unwrap_or(isize::MAX);
         if bottom > inner_top && y < inner_bottom {
             let visible_y = u16::try_from(y.max(inner_top)).unwrap_or(u16::MAX);
@@ -139,6 +141,7 @@ fn draw_conversation(
                 inner.width,
                 visible_bottom.saturating_sub(visible_y),
             );
+            app.entry_bounds.push((index, visible_y, visible_bottom));
             frame.render_widget(paragraph.scroll((skipped, 0)), visible);
         }
         y = bottom + 1;
