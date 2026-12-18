@@ -55,6 +55,9 @@ pub struct Settings {
     pub system_prompt: String,
     /// Use ASCII symbols instead of Unicode symbols.
     pub ascii_symbols: Option<bool>,
+    /// Report agent state to Herdr when running inside a Herdr pane.
+    #[builder(default = true)]
+    pub herdr: bool,
     /// Theme preset and optional custom color overrides.
     #[builder(default)]
     pub theme: ThemeSettings,
@@ -139,6 +142,14 @@ mod tests {
     fn prompt_symbol_defaults_to_chevron() {
         let settings = Settings::default();
         assert_eq!(settings.prompt_symbol, "❯");
+    }
+
+    #[test]
+    fn herdr_is_enabled_by_default_and_can_be_disabled() -> bonfig::Result<()> {
+        assert!(Settings::default().herdr);
+        let settings = Settings::from_toml("model = \"m\"\nherdr = false")?;
+        assert!(!settings.herdr);
+        Ok(())
     }
 
     #[test]

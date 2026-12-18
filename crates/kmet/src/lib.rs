@@ -24,6 +24,7 @@ use ratatui::DefaultTerminal;
 mod client;
 mod editor;
 mod freehand;
+mod herdr;
 mod settings;
 mod ui;
 
@@ -780,6 +781,9 @@ async fn run_ui(
 ) -> Result<()> {
     let mut app = App::new(&project_path, settings, base_request);
     let mut keys = KeyReader::spawn();
+    let mut herdr = herdr::Herdr::start(settings.herdr);
+    let mut herdr_state = Some(herdr::State::Idle);
+    herdr.report(herdr::State::Idle);
     apply_cursor_theme(app.theme())?;
     let mut cursor_theme = app.theme().name.clone();
 
@@ -837,8 +841,19 @@ async fn run_ui(
             apply_cursor_theme(app.theme())?;
             cursor_theme.clone_from(&app.theme().name);
         }
+
+        let state = if app.is_busy() {
+            herdr::State::Working
+        } else {
+            herdr::State::Idle
+        };
+        if herdr_state != Some(state) {
+            herdr.report(state);
+            herdr_state = Some(state);
+        }
     }
 
+    herdr.release();
     keys.shutdown().await;
     Ok(())
 }

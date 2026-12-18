@@ -40,10 +40,14 @@ provider environment variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 `GEMINI_API_KEY`, or `LLM_API_KEY` for `openai-compatible`.
 
 Other settings include `effort`, `max_steps`, `prompt_symbol`,
-`ascii_symbols`, `bash_timeout_secs`, `bash_output_bytes`,
+`ascii_symbols`, `herdr`, `bash_timeout_secs`, `bash_output_bytes`,
 `transcript_limit_bytes`, and `system_prompt`. `prompt_symbol` sets the prompt
 shown before input and user messages, defaulting to `❯`. It uses the active
 theme accent color.
+
+When Kmet runs inside a Herdr pane (`HERDR_ENV=1`), it reports idle and
+working state to Herdr and releases the pane on exit. This is enabled by
+default; set `herdr = false` in the config or `KMET__HERDR=false` to disable it.
 
 Themes use semantic color names. Pick a built-in preset and optionally override
 colors with `#RRGGBB` values or terminal color names:
