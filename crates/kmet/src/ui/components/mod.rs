@@ -1,0 +1,44 @@
+//! Reusable rendering components.
+
+use ratatui::widgets::{Paragraph, Wrap};
+
+use crate::ui::styles::Styles;
+use crate::ui::symbols::Symbols;
+use crate::{Entry, EntryKind};
+
+pub(crate) mod composer;
+pub(crate) mod message;
+pub(crate) mod status_line;
+pub(crate) mod thinking;
+pub(crate) mod tool_execution;
+pub(crate) mod tool_output;
+
+pub(crate) fn entry_paragraph(
+    entry: &Entry,
+    width: u16,
+    expanded: bool,
+    live_thinking: Option<std::time::Duration>,
+    streaming: bool,
+    styles: Styles,
+    symbols: &Symbols,
+) -> (Paragraph<'static>, usize) {
+    let text = match &entry.kind {
+        EntryKind::User(text) => message::user_text(text, symbols, styles),
+        EntryKind::Assistant(text) => message::assistant_text(text, symbols, styles, streaming),
+        EntryKind::Thinking { text, duration } => {
+            let effective = match (*duration, live_thinking) {
+                (Some(base), Some(extra)) => Some(base.saturating_add(extra)),
+                (Some(base), None) => Some(base),
+                (None, Some(extra)) => Some(extra),
+                (None, None) => None,
+            };
+            thinking::text(text, effective, expanded, styles, symbols)
+        }
+        EntryKind::Tool(tool) => tool_execution::text(tool, expanded, styles, symbols),
+        EntryKind::Info(text) => message::info_text(text, styles),
+        EntryKind::Error(text) => message::error_text(text, styles),
+    };
+    let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+    let height = paragraph.line_count(width.max(1)).max(1);
+    (paragraph, height)
+}

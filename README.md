@@ -40,9 +40,20 @@ provider environment variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 `GEMINI_API_KEY`, or `LLM_API_KEY` for `openai-compatible`.
 
 Other settings include `effort`, `max_steps`, `prompt_symbol`,
-`bash_timeout_secs`, `bash_output_bytes`, `transcript_limit_bytes`, and
-`system_prompt`. `prompt_symbol` sets the prompt shown before input and user
-messages, defaulting to `❯`. It uses the active theme accent color.
+`ascii_symbols`, `bash_timeout_secs`, `bash_output_bytes`,
+`transcript_limit_bytes`, and `system_prompt`. `prompt_symbol` sets the prompt
+shown before input and user messages, defaulting to `❯`. It uses the active
+theme accent color.
+
+Themes use semantic color names. Pick a built-in preset and optionally override
+colors with `#RRGGBB` values or terminal color names:
+
+```toml
+[theme]
+preset = "dark" # dark, midnight, or light
+# accent = "#d98236"
+# prompt_background = "#38200d"
+```
 
 ## Bash
 
@@ -54,9 +65,10 @@ access and environment, not in a sandbox.
 - `Enter`: send the prompt
 - `Shift+Enter` or `Alt+Enter`: insert a newline
 - `Ctrl+G`: edit the draft prompt in `$VISUAL` or `$EDITOR`
+- `Ctrl+O`: expand or collapse thinking summaries and tool output
 - `Esc`: interrupt a running turn or clear the draft
 - `Ctrl+C`: interrupt a running turn, or exit when idle
-- `Ctrl+T`: cycle Ante dark, Midnight, and Light themes
+- `Ctrl+T`: cycle Dark, Midnight, and Light themes
 - `PgUp` / `PgDn`: scroll the conversation
 - `/editor`: edit the draft prompt
 - `/clear`: start a fresh conversation

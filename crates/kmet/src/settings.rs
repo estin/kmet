@@ -53,6 +53,33 @@ pub struct Settings {
     /// System prompt sent to the model.
     #[builder(default = DEFAULT_SYSTEM_PROMPT)]
     pub system_prompt: String,
+    /// Use ASCII symbols instead of Unicode symbols.
+    pub ascii_symbols: Option<bool>,
+    /// Theme preset and optional custom color overrides.
+    #[builder(default)]
+    pub theme: ThemeSettings,
+}
+
+/// Theme selection and optional custom semantic colors.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ThemeSettings {
+    /// Built-in preset: `dark`, `midnight`, or `light`.
+    #[builder(default = "dark")]
+    pub preset: String,
+    /// Custom semantic color overrides in `#RRGGBB` or terminal color names.
+    pub background: Option<String>,
+    pub text: Option<String>,
+    pub secondary: Option<String>,
+    pub muted: Option<String>,
+    pub accent: Option<String>,
+    pub prompt_background: Option<String>,
+    pub success: Option<String>,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+    pub info: Option<String>,
+    pub border: Option<String>,
 }
 
 impl Settings {
@@ -112,6 +139,16 @@ mod tests {
     fn prompt_symbol_defaults_to_chevron() {
         let settings = Settings::default();
         assert_eq!(settings.prompt_symbol, "❯");
+    }
+
+    #[test]
+    fn theme_overrides_are_loaded_from_nested_config() -> bonfig::Result<()> {
+        let settings = Settings::from_toml(
+            "model = \"m\"\n[theme]\npreset = \"light\"\naccent = \"#112233\"",
+        )?;
+        assert_eq!(settings.theme.preset, "light");
+        assert_eq!(settings.theme.accent.as_deref(), Some("#112233"));
+        Ok(())
     }
 
     #[test]

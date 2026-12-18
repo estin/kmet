@@ -354,18 +354,32 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
             .iter()
             .cloned()
             .fold(base.clone(), ChatRequest::with_message);
-        let response = streaming::collect(client.stream_chat(request).await?, |event| {
-            if let StreamEvent::TextDelta(text) = event {
-                emit(events, id, Evt::MessageDelta(text.clone()));
-            }
-        })
-        .await
-        .into_result()?;
+        let response =
+            streaming::collect(client.stream_chat(request).await?, |event| match event {
+                StreamEvent::TextDelta(text) => emit(events, id, Evt::MessageDelta(text.clone())),
+                StreamEvent::ThinkingDelta { thinking, .. } if !thinking.is_empty() => {
+                    emit(events, id, Evt::ThinkingDelta(thinking.clone()));
+                }
+                StreamEvent::ContentPart(ContentPart::Thinking { text, .. })
+                    if !text.is_empty() =>
+                {
+                    emit(events, id, Evt::ThinkingDelta(text.clone()));
+                }
+                _ => {}
+            })
+            .await
+            .into_result()?;
+        emit(
+            events,
+            id,
+            Evt::UsageUpdate {
+                usage: response.usage,
+                context: None,
+            },
+        );
         let reply = response.message;
         let text = reply.content.as_text();
-        if !text.is_empty() {
-            emit(events, id, Evt::AgentMessage(text));
-        }
+        emit(events, id, Evt::AgentMessage(text));
         let mut results = Vec::new();
         for call in reply.content.tool_uses() {
             let outcome = bash(call, transcript, id, events, settings).await;

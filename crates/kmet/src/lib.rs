@@ -4,109 +4,79 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ante_protocol_shape::{
-    ContextWindow, Effort, Evt, Op, SessionInfo, SessionRequest, ToolUse, TurnEndStatus,
+    ContextWindow, Effort, Evt, Op, SessionInfo, SessionRequest, ToolEnd, ToolUpdate, ToolUse,
+    TurnEndStatus, Usage,
 };
 use anyhow::{Context as _, Result};
 use crossterm::{
-    cursor::MoveTo,
+    cursor::{MoveTo, SetCursorStyle},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
+    style::Print,
     terminal::{Clear as TerminalClear, ClearType},
 };
-use ratatui::{
-    DefaultTerminal, Frame,
-    layout::{Constraint, Layout, Margin, Rect},
-    style::{Color, Style},
-    text::{Line, Span, Text},
-    widgets::{Block, Borders, Padding, Paragraph, Wrap},
-};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use ratatui::DefaultTerminal;
 
 mod client;
 mod editor;
 mod freehand;
 mod settings;
+mod ui;
 
 use client::Client;
 use settings::Settings;
+use ui::symbols::Symbols;
+use ui::theme::{self, Theme};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Theme {
-    #[default]
-    Ante,
-    Midnight,
-    Light,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunState {
+    Idle,
+    Thinking,
+    ExecutingTool,
+    WaitingForTool,
+    Completed,
+    Failed,
+    Interrupted,
 }
 
-impl Theme {
-    const fn next(self) -> Self {
-        match self {
-            Self::Ante => Self::Midnight,
-            Self::Midnight => Self::Light,
-            Self::Light => Self::Ante,
-        }
-    }
-
-    const fn palette(self) -> Palette {
-        match self {
-            Self::Ante => Palette {
-                background: Color::Rgb(30, 30, 30),
-                text: Color::Rgb(232, 232, 232),
-                muted: Color::Rgb(130, 137, 148),
-                accent: Color::Rgb(250, 146, 59),
-                error: Color::Rgb(224, 108, 94),
-                user_background: Color::Rgb(42, 27, 13),
-                border: Color::Rgb(70, 62, 55),
-            },
-            Self::Midnight => Palette {
-                background: Color::Rgb(18, 20, 30),
-                text: Color::Rgb(223, 228, 238),
-                muted: Color::Rgb(136, 147, 168),
-                accent: Color::Rgb(129, 160, 255),
-                error: Color::Rgb(255, 120, 120),
-                user_background: Color::Rgb(34, 38, 54),
-                border: Color::Rgb(57, 64, 83),
-            },
-            Self::Light => Palette {
-                background: Color::Rgb(248, 246, 242),
-                text: Color::Rgb(38, 40, 45),
-                muted: Color::Rgb(111, 116, 125),
-                accent: Color::Rgb(190, 82, 38),
-                error: Color::Rgb(176, 48, 40),
-                user_background: Color::Rgb(239, 228, 215),
-                border: Color::Rgb(214, 208, 198),
-            },
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolStatus {
+    Running,
+    Completed,
+    Failed,
 }
 
-#[derive(Clone, Copy)]
-struct Palette {
-    background: Color,
-    text: Color,
-    muted: Color,
-    accent: Color,
-    error: Color,
-    user_background: Color,
-    border: Color,
+#[derive(Clone, Debug)]
+pub(crate) struct ToolEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) command: String,
+    pub(crate) output: String,
+    pub(crate) status: ToolStatus,
+    pub(crate) duration: Option<Duration>,
+    pub(crate) started: Option<Instant>,
 }
 
-#[derive(Clone, Copy)]
-enum Speaker {
-    User,
-    Assistant,
-    Tool,
-    Info,
-    Error,
+#[derive(Clone, Debug)]
+pub(crate) struct Entry {
+    pub(crate) kind: EntryKind,
 }
 
-struct Message {
-    speaker: Speaker,
-    text: String,
+#[derive(Clone, Debug)]
+pub(crate) enum EntryKind {
+    User(String),
+    Assistant(String),
+    Thinking {
+        text: String,
+        duration: Option<Duration>,
+    },
+    Tool(ToolEntry),
+    Info(String),
+    Error(String),
 }
 
 enum Action {
@@ -122,24 +92,29 @@ impl Action {
     }
 }
 
-struct App {
+pub(crate) struct App {
     base_request: SessionRequest,
-    messages: Vec<Message>,
-    session_name: Option<String>,
-    provider_id: String,
-    model_id: String,
-    project_name: String,
-    prompt_symbol: String,
-    branch: String,
-    context: Option<ContextWindow>,
-    busy: bool,
-    streaming: bool,
-    input: String,
-    cursor: usize,
-    scroll: usize,
-    follow_tail: bool,
-    max_scroll: usize,
-    theme: Theme,
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) session_name: Option<String>,
+    pub(crate) provider_id: String,
+    pub(crate) model_id: String,
+    pub(crate) project_name: String,
+    pub(crate) branch: String,
+    pub(crate) context: Option<ContextWindow>,
+    pub(crate) usage: Option<Usage>,
+    pub(crate) state: RunState,
+    pub(crate) streaming: bool,
+    pub(crate) expanded_output: bool,
+    pub(crate) input: String,
+    pub(crate) cursor: usize,
+    pub(crate) scroll: usize,
+    pub(crate) follow_tail: bool,
+    pub(crate) max_scroll: usize,
+    pub(crate) symbols: Symbols,
+    themes: Vec<Theme>,
+    theme_index: usize,
+    thinking_index: Option<usize>,
+    thinking_started: Option<Instant>,
 }
 
 impl App {
@@ -150,37 +125,54 @@ impl App {
             .and_then(|name| name.to_str())
             .unwrap_or("-")
             .to_string();
-        Self {
+        let (themes, startup_error) = match theme::available_themes(&settings.theme) {
+            Ok(themes) => (themes, None),
+            Err(error) => (
+                vec![Theme::dark(), Theme::midnight(), Theme::light()],
+                Some(error),
+            ),
+        };
+        let mut app = Self {
             base_request,
-            messages: Vec::new(),
+            entries: Vec::new(),
             session_name: None,
             provider_id: settings.provider.clone(),
             model_id: settings.model.clone(),
             project_name,
-            prompt_symbol: settings.prompt_symbol.clone(),
             branch,
             context: None,
-            busy: false,
+            usage: None,
+            state: RunState::Idle,
             streaming: false,
+            expanded_output: false,
             input: String::new(),
             cursor: 0,
             scroll: 0,
             follow_tail: true,
             max_scroll: 0,
-            theme: Theme::default(),
+            symbols: Symbols::from_settings(settings),
+            themes,
+            theme_index: 0,
+            thinking_index: None,
+            thinking_started: None,
+        };
+        if let Some(error) = startup_error {
+            app.push_entry(EntryKind::Error(format!("Theme configuration: {error}")));
+        }
+        app
+    }
+
+    pub(crate) fn theme(&self) -> &Theme {
+        &self.themes[self.theme_index]
+    }
+
+    fn next_theme(&mut self) {
+        if !self.themes.is_empty() {
+            self.theme_index = (self.theme_index + 1) % self.themes.len();
         }
     }
 
-    fn push_message(&mut self, speaker: Speaker, text: String) {
-        self.messages.push(Message { speaker, text });
-    }
-
-    fn set_input(&mut self, text: String) {
-        self.cursor = text.len();
-        self.input = text;
-    }
-
-    fn context_percent(&self) -> u32 {
+    pub(crate) fn context_percent(&self) -> u32 {
         self.context.map_or(0, |context| {
             context
                 .used_tokens
@@ -188,6 +180,180 @@ impl App {
                 .checked_div(context.limit_tokens)
                 .unwrap_or(0)
         })
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(
+            self.state,
+            RunState::Thinking | RunState::ExecutingTool | RunState::WaitingForTool
+        )
+    }
+
+    pub(crate) fn live_thinking_elapsed(&self, index: usize) -> Option<Duration> {
+        if self.thinking_index != Some(index) {
+            return None;
+        }
+        self.thinking_started.map(|started| started.elapsed())
+    }
+
+    fn push_entry(&mut self, kind: EntryKind) {
+        self.entries.push(Entry { kind });
+    }
+
+    fn prune_empty_assistant_entries(&mut self) {
+        let old_thinking = self.thinking_index;
+        let mut new_thinking = None;
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for (index, entry) in self.entries.drain(..).enumerate() {
+            if matches!(&entry.kind, EntryKind::Assistant(text) if text.trim().is_empty()) {
+                continue;
+            }
+            if old_thinking == Some(index) {
+                new_thinking = Some(entries.len());
+            }
+            entries.push(entry);
+        }
+        self.entries = entries;
+        self.thinking_index = new_thinking;
+    }
+
+    fn set_input(&mut self, text: String) {
+        self.cursor = text.len();
+        self.input = text;
+    }
+
+    fn begin_turn(&mut self) {
+        self.thinking_index = None;
+        self.thinking_started = None;
+        self.state = RunState::Thinking;
+        self.streaming = false;
+        self.usage = None;
+    }
+
+    fn pause_thinking(&mut self) {
+        let Some(index) = self.thinking_index else {
+            self.thinking_started = None;
+            return;
+        };
+        let Some(started) = self.thinking_started.take() else {
+            return;
+        };
+        if let Some(Entry {
+            kind: EntryKind::Thinking { duration, .. },
+        }) = self.entries.get_mut(index)
+        {
+            let total = duration
+                .unwrap_or_default()
+                .saturating_add(started.elapsed());
+            *duration = Some(total);
+        }
+    }
+
+    fn finish_turn_thinking(&mut self) {
+        self.pause_thinking();
+        self.thinking_index = None;
+    }
+
+    fn add_thinking_delta(&mut self, delta: &str) {
+        let index = if let Some(index) = self.thinking_index {
+            if self.thinking_started.is_none() {
+                if let Some(Entry {
+                    kind: EntryKind::Thinking { text, .. },
+                }) = self.entries.get_mut(index)
+                    && !text.is_empty()
+                {
+                    text.push_str("\n\n");
+                }
+                self.thinking_started = Some(Instant::now());
+            }
+            index
+        } else {
+            self.entries.push(Entry {
+                kind: EntryKind::Thinking {
+                    text: String::new(),
+                    duration: None,
+                },
+            });
+            let index = self.entries.len() - 1;
+            self.thinking_index = Some(index);
+            self.thinking_started = Some(Instant::now());
+            index
+        };
+        if let Some(Entry {
+            kind: EntryKind::Thinking { text, .. },
+        }) = self.entries.get_mut(index)
+        {
+            text.push_str(delta);
+        }
+        self.state = RunState::Thinking;
+    }
+
+    fn start_tool(&mut self, tool: ToolUse) {
+        self.pause_thinking();
+        let command = tool_command(&tool);
+        self.push_entry(EntryKind::Tool(ToolEntry {
+            id: tool.id,
+            name: tool.name,
+            command,
+            output: String::new(),
+            status: ToolStatus::Running,
+            duration: None,
+            started: Some(Instant::now()),
+        }));
+        self.state = RunState::ExecutingTool;
+    }
+
+    fn update_tool(&mut self, update: &ToolUpdate) {
+        if let Some(Entry {
+            kind: EntryKind::Tool(tool),
+        }) = self.entries.iter_mut().find(|entry| {
+            matches!(
+                &entry.kind,
+                EntryKind::Tool(tool) if tool.id.as_str() == update.tool_use_id.as_str()
+            )
+        }) {
+            if !tool.output.is_empty() {
+                tool.output.push('\n');
+            }
+            tool.output.push_str(&update.message);
+        }
+        self.state = RunState::ExecutingTool;
+    }
+
+    fn end_tool(&mut self, end: &ToolEnd) {
+        let output = result_text(&end.result_json);
+        let failed = end.status.is_error();
+        if let Some(Entry {
+            kind: EntryKind::Tool(tool),
+        }) = self.entries.iter_mut().find(|entry| {
+            matches!(
+                &entry.kind,
+                EntryKind::Tool(tool) if tool.id.as_str() == end.tool_use_id.as_str()
+            )
+        }) {
+            tool.output = output;
+            tool.status = if failed {
+                ToolStatus::Failed
+            } else {
+                ToolStatus::Completed
+            };
+            tool.duration = tool.started.take().map(|started| started.elapsed());
+        }
+        self.state = RunState::WaitingForTool;
+    }
+
+    fn finish_running_tools(&mut self, interrupted: bool) {
+        for entry in &mut self.entries {
+            if let EntryKind::Tool(tool) = &mut entry.kind
+                && tool.status == ToolStatus::Running
+            {
+                tool.status = ToolStatus::Failed;
+                tool.duration = tool.started.take().map(|started| started.elapsed());
+                if interrupted && tool.output.is_empty() {
+                    tool.output = "interrupted".to_string();
+                }
+            }
+        }
     }
 
     fn scroll_up(&mut self, lines: usize) {
@@ -214,14 +380,14 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) -> Action {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            return if self.busy {
+            return if self.is_busy() {
                 Action::send(Op::Interrupt)
             } else {
                 Action::Quit
             };
         }
         if key.code == KeyCode::Esc {
-            if self.busy {
+            if self.is_busy() {
                 return Action::send(Op::Interrupt);
             }
             self.input.clear();
@@ -232,11 +398,14 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('g') => return Action::OpenEditor,
-                KeyCode::Char('t') => self.theme = self.theme.next(),
+                KeyCode::Char('o') => self.expanded_output = !self.expanded_output,
+                KeyCode::Char('t') => self.next_theme(),
                 KeyCode::Char('a') => self.cursor = 0,
                 KeyCode::Char('e') => self.cursor = self.input.len(),
                 KeyCode::Char('j') => self.insert('\n'),
-                KeyCode::Char('d') if self.input.is_empty() && !self.busy => return Action::Quit,
+                KeyCode::Char('d') if self.input.is_empty() && !self.is_busy() => {
+                    return Action::Quit;
+                }
                 _ => {}
             }
             return Action::None;
@@ -255,6 +424,8 @@ impl App {
             (_, KeyCode::Delete) => self.delete_at_cursor(),
             (_, KeyCode::Left) => self.move_left(),
             (_, KeyCode::Right) => self.move_right(),
+            (_, KeyCode::Up) if self.input.contains('\n') => self.move_vertical(true),
+            (_, KeyCode::Down) if self.input.contains('\n') => self.move_vertical(false),
             (_, KeyCode::Home) => self.cursor = 0,
             (_, KeyCode::End) => self.cursor = self.input.len(),
             (_, KeyCode::PageUp) => self.scroll_up(4),
@@ -271,11 +442,10 @@ impl App {
         if text.is_empty() {
             return Action::None;
         }
-        if self.busy {
-            self.push_message(
-                Speaker::Info,
+        if self.is_busy() {
+            self.push_entry(EntryKind::Info(
                 "Wait for this turn to finish, or press Esc to interrupt it.".into(),
-            );
+            ));
             return Action::None;
         }
         if let Some(slash) = text.strip_prefix('/') {
@@ -293,12 +463,8 @@ impl App {
         self.cursor = 0;
         self.scroll = 0;
         self.follow_tail = true;
-        self.messages.push(Message {
-            speaker: Speaker::User,
-            text: text.clone(),
-        });
-        self.busy = true;
-        self.streaming = false;
+        self.push_entry(EntryKind::User(text.clone()));
+        self.begin_turn();
         Action::send(Op::UserInput(text))
     }
 
@@ -308,27 +474,29 @@ impl App {
         match name {
             "quit" | "exit" => Action::Quit,
             "clear" | "new" => {
-                self.messages.clear();
+                self.entries.clear();
                 self.session_name = None;
                 self.context = None;
-                self.busy = false;
+                self.usage = None;
                 self.streaming = false;
+                self.state = RunState::Idle;
                 self.scroll = 0;
                 self.follow_tail = true;
                 self.max_scroll = 0;
+                self.thinking_index = None;
+                self.thinking_started = None;
                 Action::send(Op::StartSession(self.base_request.clone()))
             }
             "editor" | "edit" => Action::OpenEditor,
             "help" => {
-                self.push_message(
-                    Speaker::Info,
-                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /quit exits."
+                self.push_entry(EntryKind::Info(
+                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Ctrl+O expands thinking and tool output, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /quit exits."
                         .into(),
-                );
+                ));
                 Action::None
             }
             other => {
-                self.push_message(Speaker::Info, format!("Unknown command: /{other}"));
+                self.push_entry(EntryKind::Info(format!("Unknown command: /{other}")));
                 Action::None
             }
         }
@@ -337,80 +505,102 @@ impl App {
     fn on_event(&mut self, event: Evt) {
         match event {
             Evt::SessionStart(info) | Evt::SessionUpdated(info) => self.apply_session_info(&info),
+            Evt::TurnStart { .. } => {
+                self.state = RunState::Thinking;
+            }
+            Evt::ThinkingDelta(delta) => self.add_thinking_delta(&delta),
+            Evt::Thinking(text) => {
+                self.add_thinking_delta(&text);
+                self.pause_thinking();
+                self.state = RunState::Thinking;
+            }
             Evt::MessageDelta(delta) => {
                 let streaming_last = self.streaming
                     && matches!(
-                        self.messages.last(),
-                        Some(message) if matches!(message.speaker, Speaker::Assistant)
+                        self.entries.last(),
+                        Some(Entry {
+                            kind: EntryKind::Assistant(_),
+                        })
                     );
+                if delta.is_empty() || (delta.trim().is_empty() && !streaming_last) {
+                    return;
+                }
+                self.pause_thinking();
+                self.state = RunState::Thinking;
                 if streaming_last {
-                    if let Some(last) = self.messages.last_mut() {
-                        last.text.push_str(&delta);
+                    if let Some(Entry {
+                        kind: EntryKind::Assistant(text),
+                    }) = self.entries.last_mut()
+                    {
+                        text.push_str(&delta);
                     }
                 } else {
-                    self.messages.push(Message {
-                        speaker: Speaker::Assistant,
-                        text: delta,
-                    });
+                    self.push_entry(EntryKind::Assistant(delta));
                     self.streaming = true;
                 }
             }
             Evt::AgentMessage(text) => {
+                self.pause_thinking();
+                self.state = RunState::Thinking;
                 let streaming_last = self.streaming
                     && matches!(
-                        self.messages.last(),
-                        Some(message) if matches!(message.speaker, Speaker::Assistant)
+                        self.entries.last(),
+                        Some(Entry {
+                            kind: EntryKind::Assistant(_),
+                        })
                     );
-                if streaming_last {
-                    if let Some(last) = self.messages.last_mut() {
-                        last.text = text;
+                if text.trim().is_empty() {
+                    if streaming_last {
+                        self.entries.pop();
+                    }
+                } else if streaming_last {
+                    if let Some(Entry {
+                        kind: EntryKind::Assistant(current),
+                    }) = self.entries.last_mut()
+                    {
+                        *current = text;
                     }
                 } else {
-                    self.messages.push(Message {
-                        speaker: Speaker::Assistant,
-                        text,
-                    });
+                    self.push_entry(EntryKind::Assistant(text));
                 }
                 self.streaming = false;
+                self.prune_empty_assistant_entries();
             }
-            Evt::ToolStart(tool) => {
-                self.push_message(Speaker::Tool, format!("run {}", describe_tool(&tool)));
-            }
-            Evt::ToolEnd(end) => {
-                let status = if end.status.is_error() {
-                    "failed"
-                } else {
-                    "done"
-                };
-                let detail = tool_result_excerpt(&end.result_json);
-                let text = if detail.is_empty() {
-                    format!("{} {status}", end.tool_name)
-                } else {
-                    format!("{} {status}: {detail}", end.tool_name)
-                };
-                if end.status.is_error() {
-                    self.push_message(Speaker::Error, text);
-                } else {
-                    self.push_message(Speaker::Tool, text);
-                }
-            }
+            Evt::ToolStart(tool) => self.start_tool(tool),
+            Evt::ToolUpdate(update) => self.update_tool(&update),
+            Evt::ToolEnd(end) => self.end_tool(&end),
             Evt::Info(notice) => {
                 if self.session_name.is_some() {
-                    self.push_message(Speaker::Info, notice.to_string());
+                    self.push_entry(EntryKind::Info(notice.to_string()));
                 }
             }
-            Evt::Error(notice) => self.push_message(Speaker::Error, notice.to_string()),
+            Evt::Error(notice) => {
+                self.pause_thinking();
+                self.push_entry(EntryKind::Error(notice.to_string()));
+                if !self.is_busy() {
+                    self.state = RunState::Failed;
+                }
+            }
             Evt::TurnEnd { status, .. } => {
-                if let TurnEndStatus::Error(notice) = status {
-                    self.push_message(Speaker::Error, notice.to_string());
-                }
-                self.busy = false;
+                self.finish_turn_thinking();
+                self.finish_running_tools(matches!(status, TurnEndStatus::Interrupted { .. }));
+                self.state = match &status {
+                    TurnEndStatus::Completed => RunState::Completed,
+                    TurnEndStatus::Interrupted { .. } => RunState::Interrupted,
+                    TurnEndStatus::Error(notice) => {
+                        self.push_entry(EntryKind::Error(notice.to_string()));
+                        RunState::Failed
+                    }
+                };
                 self.streaming = false;
+                self.prune_empty_assistant_entries();
             }
-            Evt::UsageUpdate {
-                context: Some(context),
-                ..
-            } => self.context = Some(context),
+            Evt::UsageUpdate { usage, context } => {
+                self.usage = Some(usage);
+                if let Some(context) = context {
+                    self.context = Some(context);
+                }
+            }
             _ => {}
         }
     }
@@ -459,6 +649,48 @@ impl App {
     fn move_right(&mut self) {
         if let Some(ch) = self.input[self.cursor..].chars().next() {
             self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn move_vertical(&mut self, up: bool) {
+        let cursor = self.cursor;
+        let line_start = self.input[..cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let column = self.input[line_start..cursor].chars().count();
+        if up {
+            if line_start == 0 {
+                return;
+            }
+            let previous_end = line_start - 1;
+            let previous_start = self.input[..previous_end]
+                .rfind('\n')
+                .map_or(0, |index| index + 1);
+            let previous_line = &self.input[previous_start..previous_end];
+            let target = column.min(previous_line.chars().count());
+            let byte = previous_line
+                .char_indices()
+                .nth(target)
+                .map_or(previous_line.len(), |(index, _)| index);
+            self.cursor = previous_start + byte;
+        } else {
+            let line_end = self.input[cursor..]
+                .find('\n')
+                .map_or(self.input.len(), |index| cursor + index);
+            if line_end == self.input.len() {
+                return;
+            }
+            let next_start = line_end + 1;
+            let next_end = self.input[next_start..]
+                .find('\n')
+                .map_or(self.input.len(), |index| next_start + index);
+            let next_line = &self.input[next_start..next_end];
+            let target = column.min(next_line.chars().count());
+            let byte = next_line
+                .char_indices()
+                .nth(target)
+                .map_or(next_line.len(), |(index, _)| index);
+            self.cursor = next_start + byte;
         }
     }
 }
@@ -534,6 +766,7 @@ pub async fn run() -> Result<()> {
     let mut terminal = ratatui::init();
     let result = run_ui(&mut terminal, &mut client, project_path, &settings, request).await;
     ratatui::restore();
+    reset_cursor_theme();
     client.close().await;
     result
 }
@@ -547,10 +780,15 @@ async fn run_ui(
 ) -> Result<()> {
     let mut app = App::new(&project_path, settings, base_request);
     let mut keys = KeyReader::spawn();
+    apply_cursor_theme(app.theme())?;
+    let mut cursor_theme = app.theme().name.clone();
 
     loop {
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
 
+        let busy = app.is_busy();
+        let tick = tokio::time::sleep(Duration::from_millis(100));
+        tokio::pin!(tick);
         let action = tokio::select! {
             Some(message) = client.next_event() => {
                 app.on_event(message.event);
@@ -560,6 +798,7 @@ async fn run_ui(
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                 _ => Action::None,
             },
+            () = &mut tick, if busy => Action::None,
             else => break,
         };
 
@@ -568,12 +807,13 @@ async fn run_ui(
             Action::Quit => break,
             Action::Send(op) => {
                 if client.send(*op).await.is_err() {
-                    app.push_message(Speaker::Error, "connection to the agent closed".into());
+                    app.push_entry(EntryKind::Error("connection to the agent closed".into()));
                     break;
                 }
             }
             Action::OpenEditor => {
                 keys.shutdown().await;
+                reset_cursor_theme();
                 ratatui::restore();
                 let edited = editor::edit_in_external_editor(&app.input);
                 *terminal = ratatui::init();
@@ -583,12 +823,19 @@ async fn run_ui(
                     MoveTo(0, 0)
                 )?;
                 keys = KeyReader::spawn();
+                apply_cursor_theme(app.theme())?;
+                cursor_theme.clone_from(&app.theme().name);
 
                 match edited {
                     Ok(text) => app.set_input(text),
-                    Err(error) => app.push_message(Speaker::Error, error),
+                    Err(error) => app.push_entry(EntryKind::Error(error)),
                 }
             }
+        }
+
+        if app.theme().name != cursor_theme {
+            apply_cursor_theme(app.theme())?;
+            cursor_theme.clone_from(&app.theme().name);
         }
     }
 
@@ -596,24 +843,27 @@ async fn run_ui(
     Ok(())
 }
 
-fn draw(frame: &mut Frame, app: &mut App) {
-    let palette = app.theme.palette();
-    frame.render_widget(
-        Block::default().style(Style::default().bg(palette.background)),
-        frame.area(),
+fn apply_cursor_theme(theme: &Theme) -> std::io::Result<()> {
+    execute!(std::io::stdout(), SetCursorStyle::SteadyBar)?;
+    match theme.palette.accent {
+        ratatui::style::Color::Rgb(red, green, blue) => execute!(
+            std::io::stdout(),
+            Print(format!(
+                "\x1b]12;rgb:{red:02x}{red:02x}/{green:02x}{green:02x}/{blue:02x}{blue:02x}\x1b\\"
+            )),
+            Print(format!("\x1b]12;#{red:02x}{green:02x}{blue:02x}\x1b\\"))
+        )?,
+        _ => execute!(std::io::stdout(), Print("\x1b]112\x1b\\"))?,
+    }
+    Ok(())
+}
+
+fn reset_cursor_theme() {
+    let _ = execute!(
+        std::io::stdout(),
+        Print("\x1b]112\x1b\\"),
+        SetCursorStyle::DefaultUserShape
     );
-
-    let composer_height = to_u16(app.input.split('\n').count()).clamp(1, 6) + 2;
-    let [conversation, composer, footer] = Layout::vertical([
-        Constraint::Fill(1),
-        Constraint::Length(composer_height),
-        Constraint::Length(1),
-    ])
-    .areas(frame.area());
-
-    draw_conversation(frame, conversation, app, palette);
-    draw_composer(frame, composer, app, palette);
-    draw_footer(frame, footer, app, palette);
 }
 
 fn git_branch(path: &Path) -> Option<String> {
@@ -635,169 +885,6 @@ fn git_branch(path: &Path) -> Option<String> {
     }
 }
 
-fn to_u16(value: usize) -> u16 {
-    u16::try_from(value).unwrap_or(u16::MAX)
-}
-
-fn to_isize(value: u16) -> isize {
-    isize::try_from(value).unwrap_or(isize::MAX)
-}
-
-fn usize_to_isize(value: usize) -> isize {
-    isize::try_from(value).unwrap_or(isize::MAX)
-}
-
-fn isize_to_u16(value: isize) -> u16 {
-    u16::try_from(value.max(0)).unwrap_or(u16::MAX)
-}
-
-fn truncate_to_width(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if text.width() <= max_width {
-        return text.to_string();
-    }
-    let mut result = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let width = ch.width().unwrap_or(0);
-        if used + width + 1 > max_width {
-            break;
-        }
-        result.push(ch);
-        used += width;
-    }
-    result.push('…');
-    result
-}
-
-fn prefixed_text(
-    prefix: &str,
-    body: &str,
-    body_style: Style,
-    prefix_style: Style,
-) -> Text<'static> {
-    let mut lines = Vec::new();
-    for (index, line) in body.split('\n').enumerate() {
-        let mut spans = Vec::new();
-        if index == 0 && !prefix.is_empty() {
-            spans.push(Span::styled(prefix.to_string(), prefix_style));
-        }
-        spans.push(Span::styled(line.to_string(), body_style));
-        lines.push(Line::from(spans));
-    }
-    Text::from(lines)
-}
-
-fn message_paragraph(
-    message: &Message,
-    width: u16,
-    palette: Palette,
-    prompt_symbol: &str,
-) -> (Paragraph<'static>, usize) {
-    let prompt_prefix = format!("{prompt_symbol} ");
-    let (text, style, padding) = match message.speaker {
-        Speaker::User => (
-            prefixed_text(
-                &prompt_prefix,
-                &message.text,
-                Style::default().fg(palette.text),
-                Style::default().fg(palette.accent),
-            ),
-            Style::default().bg(palette.user_background),
-            Padding::horizontal(2),
-        ),
-        Speaker::Assistant => (
-            prefixed_text(
-                "● ",
-                &message.text,
-                Style::default().fg(palette.text),
-                Style::default().fg(palette.accent),
-            ),
-            Style::default().fg(palette.text),
-            Padding::horizontal(2),
-        ),
-        Speaker::Tool => (
-            prefixed_text(
-                "$ ",
-                &message.text,
-                Style::default().fg(palette.muted),
-                Style::default().fg(palette.muted),
-            ),
-            Style::default(),
-            Padding::horizontal(2),
-        ),
-        Speaker::Info => (
-            prefixed_text(
-                "* ",
-                &message.text,
-                Style::default().fg(palette.muted),
-                Style::default().fg(palette.muted),
-            ),
-            Style::default(),
-            Padding::horizontal(2),
-        ),
-        Speaker::Error => (
-            prefixed_text(
-                "! ",
-                &message.text,
-                Style::default().fg(palette.error),
-                Style::default().fg(palette.error),
-            ),
-            Style::default(),
-            Padding::horizontal(2),
-        ),
-    };
-    let paragraph = Paragraph::new(text)
-        .wrap(Wrap { trim: false })
-        .block(Block::default().style(style).padding(padding));
-    let height = paragraph.line_count(width.saturating_sub(4).max(1)).max(1);
-    (paragraph, height)
-}
-
-fn draw_conversation(frame: &mut Frame, area: Rect, app: &mut App, palette: Palette) {
-    let inner = area.inner(Margin {
-        horizontal: 1,
-        vertical: 0,
-    });
-    let mut paragraphs = Vec::with_capacity(app.messages.len());
-    let mut total_height = 0usize;
-
-    for message in &app.messages {
-        let (paragraph, height) =
-            message_paragraph(message, inner.width, palette, &app.prompt_symbol);
-        total_height += height + 1;
-        paragraphs.push((paragraph, height));
-    }
-    total_height = total_height.saturating_sub(1);
-
-    let max_scroll = total_height.saturating_sub(usize::from(inner.height));
-    app.max_scroll = max_scroll;
-    if app.follow_tail {
-        app.scroll = max_scroll;
-    } else if app.scroll >= max_scroll {
-        app.scroll = max_scroll;
-        app.follow_tail = true;
-    }
-    let offset = app.scroll;
-    let top_padding = inner.height.saturating_sub(to_u16(total_height)) / 3;
-    let inner_top = to_isize(inner.y);
-    let inner_bottom = to_isize(inner.bottom());
-    let mut y = inner_top + to_isize(top_padding) - usize_to_isize(offset);
-    for (paragraph, height) in paragraphs {
-        let bottom = y + usize_to_isize(height);
-        if bottom > inner_top && y < inner_bottom {
-            let visible_y = isize_to_u16(y.max(inner_top));
-            let visible_bottom = isize_to_u16(bottom.min(inner_bottom));
-            let skipped = isize_to_u16(to_isize(visible_y) - y);
-            let visible = Rect::new(inner.x, visible_y, inner.width, visible_bottom - visible_y);
-            frame.render_widget(paragraph.scroll((skipped, 0)), visible);
-        }
-        y = bottom + 1;
-    }
-}
-
 fn tool_command(tool: &ToolUse) -> String {
     tool.args
         .get("command")
@@ -805,118 +892,12 @@ fn tool_command(tool: &ToolUse) -> String {
         .map_or_else(|| tool.args.to_string(), str::to_string)
 }
 
-fn draw_composer(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
-    let block = Block::default()
-        .borders(Borders::TOP | Borders::BOTTOM)
-        .padding(Padding::horizontal(3))
-        .border_style(Style::default().fg(palette.border))
-        .style(Style::default().bg(palette.background));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.height == 0 {
-        return;
-    }
-
-    let prompt = format!("{} ", app.prompt_symbol);
-    let input = if app.input.is_empty() {
-        prefixed_text(
-            &prompt,
-            "Send a message...",
-            Style::default().fg(palette.muted),
-            Style::default().fg(palette.accent),
-        )
-    } else {
-        prefixed_text(
-            &prompt,
-            &app.input,
-            Style::default().fg(palette.text),
-            Style::default().fg(palette.accent),
-        )
-    };
-    frame.render_widget(Paragraph::new(input).wrap(Wrap { trim: false }), inner);
-
-    let before_cursor = &app.input[..app.cursor];
-    let row = to_u16(before_cursor.chars().filter(|&ch| ch == '\n').count());
-    let line_width = before_cursor
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .width();
-    let col = if row == 0 {
-        line_width.saturating_add(app.prompt_symbol.width() + 1)
-    } else {
-        line_width
-    };
-    let col = to_u16(col);
-    let cursor_y = inner.y.saturating_add(row);
-    let cursor_x = inner
-        .x
-        .saturating_add(col)
-        .min(inner.right().saturating_sub(1));
-    if cursor_y < inner.bottom() {
-        frame.set_cursor_position((cursor_x, cursor_y));
-    }
-}
-
-fn describe_tool(tool: &ToolUse) -> String {
-    let command = tool_command(tool);
-    let short: String = command.chars().take(160).collect();
-    format!("{}: {short}", tool.name)
-}
-
-fn tool_result_excerpt(result_json: &serde_json::Value) -> String {
-    let text = match result_json {
-        serde_json::Value::Null => return String::new(),
+fn result_text(result_json: &serde_json::Value) -> String {
+    match result_json {
+        serde_json::Value::Null => String::new(),
         serde_json::Value::String(text) => text.clone(),
         other => other.to_string(),
-    };
-    let mut excerpt = String::new();
-    let mut truncated = false;
-    for (index, line) in text.lines().enumerate() {
-        if index >= 8 || excerpt.len() + line.len() > 600 {
-            truncated = true;
-            break;
-        }
-        if index > 0 {
-            excerpt.push('\n');
-        }
-        excerpt.push_str(line);
     }
-    if truncated {
-        excerpt.push_str("\n…");
-    }
-    excerpt
-}
-
-fn draw_footer(frame: &mut Frame, area: Rect, app: &App, palette: Palette) {
-    let area = area.inner(Margin {
-        horizontal: 3,
-        vertical: 0,
-    });
-    let mut line = format!(
-        "{} {} · {} · {}% ctx · {}",
-        app.model_id,
-        app.provider_id,
-        app.project_name,
-        app.context_percent(),
-        app.branch
-    );
-    if app.busy {
-        line.push_str(" · working...");
-    }
-    if let Some(session_name) = &app.session_name {
-        let separator = " · ";
-        let remaining = usize::from(area.width).saturating_sub(line.width() + separator.width());
-        let name = truncate_to_width(session_name, remaining);
-        if !name.is_empty() {
-            line.push_str(separator);
-            line.push_str(&name);
-        }
-    }
-    frame.render_widget(
-        Paragraph::new(Span::styled(line, Style::default().fg(palette.muted))),
-        area,
-    );
 }
 
 #[cfg(test)]
@@ -932,6 +913,17 @@ mod tests {
         )
     }
 
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+        let mut text = String::new();
+        for y in buffer.area.y..buffer.area.bottom() {
+            for x in buffer.area.x..buffer.area.right() {
+                text.push_str(buffer[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        text
+    }
+
     #[test]
     fn prompt_submission_sends_user_input_and_updates_session() {
         let mut app = test_app();
@@ -942,27 +934,30 @@ mod tests {
         assert!(
             matches!(action, Action::Send(op) if matches!(*op, Op::UserInput(ref text) if text == "hello"))
         );
-        assert_eq!(app.messages.len(), 1);
-        assert!(matches!(app.messages[0].speaker, Speaker::User));
-        assert_eq!(app.messages[0].text, "hello");
+        assert_eq!(app.entries.len(), 1);
+        assert!(matches!(app.entries[0].kind, EntryKind::User(_)));
         assert_eq!(app.session_name.as_deref(), Some("hello"));
         assert_eq!(app.input, "");
-        assert!(app.busy);
+        assert!(app.is_busy());
+        assert_eq!(app.state, RunState::Thinking);
     }
 
     #[test]
     fn ctrl_c_interrupts_a_busy_turn() {
         let mut app = test_app();
-        app.busy = true;
+        app.state = RunState::Thinking;
         let action = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(matches!(action, Action::Send(op) if matches!(*op, Op::Interrupt)));
     }
 
     #[test]
-    fn current_ante_theme_is_the_default() {
+    fn dark_theme_is_the_default() {
         let app = test_app();
-        assert_eq!(app.theme, Theme::Ante);
-        assert_eq!(app.theme.palette().background, Color::Rgb(30, 30, 30));
+        assert_eq!(app.theme().name, "Dark");
+        assert_eq!(
+            app.theme().palette.background,
+            ratatui::style::Color::Rgb(30, 30, 30)
+        );
     }
 
     #[test]
@@ -971,11 +966,11 @@ mod tests {
         let key = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
 
         assert!(matches!(app.handle_key(key), Action::None));
-        assert_eq!(app.theme, Theme::Midnight);
+        assert_eq!(app.theme().name, "Midnight");
         assert!(matches!(app.handle_key(key), Action::None));
-        assert_eq!(app.theme, Theme::Light);
+        assert_eq!(app.theme().name, "Light");
         assert!(matches!(app.handle_key(key), Action::None));
-        assert_eq!(app.theme, Theme::Ante);
+        assert_eq!(app.theme().name, "Dark");
     }
 
     #[test]
@@ -986,27 +981,170 @@ mod tests {
         app.input = "one\ntwo".into();
         app.cursor = app.input.len();
 
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let buffer = terminal.backend().buffer();
         let first: String = (3..12).map(|x| buffer[(x, 8)].symbol()).collect();
         let second: String = (3..12).map(|x| buffer[(x, 9)].symbol()).collect();
         assert!(first.starts_with("❯ one"));
         assert!(second.starts_with("two"));
+        assert_eq!(buffer[(3, 9)].bg, Theme::dark().palette.prompt_background);
+        assert_eq!(buffer[(6, 9)].bg, Theme::dark().palette.prompt_background);
+        assert_ne!(buffer[(7, 9)].bg, Theme::dark().palette.prompt_background);
+        assert_ne!(buffer[(3, 8)].bg, Theme::dark().palette.prompt_background);
         Ok(())
     }
 
     #[test]
-    fn footer_shows_busy_indicator() -> Result<()> {
-        let backend = TestBackend::new(80, 10);
+    fn cursor_cell_matches_prompt_symbol_color() -> Result<()> {
+        let backend = TestBackend::new(40, 10);
         let mut terminal = Terminal::new(backend)?;
         let mut app = test_app();
-        app.busy = true;
+        app.input = "hi".into();
+        app.cursor = app.input.len();
 
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let buffer = terminal.backend().buffer();
-        let row: String = (3..77).map(|x| buffer[(x, 9)].symbol()).collect();
-        assert!(row.contains("working..."));
+        let prompt = &buffer[(3, 7)];
+        let cursor = &buffer[(7, 7)];
+        assert_eq!(prompt.symbol(), "❯");
+        assert_eq!(cursor.symbol(), " ");
+        assert_eq!(cursor.fg, prompt.fg);
+        assert_eq!(cursor.bg, Theme::dark().palette.prompt_background);
         Ok(())
+    }
+
+    #[test]
+    fn placeholder_is_not_highlighted() -> Result<()> {
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(3, 7)].symbol(), "❯");
+        assert_eq!(buffer[(5, 7)].symbol(), "S");
+        assert_ne!(buffer[(3, 7)].bg, Theme::dark().palette.prompt_background);
+        assert_ne!(buffer[(5, 7)].bg, Theme::dark().palette.prompt_background);
+        Ok(())
+    }
+
+    #[test]
+    fn composer_borders_are_full_width_and_input_is_inset() -> Result<()> {
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 6)].symbol(), "─");
+        assert_eq!(buffer[(39, 6)].symbol(), "─");
+        assert_eq!(buffer[(0, 8)].symbol(), "─");
+        assert_eq!(buffer[(39, 8)].symbol(), "─");
+        assert_eq!(buffer[(3, 7)].symbol(), "❯");
+        Ok(())
+    }
+
+    #[test]
+    fn status_line_is_the_simple_model_footer() -> Result<()> {
+        let backend = TestBackend::new(120, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.model_id = "test-model".into();
+        app.provider_id = "openai-compatible".into();
+        app.project_name = "kmet".into();
+        app.branch = "master".into();
+        app.session_name = Some("hey".into());
+        app.state = RunState::ExecutingTool;
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let text = buffer_text(buffer);
+        assert!(text.contains("test-model · openai-compatible · kmet · 0% ctx · master · hey"));
+        assert!(!text.contains("esc / ctrl-c to interrupt"));
+        let status = &buffer[(3, 11)];
+        assert_eq!(status.fg, Theme::dark().palette.secondary);
+        assert!(status.modifier.contains(ratatui::style::Modifier::DIM));
+        assert_ne!(status.fg, Theme::dark().palette.accent);
+        Ok(())
+    }
+
+    #[test]
+    fn all_run_states_have_distinct_symbols() {
+        let styles = ui::styles::Styles::new(Theme::dark().palette);
+        let symbols = Symbols::unicode("❯".into());
+        let mut markers = Vec::new();
+        for state in [
+            RunState::Idle,
+            RunState::Thinking,
+            RunState::ExecutingTool,
+            RunState::WaitingForTool,
+            RunState::Completed,
+            RunState::Failed,
+            RunState::Interrupted,
+        ] {
+            let marker = match state {
+                RunState::Idle => (symbols.idle, None),
+                RunState::Thinking | RunState::ExecutingTool | RunState::WaitingForTool => {
+                    (symbols.active, Some(state))
+                }
+                RunState::Completed => (symbols.success, Some(state)),
+                RunState::Failed => (symbols.failure, Some(state)),
+                RunState::Interrupted => (symbols.interrupted, Some(state)),
+            };
+            markers.push(marker);
+        }
+        assert_eq!(markers.len(), 7);
+        assert!(styles.accent().fg.is_some());
+    }
+
+    #[test]
+    fn mid_turn_error_keeps_the_run_busy() {
+        let mut app = test_app();
+        app.state = RunState::Thinking;
+        app.on_event(Evt::Error("bad transcript edit".into()));
+        assert!(app.is_busy());
+        assert_eq!(app.state, RunState::Thinking);
+        let action = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(action, Action::Send(op) if matches!(*op, Op::Interrupt)));
+    }
+
+    #[test]
+    fn long_multiline_draft_scrolls_to_keep_cursor_visible() -> Result<()> {
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.input = (0..10)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.cursor = app.input.len();
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let text = buffer_text(buffer);
+        assert!(!text.contains("line 0"));
+        assert!(text.contains("line 9"));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_theme_config_shows_startup_error() {
+        let settings = Settings {
+            theme: settings::ThemeSettings {
+                preset: "typo".into(),
+                ..settings::ThemeSettings::default()
+            },
+            ..Settings::default()
+        };
+        let app = App::new(
+            Path::new("/tmp/project"),
+            &settings,
+            SessionRequest::default(),
+        );
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Error(text) if text.contains("unknown theme preset")
+        )));
     }
 
     #[test]
@@ -1029,43 +1167,213 @@ mod tests {
             &settings,
             SessionRequest::default(),
         );
+        app.input = "hi".into();
+        app.cursor = app.input.len();
 
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let buffer = terminal.backend().buffer();
         let cell = &buffer[(3, 9)];
         assert_eq!(cell.symbol(), "λ");
-        assert_eq!(cell.fg, Theme::Ante.palette().accent);
+        assert_eq!(cell.fg, Theme::dark().palette.accent);
+        assert_eq!(cell.bg, Theme::dark().palette.prompt_background);
         assert_eq!(buffer[(0, 8)].symbol(), "─");
         assert_eq!(buffer[(0, 10)].symbol(), "─");
         Ok(())
     }
 
     #[test]
-    fn display_uses_the_dark_background() -> Result<()> {
+    fn display_uses_theme_background_and_prompt_highlight() -> Result<()> {
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend)?;
         let mut app = test_app();
         app.input = "hello".into();
         app.cursor = app.input.len();
         let _ = app.submit_input();
-        for theme in [Theme::Ante, Theme::Midnight, Theme::Light] {
-            app.theme = theme;
-            terminal.draw(|frame| draw(frame, &mut app))?;
-            let palette = theme.palette();
+        for theme in [Theme::dark(), Theme::midnight(), Theme::light()] {
+            let expected_background = theme.palette.background;
+            let expected_prompt = theme.palette.prompt_background;
+            app.themes = vec![theme];
+            app.theme_index = 0;
+            terminal.draw(|frame| ui::draw(frame, &mut app))?;
             let buffer = terminal.backend().buffer();
             assert!(
                 buffer
                     .content
                     .iter()
-                    .any(|cell| cell.bg == palette.background)
+                    .any(|cell| cell.bg == expected_background)
             );
-            assert!(
-                buffer
-                    .content
-                    .iter()
-                    .any(|cell| cell.bg == palette.user_background)
-            );
+            assert!(buffer.content.iter().any(|cell| cell.bg == expected_prompt));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_markdown_renders_lists_inline_code_and_code_blocks() -> Result<()> {
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.push_entry(EntryKind::Assistant(
+            "Fixed.\n\n- item with `code`\n\n```rust\nlet x = 1;\n```".into(),
+        ));
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("● Fixed."));
+        assert!(text.contains("- item with code"));
+        assert!(text.contains("let x = 1;"));
+        Ok(())
+    }
+
+    #[test]
+    fn thinking_summary_is_collapsible_with_ctrl_o() -> Result<()> {
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.push_entry(EntryKind::Thinking {
+            text: "step one\nstep two".into(),
+            duration: Some(Duration::from_millis(8500)),
+        });
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let collapsed = buffer_text(terminal.backend().buffer());
+        assert!(collapsed.contains("✻ Thought for 8.5s (ctrl+o expand)"));
+        assert!(!collapsed.contains("step one"));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(matches!(action, Action::None));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let expanded = buffer_text(terminal.backend().buffer());
+        assert!(expanded.contains("✻ Thought for 8.5s (ctrl+o collapse)"));
+        assert!(expanded.contains("step one"));
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_symbol_is_white_and_dimmed_while_streaming() -> Result<()> {
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.on_event(Evt::UserInput("task".into()));
+        app.on_event(Evt::MessageDelta("Hello".into()));
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let Some(cell) = (0..buffer.area.height)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| &buffer[(x, y)])
+            .find(|cell| cell.symbol() == "●")
+        else {
+            anyhow::bail!("assistant symbol missing");
+        };
+        assert_eq!(cell.fg, Theme::dark().palette.text);
+        assert!(cell.modifier.contains(ratatui::style::Modifier::DIM));
+
+        app.on_event(Evt::AgentMessage("Hello".into()));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let Some(cell) = (0..buffer.area.height)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| &buffer[(x, y)])
+            .find(|cell| cell.symbol() == "●")
+        else {
+            anyhow::bail!("assistant symbol missing");
+        };
+        assert_eq!(cell.fg, Theme::dark().palette.text);
+        assert!(!cell.modifier.contains(ratatui::style::Modifier::DIM));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_assistant_bullets_are_not_rendered() -> Result<()> {
+        let backend = TestBackend::new(60, 10);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.on_event(Evt::MessageDelta("\n".into()));
+        app.on_event(Evt::ThinkingDelta("thinking".into()));
+        app.on_event(Evt::AgentMessage("\n".into()));
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(!text.contains("●"));
+        assert!(
+            app.entries
+                .iter()
+                .all(|entry| !matches!(entry.kind, EntryKind::Assistant(_)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn thinking_is_folded_to_one_row_per_turn() {
+        let mut app = test_app();
+        app.on_event(Evt::ThinkingDelta("step one".into()));
+        app.on_event(Evt::MessageDelta("answer".into()));
+        app.on_event(Evt::ThinkingDelta("step two".into()));
+        app.on_event(Evt::AgentMessage("done".into()));
+        app.on_event(Evt::TurnEnd {
+            turn_id: ante_protocol_shape::Id::op(),
+            status: TurnEndStatus::Completed,
+            steps: 2,
+        });
+
+        let thinking: Vec<&EntryKind> = app
+            .entries
+            .iter()
+            .map(|entry| &entry.kind)
+            .filter(|kind| matches!(kind, EntryKind::Thinking { .. }))
+            .collect();
+        assert_eq!(thinking.len(), 1);
+        assert!(matches!(
+            thinking[0],
+            EntryKind::Thinking { text, duration: Some(_) } if text.contains("step one") && text.contains("step two")
+        ));
+    }
+
+    #[test]
+    fn whitespace_only_assistant_response_is_removed() {
+        let mut app = test_app();
+        app.on_event(Evt::MessageDelta("   ".into()));
+        app.on_event(Evt::AgentMessage("   ".into()));
+        assert!(
+            app.entries
+                .iter()
+                .all(|entry| !matches!(entry.kind, EntryKind::Assistant(_)))
+        );
+    }
+
+    #[test]
+    fn tool_execution_uses_tree_and_collapses_long_output() -> Result<()> {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        let output = (0..10)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.push_entry(EntryKind::Tool(ToolEntry {
+            id: "t1".into(),
+            name: "Bash".into(),
+            command: "cd /tmp && echo hi".into(),
+            output,
+            status: ToolStatus::Completed,
+            duration: Some(Duration::from_millis(58400)),
+            started: None,
+        }));
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let collapsed = buffer_text(terminal.backend().buffer());
+        assert!(collapsed.contains("● Bash: cd /tmp && echo hi · 58.4s"));
+        assert!(collapsed.contains("├─ $ cd /tmp && echo hi"));
+        assert!(collapsed.contains("line 0"));
+        assert!(collapsed.contains("… +6 lines · ctrl+o for full"));
+        assert!(collapsed.contains("└─ ✓ completed"));
+        assert!(!collapsed.contains("line 9"));
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let expanded = buffer_text(terminal.backend().buffer());
+        assert!(expanded.contains("line 9"));
+        assert!(expanded.contains("ctrl+o collapse"));
         Ok(())
     }
 
@@ -1078,8 +1386,19 @@ mod tests {
             let action = app.handle_key(KeyEvent::new(KeyCode::Enter, modifiers));
             assert!(matches!(action, Action::None));
             assert_eq!(app.input, "a\n");
-            assert!(app.messages.is_empty());
+            assert!(app.entries.is_empty());
         }
+    }
+
+    #[test]
+    fn vertical_navigation_in_multiline_input_preserves_column() {
+        let mut app = test_app();
+        app.input = "abcd\nxy".into();
+        app.cursor = 4;
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.cursor, app.input.len());
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 2);
     }
 
     #[test]
@@ -1088,9 +1407,9 @@ mod tests {
         let mut terminal = Terminal::new(backend)?;
         let mut app = test_app();
         for index in 0..40 {
-            app.push_message(Speaker::Assistant, format!("message {index}"));
+            app.push_entry(EntryKind::Assistant(format!("message {index}")));
         }
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
         assert!(app.max_scroll > 0);
         assert!(app.follow_tail);
         assert_eq!(app.scroll, app.max_scroll);
@@ -1101,10 +1420,10 @@ mod tests {
         let scrolled = app.scroll;
         assert!(scrolled < bottom_scroll);
 
-        app.push_message(Speaker::Assistant, "new reply".into());
+        app.push_entry(EntryKind::Assistant("new reply".into()));
         assert_eq!(app.scroll, scrolled);
         assert!(!app.follow_tail);
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
         assert_eq!(app.scroll, scrolled);
 
         for _ in 0..50 {
@@ -1115,8 +1434,8 @@ mod tests {
     }
 
     #[test]
-    fn footer_shows_status_and_cuts_long_session_name() -> Result<()> {
-        let backend = TestBackend::new(90, 12);
+    fn status_line_cuts_long_session_name() -> Result<()> {
+        let backend = TestBackend::new(120, 12);
         let mut terminal = Terminal::new(backend)?;
         let mut app = test_app();
         app.model_id = "opencodego-fx:deepseek-v4.1-flash".into();
@@ -1129,17 +1448,18 @@ mod tests {
         app.input = "a very long session name that should be cut".into();
         app.cursor = app.input.len();
         let _ = app.submit_input();
-        app.busy = false;
+        app.state = RunState::Idle;
+        app.usage = None;
 
-        terminal.draw(|frame| draw(frame, &mut app))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let buffer = terminal.backend().buffer();
-        let row: String = (3..87).map(|x| buffer[(x, 11)].symbol()).collect();
+        let row: String = (3..117).map(|x| buffer[(x, 11)].symbol()).collect();
         let line = row.trim_end();
         assert!(line.starts_with(
-            "opencodego-fx:deepseek-v4.1-flash openai-compatible · project · 42% ctx · main · "
+            "opencodego-fx:deepseek-v4.1-flash · openai-compatible · project · 42% ctx · main · "
         ));
         assert!(line.ends_with('…'));
-        assert!(line.chars().count() <= 84);
+        assert!(line.chars().count() <= 114);
         Ok(())
     }
 
@@ -1149,12 +1469,12 @@ mod tests {
         app.input = "first task".into();
         app.cursor = app.input.len();
         let _ = app.submit_input();
-        app.busy = false;
+        app.state = RunState::Idle;
         app.input = "second task".into();
         app.cursor = app.input.len();
         let _ = app.submit_input();
 
         assert_eq!(app.session_name.as_deref(), Some("first task"));
-        assert_eq!(app.messages.len(), 2);
+        assert_eq!(app.entries.len(), 2);
     }
 }

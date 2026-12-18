@@ -1,0 +1,136 @@
+//! Terminal UI built from semantic themes, styles and reusable components.
+
+use std::time::Duration;
+
+use ratatui::{Frame, widgets::Block};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::{App, EntryKind};
+
+pub(crate) mod components;
+mod layout;
+pub(crate) mod styles;
+pub(crate) mod symbols;
+pub(crate) mod theme;
+
+use layout::content_area;
+use styles::Styles;
+
+pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
+    let palette = app.theme().palette;
+    let styles = Styles::new(palette);
+    frame.render_widget(Block::default().style(styles.background()), frame.area());
+
+    let input_lines = to_u16(app.input.split('\n').count());
+    let regions = layout::split(frame.area(), input_lines);
+    draw_conversation(frame, regions.conversation, app, styles);
+    components::composer::draw(frame, regions.composer, app, styles);
+    components::status_line::draw(frame, regions.status, app, styles);
+}
+
+fn draw_conversation(
+    frame: &mut Frame,
+    area: ratatui::layout::Rect,
+    app: &mut App,
+    styles: Styles,
+) {
+    let inner = content_area(area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let expanded = app.expanded_output;
+    let mut paragraphs = Vec::with_capacity(app.entries.len());
+    let mut total_height = 0usize;
+    {
+        let symbols = &app.symbols;
+        let last_assistant = app
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry.kind, EntryKind::Assistant(_)));
+        for (index, entry) in app.entries.iter().enumerate() {
+            if matches!(&entry.kind, EntryKind::Assistant(text) if text.trim().is_empty()) {
+                continue;
+            }
+            let live_thinking = app.live_thinking_elapsed(index);
+            let streaming = app.streaming && Some(index) == last_assistant;
+            let (paragraph, height) = components::entry_paragraph(
+                entry,
+                inner.width,
+                expanded,
+                live_thinking,
+                streaming,
+                styles,
+                symbols,
+            );
+            total_height += height + 1;
+            paragraphs.push((paragraph, height));
+        }
+    }
+    total_height = total_height.saturating_sub(1);
+
+    let max_scroll = total_height.saturating_sub(usize::from(inner.height));
+    app.max_scroll = max_scroll;
+    if app.follow_tail {
+        app.scroll = max_scroll;
+    } else if app.scroll >= max_scroll {
+        app.scroll = max_scroll;
+        app.follow_tail = true;
+    }
+    let offset = app.scroll;
+    let top_padding = if total_height == 0 {
+        0
+    } else {
+        inner.height.saturating_sub(to_u16(total_height)).min(1)
+    };
+    let inner_top = isize::try_from(inner.y).unwrap_or(isize::MAX);
+    let inner_bottom = isize::try_from(inner.bottom()).unwrap_or(isize::MAX);
+    let mut y = inner_top + isize::try_from(top_padding).unwrap_or(isize::MAX)
+        - isize::try_from(offset).unwrap_or(isize::MAX);
+    for (paragraph, height) in paragraphs {
+        let bottom = y + isize::try_from(height).unwrap_or(isize::MAX);
+        if bottom > inner_top && y < inner_bottom {
+            let visible_y = u16::try_from(y.max(inner_top)).unwrap_or(u16::MAX);
+            let visible_bottom = u16::try_from(bottom.min(inner_bottom)).unwrap_or(u16::MAX);
+            let skipped =
+                u16::try_from((isize::try_from(visible_y).unwrap_or(isize::MAX) - y).max(0))
+                    .unwrap_or(u16::MAX);
+            let visible = ratatui::layout::Rect::new(
+                inner.x,
+                visible_y,
+                inner.width,
+                visible_bottom.saturating_sub(visible_y),
+            );
+            frame.render_widget(paragraph.scroll((skipped, 0)), visible);
+        }
+        y = bottom + 1;
+    }
+}
+
+pub(crate) fn to_u16(value: usize) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
+}
+
+pub(crate) fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if text.width() <= max_width {
+        return text.to_string();
+    }
+    let mut result = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let width = ch.width().unwrap_or(0);
+        if used + width + 1 > max_width {
+            break;
+        }
+        result.push(ch);
+        used += width;
+    }
+    result.push('…');
+    result
+}
+
+pub(crate) fn format_duration(duration: Duration) -> String {
+    format!("{:.1}s", duration.as_secs_f64())
+}
