@@ -56,7 +56,7 @@ default; set `herdr = false` in the config or `KMET__HERDR=false` to disable it.
 
 Kmet splits each model request into three zones:
 
-1. Stable prefix: system prompt, global and project `AGENTS.md`, tool definitions, and stable project instructions. Built once per session and marked for prompt caching (`cache_ttl`).
+1. Stable prefix: system prompt, global and project `AGENTS.md`, and tool definitions. Built lazily on the first prompt of a session and marked for prompt caching (`cache_ttl`).
 2. Editable context: older conversation history in `$FREEHAND_TRANSCRIPT`.
 3. Recent context: latest messages and tool results kept outside `$FREEHAND_TRANSCRIPT` so edits to older history cannot drop them.
 
@@ -66,8 +66,7 @@ Configure each part under `[context]` (or with `KMET__CONTEXT__*` environment va
 [context]
 cache_ttl = "short" # short, long, or off
 recent_messages = 2
-project_instructions = ["Run just ci before finishing."]
-project_instruction_files = ["docs/conventions.md"]
+show_prefix_summary = true # print constructed prefix info on first prompt in a new session
 
 [context.system_prompt]
 # text = "Custom inline system prompt"
@@ -77,7 +76,7 @@ project_instruction_files = ["docs/conventions.md"]
 
 [context.global_agents]
 enabled = true
-# paths = ["~/.config/kmet/AGENTS.md", "~/.agents/AGENTS.md"]
+# paths = ["~/.config/kmet/AGENTS.md", "~/.agents/AGENTS.md", "~/AGENTS.md"]
 
 [context.project_agents]
 enabled = true
@@ -97,7 +96,7 @@ include_bash = true
 # input_schema = '{"type":"object","properties":{}}'
 ```
 
-When `global_agents.paths` is empty, Kmet checks `$XDG_CONFIG_HOME/kmet/AGENTS.md` (or `~/.config/kmet/AGENTS.md`) and `~/.agents/AGENTS.md`. When `project_agents.paths` is empty, Kmet searches from the Git root down to the current directory for each name in `project_agents.filenames`.
+When `global_agents.paths` is empty, Kmet checks `$XDG_CONFIG_HOME/kmet/AGENTS.md` (or `~/.config/kmet/AGENTS.md`), `~/.agents/AGENTS.md`, and `~/AGENTS.md`. When `project_agents.paths` is empty, Kmet searches from the Git root down to the current directory for each name in `project_agents.filenames`.
 
 ## Sessions
 

@@ -63,6 +63,10 @@ impl Styles {
             .bg(self.palette.cursor)
     }
 
+    pub(crate) fn prompt_bar_cursor(self) -> Style {
+        Style::new().fg(self.palette.cursor)
+    }
+
     pub(crate) fn user_prefix(self) -> Style {
         Style::new()
             .fg(self.palette.accent)

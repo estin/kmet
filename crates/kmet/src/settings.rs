@@ -101,6 +101,9 @@ pub struct ContextSettings {
     /// Number of latest messages kept in recent context outside `$FREEHAND_TRANSCRIPT`.
     #[builder(default = 2)]
     pub recent_messages: usize,
+    /// Print a summary of the constructed stable prefix when a new session starts.
+    #[builder(default = true)]
+    pub show_prefix_summary: bool,
     /// System prompt population options for the stable prefix.
     #[builder(default)]
     pub system_prompt: SystemPromptSettings,
@@ -113,12 +116,6 @@ pub struct ContextSettings {
     /// Tool definition options for the stable prefix.
     #[builder(default)]
     pub tools: ToolsSettings,
-    /// Inline stable project instructions appended to the stable prefix.
-    #[builder(default)]
-    pub project_instructions: Vec<String>,
-    /// File paths containing stable project instructions (relative to cwd or absolute).
-    #[builder(default)]
-    pub project_instruction_files: Vec<PathBuf>,
 }
 
 /// System prompt population options.
@@ -314,6 +311,7 @@ mod tests {
         let defaults = Settings::default();
         assert_eq!(defaults.context.cache_ttl, "short");
         assert_eq!(defaults.context.recent_messages, 2);
+        assert!(defaults.context.show_prefix_summary);
         assert!(defaults.context.global_agents.enabled);
         assert!(defaults.context.project_agents.enabled);
         assert_eq!(defaults.context.project_agents.filenames, vec!["AGENTS.md"]);
@@ -327,8 +325,7 @@ model = "m"
 [context]
 cache_ttl = "long"
 recent_messages = 4
-project_instructions = ["Always run just ci"]
-project_instruction_files = ["docs/style.md"]
+show_prefix_summary = false
 
 [context.system_prompt]
 file = "~/.config/kmet/system.md"
@@ -356,14 +353,7 @@ input_schema = '{"type":"object","properties":{"path":{"type":"string"}}}'
         )?;
         assert_eq!(settings.context.cache_ttl, "long");
         assert_eq!(settings.context.recent_messages, 4);
-        assert_eq!(
-            settings.context.project_instructions,
-            vec!["Always run just ci"]
-        );
-        assert_eq!(
-            settings.context.project_instruction_files,
-            vec![PathBuf::from("docs/style.md")]
-        );
+        assert!(!settings.context.show_prefix_summary);
         assert_eq!(
             settings.context.system_prompt.file.as_deref(),
             Some(std::path::Path::new("~/.config/kmet/system.md"))

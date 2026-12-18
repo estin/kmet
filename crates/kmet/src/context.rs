@@ -1,12 +1,14 @@
 //! Three-zone context assembly for `FreeHand`:
-//! - `[Stable prefix]`: system prompt, global and project `AGENTS.md`, tool definitions,
-//!   and stable project instructions (built once per session for prompt caching).
+//! - `[Stable prefix]`: system prompt, global and project `AGENTS.md`, and tool definitions
+//!   (built once per session for prompt caching).
 //! - `[Editable context]`: conversation history stored in `$FREEHAND_TRANSCRIPT`.
 //! - `[Recent context]`: latest messages and tool results kept outside the editable file.
 
 use std::{
     collections::HashSet,
-    env, fs,
+    env,
+    fmt::Write as _,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -18,22 +20,76 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::json;
 
 use crate::settings::{
-    ContextSettings, DEFAULT_BASH_DESCRIPTION, GlobalAgentsSettings, ProjectAgentsSettings,
-    SystemPromptSettings, ToolDefinitionSettings, ToolsSettings,
+    ContextSettings, DEFAULT_BASH_DESCRIPTION, DEFAULT_SYSTEM_PROMPT, GlobalAgentsSettings,
+    ProjectAgentsSettings, SystemPromptSettings, ToolDefinitionSettings, ToolsSettings,
 };
 
 /// Default built-in Bash tool name.
 pub const BASH_TOOL_NAME: &str = "Bash";
 
+/// Source metadata for one text block included in the stable prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixSource {
+    /// File path or inline/default source label.
+    pub source: String,
+    /// Whitespace-separated word count of this block.
+    pub words: usize,
+}
+
+/// Structured summary of how a [`StablePrefix`] was constructed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixSummary {
+    pub cwd: PathBuf,
+    pub system_prompt: Vec<PrefixSource>,
+    pub global_agents: Vec<PrefixSource>,
+    pub project_agents: Vec<PrefixSource>,
+    pub tools: Vec<String>,
+}
+
+impl PrefixSummary {
+    /// Format a readable multi-line summary for display when a new session starts.
+    #[must_use]
+    pub fn format_message(&self) -> String {
+        let mut out = String::from("Context prefix");
+        let _ = write!(
+            out,
+            "
+  Directory: {}",
+            self.cwd.display()
+        );
+
+        format_source_section(&mut out, "System prompt", &self.system_prompt);
+        format_source_section(&mut out, "Global AGENTS.md", &self.global_agents);
+        format_source_section(&mut out, "Project AGENTS.md", &self.project_agents);
+
+        if self.tools.is_empty() {
+            out.push_str(
+                "
+  Tools: none",
+            );
+        } else {
+            let _ = write!(
+                out,
+                "
+  Tools: {}",
+                self.tools.join(", ")
+            );
+        }
+        out
+    }
+}
+
 /// Immutable session prefix shared across every model call in a session.
 #[derive(Debug, Clone)]
 pub struct StablePrefix {
-    /// Ordered system prompt blocks (system prompt, `AGENTS.md`, project instructions).
+    /// Ordered system prompt blocks (system prompt, global and project `AGENTS.md`).
     pub system_blocks: Vec<Arc<str>>,
     /// Deterministic tool definitions offered to the model.
     pub tools: Vec<ToolDefinition>,
     /// Prompt-cache lifetime applied to the stable prefix.
     pub cache_ttl: Option<CacheTtl>,
+    /// Summary of sources and tools used to construct this prefix.
+    pub summary: PrefixSummary,
 }
 
 /// Inputs used to assemble a [`StablePrefix`].
@@ -51,7 +107,7 @@ impl StablePrefix {
         let tools = build_tools(&inputs.context.tools, inputs.cwd)?;
 
         let mut system_blocks = Vec::new();
-        let system_prompt = build_system_prompt(
+        let (system_prompt, system_prompt_sources) = build_system_prompt(
             &inputs.context.system_prompt,
             inputs.fallback_system_prompt,
             inputs.cwd,
@@ -63,37 +119,45 @@ impl StablePrefix {
         }
 
         let mut seen_files = HashSet::new();
+        let mut global_agents = Vec::new();
         for (path, content) in load_global_agents(&inputs.context.global_agents, &mut seen_files)? {
+            global_agents.push(PrefixSource {
+                source: path.display().to_string(),
+                words: count_words(&content),
+            });
             system_blocks.push(Arc::from(format!(
                 "# Global AGENTS.md ({})\n\n{content}",
                 path.display()
             )));
         }
 
+        let mut project_agents = Vec::new();
         for (path, content) in
             load_project_agents(&inputs.context.project_agents, inputs.cwd, &mut seen_files)?
         {
+            project_agents.push(PrefixSource {
+                source: path.display().to_string(),
+                words: count_words(&content),
+            });
             let label = display_relative(inputs.cwd, &path);
             system_blocks.push(Arc::from(format!(
                 "# Project AGENTS.md ({label})\n\n{content}"
             )));
         }
 
-        let instructions = build_project_instructions(
-            &inputs.context.project_instructions,
-            &inputs.context.project_instruction_files,
-            inputs.cwd,
-        )?;
-        if !instructions.is_empty() {
-            system_blocks.push(Arc::from(format!(
-                "# Stable Project Instructions\n\n{instructions}"
-            )));
-        }
+        let summary = PrefixSummary {
+            cwd: inputs.cwd.to_path_buf(),
+            system_prompt: system_prompt_sources,
+            global_agents,
+            project_agents,
+            tools: tools.iter().map(|tool| tool.name.clone()).collect(),
+        };
 
         Ok(Self {
             system_blocks,
             tools,
             cache_ttl,
+            summary,
         })
     }
 
@@ -166,17 +230,33 @@ fn build_system_prompt(
     cwd: &Path,
     transcript_path: &Path,
     recent_messages: usize,
-) -> Result<String> {
-    let base = if let Some(path) = &config.file {
-        read_required_text(&resolve_path(cwd, path), "system prompt file")?
+) -> Result<(String, Vec<PrefixSource>)> {
+    let (base, base_source) = if let Some(path) = &config.file {
+        let resolved = resolve_path(cwd, path);
+        let content = read_required_text(&resolved, "system prompt file")?;
+        (content, resolved.display().to_string())
     } else if let Some(text) = &config.text {
-        text.trim().to_string()
+        (
+            text.trim().to_string(),
+            "inline (context.system_prompt.text)".to_string(),
+        )
     } else {
-        fallback.trim().to_string()
+        let trimmed = fallback.trim().to_string();
+        let label = if trimmed == DEFAULT_SYSTEM_PROMPT.trim() {
+            "default (built-in)".to_string()
+        } else {
+            "inline (system_prompt)".to_string()
+        };
+        (trimmed, label)
     };
 
     let mut sections = Vec::new();
+    let mut sources = Vec::new();
     if !base.is_empty() {
+        sources.push(PrefixSource {
+            source: base_source,
+            words: count_words(&base),
+        });
         sections.push(base);
     }
     if let Some(extra) = config
@@ -185,16 +265,25 @@ fn build_system_prompt(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        sources.push(PrefixSource {
+            source: "inline (context.system_prompt.append)".to_string(),
+            words: count_words(extra),
+        });
         sections.push(extra.to_string());
     }
     for path in &config.append_files {
-        let content = read_required_text(&resolve_path(cwd, path), "system prompt append file")?;
+        let resolved = resolve_path(cwd, path);
+        let content = read_required_text(&resolved, "system prompt append file")?;
         if !content.is_empty() {
+            sources.push(PrefixSource {
+                source: resolved.display().to_string(),
+                words: count_words(&content),
+            });
             sections.push(content);
         }
     }
     sections.push(transcript_contract(transcript_path, recent_messages));
-    Ok(sections.join("\n\n"))
+    Ok((sections.join("\n\n"), sources))
 }
 
 fn transcript_contract(transcript_path: &Path, recent_messages: usize) -> String {
@@ -247,6 +336,7 @@ fn default_global_agents_paths() -> Vec<PathBuf> {
     }
     if let Some(home) = home_dir() {
         paths.push(home.join(".agents").join("AGENTS.md"));
+        paths.push(home.join("AGENTS.md"));
     }
     paths
 }
@@ -311,22 +401,43 @@ fn project_search_dirs(cwd: &Path) -> Vec<PathBuf> {
     chain
 }
 
-fn build_project_instructions(inline: &[String], files: &[PathBuf], cwd: &Path) -> Result<String> {
-    let mut parts = Vec::new();
-    for entry in inline {
-        let trimmed = entry.trim();
-        if !trimmed.is_empty() {
-            parts.push(trimmed.to_string());
+fn count_words(text: &str) -> usize {
+    text.split_whitespace().count()
+}
+
+fn format_words(words: usize) -> String {
+    if words == 1 {
+        "1 word".to_string()
+    } else {
+        format!("{words} words")
+    }
+}
+
+fn format_source_section(out: &mut String, title: &str, items: &[PrefixSource]) {
+    match items {
+        [] => {
+            let _ = write!(out, "\n  {title}: none");
+        }
+        [single] => {
+            let _ = write!(
+                out,
+                "\n  {title}: {} ({})",
+                single.source,
+                format_words(single.words)
+            );
+        }
+        many => {
+            let _ = write!(out, "\n  {title}:");
+            for item in many {
+                let _ = write!(
+                    out,
+                    "\n    - {} ({})",
+                    item.source,
+                    format_words(item.words)
+                );
+            }
         }
     }
-    for raw in files {
-        let resolved = resolve_path(cwd, raw);
-        let content = read_required_text(&resolved, "project instruction file")?;
-        if !content.is_empty() {
-            parts.push(content);
-        }
-    }
-    Ok(parts.join("\n\n"))
 }
 
 fn build_tools(config: &ToolsSettings, cwd: &Path) -> Result<Vec<ToolDefinition>> {
@@ -494,7 +605,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn stable_prefix_orders_system_agents_instructions_and_tools() -> Result<()> {
+    fn stable_prefix_orders_system_agents_and_tools() -> Result<()> {
         let dir = TempDir::new()?;
         let root = dir.path();
         fs::create_dir(root.join(".git"))?;
@@ -504,8 +615,6 @@ mod tests {
         fs::write(&global_file, "Global rule")?;
         fs::write(root.join("AGENTS.md"), "Root project rule")?;
         fs::write(sub.join("AGENTS.md"), "Subdir project rule")?;
-        let extra_instructions = root.join("stable.md");
-        fs::write(&extra_instructions, "File instruction")?;
         let tool_file = root.join("tools.json");
         fs::write(
             &tool_file,
@@ -519,8 +628,6 @@ mod tests {
                     .paths(vec![global_file])
                     .build(),
             )
-            .project_instructions(vec!["Inline instruction".into()])
-            .project_instruction_files(vec![extra_instructions])
             .tools(
                 ToolsSettings::builder()
                     .bash_description("Custom Bash")
@@ -546,7 +653,7 @@ mod tests {
         })?;
 
         assert_eq!(prefix.cache_ttl, Some(CacheTtl::Long));
-        assert_eq!(prefix.system_blocks.len(), 5);
+        assert_eq!(prefix.system_blocks.len(), 4);
         assert!(prefix.system_blocks[0].contains("Base system prompt"));
         assert!(prefix.system_blocks[0].contains("$FREEHAND_TRANSCRIPT"));
         assert!(prefix.system_blocks[1].contains("# Global AGENTS.md"));
@@ -554,9 +661,6 @@ mod tests {
         assert!(prefix.system_blocks[2].contains("# Project AGENTS.md"));
         assert!(prefix.system_blocks[2].contains("Root project rule"));
         assert!(prefix.system_blocks[3].contains("Subdir project rule"));
-        assert!(prefix.system_blocks[4].contains("# Stable Project Instructions"));
-        assert!(prefix.system_blocks[4].contains("Inline instruction"));
-        assert!(prefix.system_blocks[4].contains("File instruction"));
 
         let tool_names: Vec<&str> = prefix.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tool_names, vec!["Bash", "Read", "Write"]);
@@ -631,6 +735,80 @@ mod tests {
         assert_eq!(parse_cache_ttl("off")?, None);
         assert_eq!(parse_cache_ttl("none")?, None);
         assert!(parse_cache_ttl("forever").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_summary_records_sources_word_counts_tools_and_cwd() -> Result<()> {
+        let dir = TempDir::new()?;
+        fs::create_dir(dir.path().join(".git"))?;
+        let prompt_file = dir.path().join("system.md");
+        let global_agents = dir.path().join("global-AGENTS.md");
+        let project_agents = dir.path().join("AGENTS.md");
+
+        fs::write(&prompt_file, "You are a concise coding assistant.")?;
+        fs::write(&global_agents, "Global rules here.")?;
+        fs::write(&project_agents, "Always run just ci before finishing.")?;
+
+        let context = ContextSettings::builder()
+            .system_prompt(
+                SystemPromptSettings::builder()
+                    .file(prompt_file.clone())
+                    .build(),
+            )
+            .global_agents(
+                GlobalAgentsSettings::builder()
+                    .paths(vec![global_agents.clone()])
+                    .build(),
+            )
+            .build();
+
+        let prefix = StablePrefix::build(&PrefixInputs {
+            cwd: dir.path(),
+            transcript_path: &dir.path().join("transcript.json"),
+            fallback_system_prompt: "unused",
+            context: &context,
+        })?;
+
+        assert_eq!(prefix.summary.cwd, dir.path());
+        assert_eq!(
+            prefix.summary.system_prompt,
+            vec![PrefixSource {
+                source: prompt_file.display().to_string(),
+                words: 6,
+            }]
+        );
+        assert_eq!(
+            prefix.summary.global_agents,
+            vec![PrefixSource {
+                source: global_agents.display().to_string(),
+                words: 3,
+            }]
+        );
+        assert_eq!(
+            prefix.summary.project_agents,
+            vec![PrefixSource {
+                source: project_agents.display().to_string(),
+                words: 6,
+            }]
+        );
+        assert_eq!(prefix.summary.tools, vec!["Bash"]);
+
+        let rendered = prefix.summary.format_message();
+        assert!(rendered.contains(&format!("Directory: {}", dir.path().display())));
+        assert!(rendered.contains(&format!(
+            "System prompt: {} (6 words)",
+            prompt_file.display()
+        )));
+        assert!(rendered.contains(&format!(
+            "Global AGENTS.md: {} (3 words)",
+            global_agents.display()
+        )));
+        assert!(rendered.contains(&format!(
+            "Project AGENTS.md: {} (6 words)",
+            project_agents.display()
+        )));
+        assert!(rendered.contains("Tools: Bash"));
         Ok(())
     }
 }

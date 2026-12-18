@@ -2211,7 +2211,9 @@ mod tests {
         assert!(second.starts_with("two"));
         assert_eq!(buffer[(3, 9)].bg, Theme::dark().palette.prompt_background);
         assert_eq!(buffer[(5, 9)].bg, Theme::dark().palette.prompt_background);
-        assert_eq!(buffer[(6, 9)].bg, Theme::dark().palette.cursor);
+        assert_eq!(buffer[(6, 9)].symbol(), "▎");
+        assert_eq!(buffer[(6, 9)].fg, Theme::dark().palette.cursor);
+        assert_eq!(buffer[(6, 9)].bg, Theme::dark().palette.background);
         assert_ne!(buffer[(7, 9)].bg, Theme::dark().palette.prompt_background);
         assert_ne!(buffer[(3, 8)].bg, Theme::dark().palette.prompt_background);
         Ok(())
@@ -2230,9 +2232,9 @@ mod tests {
         let prompt = &buffer[(3, 7)];
         let cursor = &buffer[(7, 7)];
         assert_eq!(prompt.symbol(), "❯");
-        assert_eq!(cursor.symbol(), " ");
-        assert_eq!(cursor.bg, prompt.fg);
-        assert_eq!(cursor.fg, Theme::dark().palette.background);
+        assert_eq!(cursor.symbol(), "▎");
+        assert_eq!(cursor.fg, prompt.fg);
+        assert_eq!(cursor.bg, Theme::dark().palette.background);
         Ok(())
     }
 
@@ -2256,8 +2258,46 @@ mod tests {
         let prompt = &buffer[(3, 7)];
         let cursor = &buffer[(7, 7)];
         assert_eq!(prompt.fg, ratatui::style::Color::Rgb(0x11, 0x22, 0x33));
-        assert_eq!(cursor.bg, ratatui::style::Color::Rgb(0x44, 0xaa, 0x88));
+        assert_eq!(cursor.symbol(), "▎");
+        assert_eq!(cursor.fg, ratatui::style::Color::Rgb(0x44, 0xaa, 0x88));
+        assert_eq!(cursor.bg, Theme::dark().palette.background);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_uses_block_inside_input_and_bar_before_inline_hint() -> Result<()> {
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.input = "hi".into();
+        app.cursor = 0;
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let cursor = &buffer[(5, 7)];
+        assert_eq!(cursor.symbol(), "h");
+        assert_eq!(cursor.bg, Theme::dark().palette.cursor);
         assert_eq!(cursor.fg, Theme::dark().palette.background);
+
+        app.input = "one\ntwo".into();
+        app.cursor = 3;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let newline_cursor = &buffer[(8, 6)];
+        assert_eq!(newline_cursor.symbol(), " ");
+        assert_eq!(newline_cursor.bg, Theme::dark().palette.cursor);
+        assert_eq!(newline_cursor.fg, Theme::dark().palette.background);
+
+        app.input = "/re".into();
+        app.cursor = app.input.len();
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let end_cursor = &buffer[(8, 7)];
+        assert_eq!(end_cursor.symbol(), "▎");
+        assert_eq!(end_cursor.fg, Theme::dark().palette.cursor);
+        assert_eq!(end_cursor.bg, Theme::dark().palette.background);
+        assert_eq!(buffer[(9, 7)].symbol(), "n");
+        assert_eq!(buffer[(9, 7)].fg, Theme::dark().palette.muted);
         Ok(())
     }
 
@@ -2270,9 +2310,12 @@ mod tests {
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(3, 7)].symbol(), "❯");
-        assert_eq!(buffer[(5, 7)].symbol(), "S");
+        assert_eq!(buffer[(5, 7)].symbol(), "▎");
+        assert_eq!(buffer[(5, 7)].fg, Theme::dark().palette.cursor);
+        assert_eq!(buffer[(6, 7)].symbol(), "S");
         assert_ne!(buffer[(3, 7)].bg, Theme::dark().palette.prompt_background);
         assert_ne!(buffer[(5, 7)].bg, Theme::dark().palette.prompt_background);
+        assert_ne!(buffer[(6, 7)].bg, Theme::dark().palette.prompt_background);
         Ok(())
     }
 
@@ -3296,5 +3339,23 @@ mod tests {
         assert_eq!(app.input, "/copy");
         app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.input, "regular prompt");
+    }
+
+    #[test]
+    fn info_events_are_shown_after_first_prompt() {
+        let mut app = test_app();
+        assert_eq!(app.session_name, None);
+        app.on_event(Evt::Info("Editable conversation: /tmp/t.json".into()));
+        assert!(app.entries.is_empty());
+
+        app.input = "hello".into();
+        let _ = app.submit_input();
+        assert!(app.session_name.is_some());
+
+        app.on_event(Evt::Info("Context prefix\n  Tools: Bash".into()));
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Info(text) if text.starts_with("Context prefix")
+        )));
     }
 }

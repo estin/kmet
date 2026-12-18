@@ -34,15 +34,15 @@ use crate::{
     client::{Client, OpSender},
     context::{PrefixInputs, StablePrefix, assemble_request, split_editable_and_recent},
     session_store::{ReplaceReason, SessionMeta, SessionStore, validate_messages},
-    settings::Settings,
+    settings::{ContextSettings, Settings},
 };
 
 type Events = mpsc::UnboundedSender<EventMsg>;
 
 #[derive(Clone)]
 struct AgentSettings {
-    prefix: StablePrefix,
-    recent_messages: usize,
+    fallback_system_prompt: String,
+    context: ContextSettings,
     max_steps: usize,
     bash_timeout: Duration,
     bash_output_bytes: usize,
@@ -129,16 +129,11 @@ pub fn start(
     let fallback_system_prompt = request
         .system_prompt
         .as_deref()
-        .unwrap_or(&settings.system_prompt);
-    let prefix = StablePrefix::build(&PrefixInputs {
-        cwd: &info.cwd,
-        transcript_path: &transcript.path(),
-        fallback_system_prompt,
-        context: &settings.context,
-    })?;
+        .unwrap_or(&settings.system_prompt)
+        .to_string();
     let agent = AgentSettings {
-        prefix,
-        recent_messages: settings.context.recent_messages,
+        fallback_system_prompt,
+        context: settings.context.clone(),
         max_steps: request.max_steps_per_turn.unwrap_or(settings.max_steps),
         bash_timeout: Duration::from_secs(settings.bash_timeout_secs),
         bash_output_bytes: settings.bash_output_bytes,
@@ -172,12 +167,16 @@ async fn serve_session(
     info.model.context_limit =
         resolve_context_limit(backend.as_ref(), &info.model.id, info.model.context_limit).await;
     let mut session_persisted = false;
+    let mut session_prefix: Option<StablePrefix> = None;
+    let mut is_new_session = true;
     'session: while let Some(msg) = ops.recv().await {
         let id = msg.id;
         match msg.op {
             Op::StartSession(_) => {
                 start_session(&mut info, &transcript, &events, id);
                 session_persisted = false;
+                session_prefix = None;
+                is_new_session = true;
             }
             Op::UpdateSession(update) => {
                 update_session(
@@ -193,16 +192,33 @@ async fn serve_session(
                 .await;
             }
             Op::ResumeSession { session_id, .. } => {
-                session_persisted = resume_session(
+                if resume_session(
                     session_id,
                     &mut info,
                     &transcript,
                     store.as_deref(),
                     &events,
                     id,
-                );
+                ) {
+                    session_persisted = true;
+                    session_prefix = None;
+                    is_new_session = false;
+                } else {
+                    session_persisted = false;
+                }
             }
             Op::UserInput(text) => {
+                let Some(prefix) = ensure_session_prefix(
+                    &mut session_prefix,
+                    &mut is_new_session,
+                    &info,
+                    &transcript,
+                    &agent,
+                    &events,
+                    id,
+                ) else {
+                    continue;
+                };
                 prepare_user_turn(
                     store.as_deref(),
                     &mut info,
@@ -215,6 +231,7 @@ async fn serve_session(
                     client: backend.as_ref(),
                     info: &info,
                     transcript: &transcript,
+                    prefix,
                     settings: &agent,
                     events: &events,
                     store: session_persisted.then_some(store.as_deref()).flatten(),
@@ -380,6 +397,46 @@ fn start_session(info: &mut SessionInfo, transcript: &Transcript, events: &Event
         id,
         Evt::Info(format!("Editable conversation: {}", transcript.path().display()).into()),
     );
+}
+
+fn ensure_session_prefix<'a>(
+    session_prefix: &'a mut Option<StablePrefix>,
+    is_new_session: &mut bool,
+    info: &SessionInfo,
+    transcript: &Transcript,
+    agent: &AgentSettings,
+    events: &Events,
+    id: Id,
+) -> Option<&'a StablePrefix> {
+    if let Some(prefix) = session_prefix {
+        return Some(prefix);
+    }
+    let built = match StablePrefix::build(&PrefixInputs {
+        cwd: &info.cwd,
+        transcript_path: &transcript.path(),
+        fallback_system_prompt: &agent.fallback_system_prompt,
+        context: &agent.context,
+    }) {
+        Ok(built) => built,
+        Err(error) => {
+            emit(events, id, Evt::TurnStart { turn_id: id });
+            emit(
+                events,
+                id,
+                Evt::TurnEnd {
+                    turn_id: id,
+                    status: TurnEndStatus::Error(format!("{error:#}").into()),
+                    steps: 0,
+                },
+            );
+            return None;
+        }
+    };
+    if *is_new_session && agent.context.show_prefix_summary {
+        emit(events, id, Evt::Info(built.summary.format_message().into()));
+    }
+    *is_new_session = false;
+    Some(session_prefix.insert(built))
 }
 
 fn resume_session(
@@ -579,6 +636,7 @@ struct TurnContext<'a> {
     client: &'a dyn ChatClient,
     info: &'a SessionInfo,
     transcript: &'a Transcript,
+    prefix: &'a StablePrefix,
     settings: &'a AgentSettings,
     events: &'a Events,
     store: Option<&'a SessionStore>,
@@ -696,6 +754,7 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
         client,
         info,
         transcript,
+        prefix,
         settings,
         events,
         store,
@@ -708,8 +767,9 @@ async fn run_turn(context: &TurnContext<'_>, text: String, id: Id) -> Result<usi
         store.append_messages(&info.session_id, &[user_message])?;
     }
     for step in 1..=settings.max_steps {
-        let (editable, recent) = split_editable_and_recent(&messages, settings.recent_messages);
-        let request = assemble_request(&settings.prefix, &info.model, editable, recent);
+        let (editable, recent) =
+            split_editable_and_recent(&messages, settings.context.recent_messages);
+        let request = assemble_request(prefix, &info.model, editable, recent);
         let response =
             streaming::collect(client.stream_chat(request).await?, |event| match event {
                 StreamEvent::TextDelta(text) => emit(events, id, Evt::MessageDelta(text.clone())),
@@ -850,8 +910,8 @@ mod tests {
     fn test_agent_settings(
         transcript: &Transcript,
         recent_messages: usize,
-    ) -> Result<AgentSettings> {
-        let context = crate::settings::ContextSettings::builder()
+    ) -> Result<(AgentSettings, StablePrefix)> {
+        let context = ContextSettings::builder()
             .recent_messages(recent_messages)
             .global_agents(
                 crate::settings::GlobalAgentsSettings::builder()
@@ -864,19 +924,20 @@ mod tests {
                     .build(),
             )
             .build();
-        let prefix = StablePrefix::build(&PrefixInputs {
-            cwd: Path::new("."),
-            transcript_path: &transcript.path(),
-            fallback_system_prompt: "test",
-            context: &context,
-        })?;
-        Ok(AgentSettings {
-            prefix,
-            recent_messages,
+        let settings = AgentSettings {
+            fallback_system_prompt: "test".into(),
+            context,
             max_steps: 4,
             bash_timeout: Duration::from_secs(30),
             bash_output_bytes: 32 * 1024,
-        })
+        };
+        let prefix = StablePrefix::build(&PrefixInputs {
+            cwd: Path::new("."),
+            transcript_path: &transcript.path(),
+            fallback_system_prompt: &settings.fallback_system_prompt,
+            context: &settings.context,
+        })?;
+        Ok((settings, prefix))
     }
 
     struct FakeModel {
@@ -916,11 +977,12 @@ mod tests {
         let transcript = Transcript::new(1024 * 1024, 0)?;
         transcript.save(&[Message::model("obsolete history".into())])?;
         let (events, _rx) = mpsc::unbounded_channel();
-        let settings = test_agent_settings(&transcript, 0)?;
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
         let context = TurnContext {
             client: &client,
             info: &info,
             transcript: &transcript,
+            prefix: &prefix,
             settings: &settings,
             events: &events,
             store: None,
@@ -1002,11 +1064,12 @@ mod tests {
             requests: Mutex::default(),
         };
         let (events, _rx) = mpsc::unbounded_channel();
-        let settings = test_agent_settings(&transcript, 0)?;
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
         let context = TurnContext {
             client: &client,
             info: &info,
             transcript: &transcript,
+            prefix: &prefix,
             settings: &settings,
             events: &events,
             store: Some(&store),
@@ -1232,11 +1295,12 @@ mod tests {
             requests: Mutex::default(),
         };
         let (events, _rx) = mpsc::unbounded_channel();
-        let settings = test_agent_settings(&transcript, 0)?;
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
         let context = TurnContext {
             client: &client,
             info: &info,
             transcript: &transcript,
+            prefix: &prefix,
             settings: &settings,
             events: &events,
             store: Some(&store),
@@ -1411,11 +1475,12 @@ mod tests {
             Message::user_text("recent question".into()),
         ])?;
         let (events, _rx) = mpsc::unbounded_channel();
-        let settings = test_agent_settings(&transcript, 2)?;
+        let (settings, prefix) = test_agent_settings(&transcript, 2)?;
         let context = TurnContext {
             client: &client,
             info: &info,
             transcript: &transcript,
+            prefix: &prefix,
             settings: &settings,
             events: &events,
             store: None,
@@ -1443,6 +1508,110 @@ mod tests {
             next.messages[4].content.parts().first(),
             Some(ContentPart::ToolResult(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_is_built_lazily_and_summary_emits_only_on_first_input_of_new_session() -> Result<()> {
+        let transcript = Transcript::new(1024 * 1024, 2)?;
+        let mut info = SessionInfo {
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let (agent, _) = test_agent_settings(&transcript, 2)?;
+
+        // start_session does not emit a prefix summary.
+        let (events, mut rx) = mpsc::unbounded_channel();
+        start_session(&mut info, &transcript, &events, Id::op());
+        while let Ok(msg) = rx.try_recv() {
+            if let Evt::Info(text) = msg.event {
+                assert!(!text.to_string().starts_with("Context prefix"));
+            }
+        }
+
+        // First input in a new session builds the prefix and emits the summary once.
+        let mut session_prefix = None;
+        let mut is_new_session = true;
+        assert!(
+            ensure_session_prefix(
+                &mut session_prefix,
+                &mut is_new_session,
+                &info,
+                &transcript,
+                &agent,
+                &events,
+                Id::op(),
+            )
+            .is_some()
+        );
+        assert!(session_prefix.is_some());
+        assert!(!is_new_session);
+        let mut info_messages = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Evt::Info(text) = msg.event {
+                info_messages.push(text.to_string());
+            }
+        }
+        assert_eq!(
+            info_messages
+                .iter()
+                .filter(|msg| msg.starts_with("Context prefix") && msg.contains("Tools: Bash"))
+                .count(),
+            1
+        );
+
+        // Second input reuses the cached prefix and does not emit the summary again.
+        assert!(
+            ensure_session_prefix(
+                &mut session_prefix,
+                &mut is_new_session,
+                &info,
+                &transcript,
+                &agent,
+                &events,
+                Id::op(),
+            )
+            .is_some()
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Resumed session builds lazily without emitting the new-session summary.
+        let mut resumed_prefix = None;
+        let mut resumed_is_new = false;
+        assert!(
+            ensure_session_prefix(
+                &mut resumed_prefix,
+                &mut resumed_is_new,
+                &info,
+                &transcript,
+                &agent,
+                &events,
+                Id::op(),
+            )
+            .is_some()
+        );
+        assert!(resumed_prefix.is_some());
+        assert!(rx.try_recv().is_err());
+
+        // Disabled option suppresses the summary even on a new session's first input.
+        let mut disabled = agent;
+        disabled.context.show_prefix_summary = false;
+        let mut disabled_prefix = None;
+        let mut disabled_is_new = true;
+        assert!(
+            ensure_session_prefix(
+                &mut disabled_prefix,
+                &mut disabled_is_new,
+                &info,
+                &transcript,
+                &disabled,
+                &events,
+                Id::op(),
+            )
+            .is_some()
+        );
+        assert!(disabled_prefix.is_some());
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 }

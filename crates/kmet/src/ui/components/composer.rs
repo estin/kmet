@@ -12,6 +12,8 @@ use crate::ui::layout::HORIZONTAL_INSET;
 use crate::ui::styles::Styles;
 use crate::ui::to_u16;
 
+const END_CURSOR: &str = "▎";
+
 pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
     let block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
@@ -33,12 +35,10 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
     let text = if app.input.is_empty() {
         let placeholder = "Send a message...";
         if show_cursor {
-            let first_end = placeholder.chars().next().map_or(0, char::len_utf8);
-            let (first, rest) = placeholder.split_at(first_end);
             Text::from(Line::from(vec![
                 Span::styled(prompt, styles.prompt_prefix()),
-                Span::styled(first.to_string(), styles.prompt_cursor()),
-                Span::styled(rest.to_string(), styles.prompt_placeholder()),
+                Span::styled(END_CURSOR, styles.prompt_bar_cursor()),
+                Span::styled(placeholder.to_string(), styles.prompt_placeholder()),
             ]))
         } else {
             Text::from(Line::from(vec![
@@ -48,6 +48,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
         }
     } else {
         let active_row = usize::from(cursor_row);
+        let at_end = app.cursor == app.input.len();
         let cursor_line_start = before_cursor.rfind('\n').map_or(0, |index| index + 1);
         let cursor_byte = app.cursor - cursor_line_start;
         let mut lines = Vec::new();
@@ -79,12 +80,10 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
                     if !rest.is_empty() {
                         spans.push(Span::styled(rest.to_string(), styles.prompt_active_text()));
                     }
-                } else if let Some(hint) = app.inline_slash_hint() {
-                    let first_end = hint.chars().next().map_or(0, char::len_utf8);
-                    let (first, rest) = hint.split_at(first_end);
-                    spans.push(Span::styled(first.to_string(), styles.prompt_cursor()));
-                    if !rest.is_empty() {
-                        spans.push(Span::styled(rest.to_string(), styles.prompt_placeholder()));
+                } else if at_end {
+                    spans.push(Span::styled(END_CURSOR, styles.prompt_bar_cursor()));
+                    if let Some(hint) = app.inline_slash_hint() {
+                        spans.push(Span::styled(hint, styles.prompt_placeholder()));
                     }
                 } else {
                     spans.push(Span::styled(" ".to_string(), styles.prompt_cursor()));
