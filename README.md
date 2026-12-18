@@ -100,7 +100,7 @@ access and environment, not in a sandbox.
 - `/editor`: edit the draft prompt
 - `/clear`: start a fresh conversation
 - `/model` (or `/models`): choose a model interactively, or `/model <id>` to set it directly
-- `/sessions`: list saved sessions for this directory
+- `/session` (or `/sessions`): open the session browser to filter, search content, and switch sessions
 - `/resume <id>`: resume a saved session
 - `/search <query>`: search session content
 - `/delete <id>`: delete a saved session

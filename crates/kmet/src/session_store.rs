@@ -97,6 +97,7 @@ pub enum SessionRecord {
 pub struct SessionSummary {
     pub id: Id,
     pub created_at: DateTime<Utc>,
+    pub last_turn_at: DateTime<Utc>,
     pub title: Option<String>,
     pub cwd: PathBuf,
     pub git_branch: Option<String>,
@@ -162,6 +163,7 @@ pub enum ExportFormat {
 #[derive(Debug, Clone)]
 pub struct LoadedSession {
     pub meta: SessionMeta,
+    pub last_turn_at: DateTime<Utc>,
     pub title: Option<String>,
     pub messages: Vec<Message>,
     pub path: PathBuf,
@@ -266,18 +268,24 @@ impl SessionStore {
     pub fn list_sessions(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>> {
         let mut sessions = Vec::new();
         for path in self.session_files()? {
-            let Ok(Some((meta, title, has_messages))) = read_index(&path) else {
+            let Ok(Some(index)) = read_index(&path) else {
                 continue;
             };
-            if !has_messages {
+            if !index.has_messages {
                 continue;
             }
             if let Some(cwd) = &filter.cwd
-                && &meta.cwd != cwd
+                && &index.meta.cwd != cwd
             {
                 continue;
             }
-            sessions.push(summary_from_parts(&meta, title, path));
+            let last_turn_at = index.last_turn_at.unwrap_or(index.meta.created_at);
+            sessions.push(summary_from_parts(
+                &index.meta,
+                index.title,
+                last_turn_at,
+                path,
+            ));
         }
         sessions.sort_by(|left, right| {
             right
@@ -325,7 +333,12 @@ impl SessionStore {
             let Ok(loaded) = self.load_path(&path) else {
                 continue;
             };
-            let summary = summary_from_parts(&loaded.meta, loaded.title.clone(), path);
+            let summary = summary_from_parts(
+                &loaded.meta,
+                loaded.title.clone(),
+                loaded.last_turn_at,
+                path,
+            );
             for (index, message) in loaded.messages.iter().enumerate() {
                 let text = extract_conversation_text(message);
                 if text.is_empty() {
@@ -403,8 +416,10 @@ impl SessionStore {
             u64::try_from(serialized.len()).unwrap_or(u64::MAX) <= self.transcript_limit_bytes,
             "Transcript size limit reached"
         );
+        let last_turn_at = last_turn_timestamp(&records, meta.created_at);
         Ok(LoadedSession {
             meta,
+            last_turn_at,
             title,
             messages,
             path: path.to_path_buf(),
@@ -636,12 +651,20 @@ struct RecordHeader {
     kind: String,
     id: Option<Id>,
     created_at: Option<DateTime<Utc>>,
+    timestamp: Option<DateTime<Utc>>,
     cwd: Option<PathBuf>,
     git_branch: Option<String>,
     provider: Option<String>,
     model: Option<String>,
     effort: Option<Effort>,
     title: Option<String>,
+}
+
+struct SessionIndex {
+    meta: SessionMeta,
+    title: Option<String>,
+    has_messages: bool,
+    last_turn_at: Option<DateTime<Utc>>,
 }
 
 fn read_meta(path: &Path) -> Result<SessionMeta> {
@@ -663,13 +686,14 @@ fn read_meta(path: &Path) -> Result<SessionMeta> {
     header_to_meta(header, path)
 }
 
-fn read_index(path: &Path) -> Result<Option<(SessionMeta, Option<String>, bool)>> {
+fn read_index(path: &Path) -> Result<Option<SessionIndex>> {
     let mut reader = bounded_reader(path)?;
     let mut line = Vec::new();
     let mut total = 0u64;
     let mut meta = None;
     let mut title = None;
     let mut has_messages = false;
+    let mut last_turn_at: Option<DateTime<Utc>> = None;
     let mut pending_error = None;
     loop {
         line.clear();
@@ -708,12 +732,21 @@ fn read_index(path: &Path) -> Result<Option<(SessionMeta, Option<String>, bool)>
             Ok(header) => {
                 if header.kind == "append" || header.kind == "replace" {
                     has_messages = true;
+                    if let Some(timestamp) = header.timestamp {
+                        last_turn_at =
+                            Some(last_turn_at.map_or(timestamp, |prev| prev.max(timestamp)));
+                    }
                 }
             }
             Err(error) => pending_error = Some(error),
         }
     }
-    Ok(meta.map(|meta| (meta, title, has_messages)))
+    Ok(meta.map(|meta| SessionIndex {
+        meta,
+        title,
+        has_messages,
+        last_turn_at,
+    }))
 }
 
 fn header_to_meta(header: RecordHeader, path: &Path) -> Result<SessionMeta> {
@@ -760,10 +793,29 @@ fn summarize_records(records: &[SessionRecord]) -> Option<(SessionMeta, Option<S
     Some((meta, title))
 }
 
-fn summary_from_parts(meta: &SessionMeta, title: Option<String>, path: PathBuf) -> SessionSummary {
+fn last_turn_timestamp(records: &[SessionRecord], fallback: DateTime<Utc>) -> DateTime<Utc> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            SessionRecord::Append { timestamp, .. } | SessionRecord::Replace { timestamp, .. } => {
+                Some(*timestamp)
+            }
+            SessionRecord::Meta(_) | SessionRecord::Title { .. } => None,
+        })
+        .max()
+        .unwrap_or(fallback)
+}
+
+fn summary_from_parts(
+    meta: &SessionMeta,
+    title: Option<String>,
+    last_turn_at: DateTime<Utc>,
+    path: PathBuf,
+) -> SessionSummary {
     SessionSummary {
         id: meta.id,
         created_at: meta.created_at,
+        last_turn_at,
         title,
         cwd: meta.cwd.clone(),
         git_branch: meta.git_branch.clone(),

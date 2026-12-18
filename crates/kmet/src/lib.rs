@@ -33,15 +33,18 @@ mod settings;
 mod ui;
 mod widget;
 
+use chrono::{DateTime, Local, Utc};
 use client::Client;
 use session_store::{
-    ExportFormat, ListFilter, LoadedSession, SearchQuery, SessionStore, SessionStoreConfig,
+    ExportFormat, ListFilter, LoadedSession, SearchHit, SearchQuery, SessionStore,
+    SessionStoreConfig, SessionSummary,
 };
 use settings::Settings;
 use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
 use widget::{
-    InteractiveWidget, Picker, PickerItem, WidgetEvent, WidgetLoad, WidgetTarget, WidgetUpdate,
+    Browser, BrowserColumn, BrowserItem, InteractiveWidget, Picker, PickerItem, WidgetEvent,
+    WidgetLoad, WidgetTarget, WidgetUpdate,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -480,9 +483,13 @@ impl App {
                     self.widget = None;
                     Action::None
                 }
-                WidgetEvent::Select { target, item } => {
+                WidgetEvent::Select { target, value } => {
                     self.widget = None;
-                    self.apply_widget_selection(target, &item)
+                    self.apply_widget_selection(target, &value)
+                }
+                WidgetEvent::Search { target, query } => {
+                    self.apply_widget_search(target, &query);
+                    Action::None
                 }
             };
         }
@@ -599,8 +606,8 @@ impl App {
             }
             "editor" | "edit" => Action::OpenEditor,
             "model" | "models" => self.command_model(rest),
-            "sessions" => {
-                self.command_sessions();
+            "session" | "sessions" => {
+                self.command_sessions(rest);
                 Action::None
             }
             "resume" => self.command_resume(rest),
@@ -618,7 +625,7 @@ impl App {
             }
             "help" => {
                 self.push_entry(EntryKind::Info(
-                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Ctrl+O expands thinking and tool output, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /model (or /models) chooses a model. /sessions lists sessions. /resume <id> resumes a session. /search <query> searches sessions. /delete <id> deletes a session. /export <id> <md|json|jsonl> [path] exports a session. /quit exits."
+                    "Enter sends, Shift+Enter adds a newline, Ctrl+G opens the editor, Ctrl+O expands thinking and tool output, Esc interrupts, Ctrl+T changes the theme. /clear starts a fresh conversation. /model (or /models) chooses a model. /session (or /sessions) browses, searches, and switches sessions. /resume <id> resumes a session. /search <query> searches sessions. /delete <id> deletes a session. /export <id> <md|json|jsonl> [path] exports a session. /quit exits."
                         .into(),
                 ));
                 Action::None
@@ -671,15 +678,56 @@ impl App {
         }))
     }
 
-    fn apply_widget_selection(&mut self, target: WidgetTarget, item: &PickerItem) -> Action {
+    fn apply_widget_selection(&mut self, target: WidgetTarget, value: &str) -> Action {
         match target {
             WidgetTarget::Model => {
                 let context_limit = self
                     .available_models
                     .iter()
-                    .find(|model| model.id == item.value)
+                    .find(|model| model.id == value)
                     .and_then(|model| model.context_limit);
-                self.select_model(&item.value, context_limit)
+                self.select_model(value, context_limit)
+            }
+            WidgetTarget::Session => {
+                if let Ok(id) = value.parse::<Id>()
+                    && self.active_session == Some(id)
+                {
+                    return Action::None;
+                }
+                self.command_resume(value)
+            }
+        }
+    }
+
+    fn apply_widget_search(&mut self, target: WidgetTarget, query: &str) {
+        match target {
+            WidgetTarget::Model => {}
+            WidgetTarget::Session => {
+                let Some(store) = &self.store else {
+                    if let Some(InteractiveWidget::Browser(browser)) = self.widget.as_mut() {
+                        browser.set_search_error("Session store is disabled.");
+                    }
+                    return;
+                };
+                let search_query = SearchQuery {
+                    pattern: query.to_string(),
+                    cwd: Some(self.project_path.clone()),
+                    limit: 100,
+                    ..SearchQuery::default()
+                };
+                let result = store.search(&search_query);
+                let active_session = self.active_session;
+                if let Some(InteractiveWidget::Browser(browser)) = self.widget.as_mut()
+                    && browser.target == WidgetTarget::Session
+                {
+                    match result {
+                        Ok(hits) => {
+                            let items = session_search_browser_items(&hits, active_session);
+                            browser.set_search_results(items);
+                        }
+                        Err(error) => browser.set_search_error(error.to_string()),
+                    }
+                }
             }
         }
     }
@@ -718,7 +766,7 @@ impl App {
         }
     }
 
-    fn command_sessions(&mut self) {
+    fn command_sessions(&mut self, rest: &str) {
         let Some(store) = &self.store else {
             self.push_entry(EntryKind::Error("Session store is disabled.".into()));
             return;
@@ -726,18 +774,22 @@ impl App {
         match store.list_sessions(&ListFilter {
             cwd: Some(self.project_path.clone()),
         }) {
-            Ok(sessions) if sessions.is_empty() => {
-                self.push_entry(EntryKind::Info("No sessions for this directory.".into()));
-            }
             Ok(sessions) => {
-                let lines: Vec<String> = sessions
+                let items: Vec<BrowserItem> = sessions
                     .iter()
-                    .map(|session| {
-                        let title = session.title.as_deref().unwrap_or("(untitled)");
-                        format!("{} · {title}", session.id)
-                    })
+                    .map(|summary| session_browser_item(summary, self.active_session, None))
                     .collect();
-                self.push_entry(EntryKind::Info(lines.join("\n")));
+                let browser = Browser::new(
+                    WidgetTarget::Session,
+                    "Sessions",
+                    "No sessions for this directory.",
+                    "No sessions matched that content.",
+                    session_browser_columns(),
+                    true,
+                    items,
+                )
+                .with_initial_query(rest.trim());
+                self.widget = Some(InteractiveWidget::Browser(browser));
             }
             Err(error) => self.push_entry(EntryKind::Error(error.to_string())),
         }
@@ -1466,6 +1518,97 @@ fn spawn_widget_load(
             });
         }
     }
+}
+
+fn session_browser_columns() -> Vec<BrowserColumn> {
+    vec![
+        BrowserColumn::fill("Name"),
+        BrowserColumn::fixed("Created", 16),
+        BrowserColumn::fixed("Last turn", 16),
+        BrowserColumn::fixed("Model", 18),
+    ]
+}
+
+fn format_session_time(timestamp: DateTime<Utc>) -> String {
+    timestamp
+        .with_timezone(&Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+fn session_browser_item(
+    summary: &SessionSummary,
+    active_session: Option<Id>,
+    subtitle: Option<String>,
+) -> BrowserItem {
+    let title = summary
+        .title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or("(untitled)")
+        .to_string();
+    let created = format_session_time(summary.created_at);
+    let last_turn = format_session_time(summary.last_turn_at);
+    let mut detail_parts = vec![
+        summary.id.to_string(),
+        format!("{}/{}", summary.provider, summary.model),
+    ];
+    if let Some(branch) = summary
+        .git_branch
+        .as_deref()
+        .filter(|branch| !branch.trim().is_empty())
+    {
+        detail_parts.push(branch.to_string());
+    }
+    let search_text = format!(
+        "{} {} {} {}",
+        summary.id,
+        summary.provider,
+        summary.model,
+        summary.git_branch.as_deref().unwrap_or("")
+    );
+    BrowserItem {
+        value: summary.id.to_string(),
+        cells: vec![title, created, last_turn, summary.model.clone()],
+        subtitle,
+        detail: Some(detail_parts.join(" · ")),
+        search_text,
+        active: active_session == Some(summary.id),
+    }
+}
+
+fn session_search_browser_items(
+    hits: &[SearchHit],
+    active_session: Option<Id>,
+) -> Vec<BrowserItem> {
+    let mut grouped: Vec<(&SessionSummary, String, usize)> = Vec::new();
+    for hit in hits {
+        if let Some(entry) = grouped
+            .iter_mut()
+            .find(|(summary, _, _)| summary.id == hit.summary.id)
+        {
+            entry.2 += 1;
+        } else {
+            let role = match &hit.role {
+                Role::User => "user",
+                Role::Model => "assistant",
+                Role::System => "system",
+                Role::Custom(name) => name.as_str(),
+            };
+            grouped.push((&hit.summary, format!("{role}: {}", hit.snippet), 1));
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(summary, first_match, count)| {
+            let subtitle = if count > 1 {
+                format!("[{count} matches] {first_match}")
+            } else {
+                first_match
+            };
+            session_browser_item(summary, active_session, Some(subtitle))
+        })
+        .collect()
 }
 
 fn model_detail(model: &ModelSpec) -> Option<String> {
@@ -2410,5 +2553,132 @@ mod tests {
         assert!(matches!(action, Action::None));
         assert!(app.widget.is_none());
         assert_eq!(app.model_id, "gpt-4.1");
+    }
+
+    fn render_buffer_text(terminal: &mut Terminal<TestBackend>, app: &mut App) -> Result<String> {
+        terminal.draw(|frame| ui::draw(frame, app))?;
+        let area = terminal.backend().buffer().area;
+        Ok((0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    #[test]
+    fn slash_session_opens_main_section_browser_filters_searches_and_switches() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(dir.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1_048_576,
+        })?);
+        let project = PathBuf::from("/tmp/project");
+
+        let first_id = Id::new("session-auth-1");
+        store.create_session(session_store::SessionMeta {
+            id: first_id,
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-12-17T09:00:00Z")?
+                .with_timezone(&Utc),
+            cwd: project.clone(),
+            git_branch: Some("feat/auth".into()),
+            provider: "openai".into(),
+            model: "gpt-4.1".into(),
+            effort: None,
+            title: Some("Auth refactor".into()),
+        })?;
+        store.append_messages(
+            &first_id,
+            &[Message::user_text(
+                "Investigate OAuth token refresh failure".into(),
+            )],
+        )?;
+
+        let second_id = Id::new("session-ui-2");
+        store.create_session(session_store::SessionMeta {
+            id: second_id,
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-12-18T11:30:00Z")?
+                .with_timezone(&Utc),
+            cwd: project.clone(),
+            git_branch: Some("master".into()),
+            provider: "openai".into(),
+            model: "claude-sonnet-4".into(),
+            effort: None,
+            title: Some("UI polish".into()),
+        })?;
+        store.append_messages(
+            &second_id,
+            &[Message::user_text("Fix prompt cursor color".into())],
+        )?;
+
+        let mut app = test_app().with_store(Some(Arc::clone(&store)));
+        app.project_path = project;
+        app.push_entry(EntryKind::User("Unique conversation line".into()));
+
+        // /session opens the full-pane Browser replacing the main conversation section.
+        app.input = "/session".into();
+        app.cursor = app.input.len();
+        let action = app.submit_input();
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Browser(_))));
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 18))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("Sessions (2/2)"));
+        assert!(rendered.contains("[Filter]"));
+        assert!(rendered.contains("Name"));
+        assert!(rendered.contains("Created"));
+        assert!(rendered.contains("Last turn"));
+        assert!(rendered.contains("Auth refactor"));
+        assert!(rendered.contains("UI polish"));
+        assert!(!rendered.contains("Unique conversation line"));
+
+        // Filter mode narrows by session metadata.
+        for ch in "polish".chars() {
+            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        if let Some(InteractiveWidget::Browser(browser)) = &app.widget {
+            assert_eq!(browser.visible_len(), 1);
+            assert_eq!(
+                browser.selected_item().map(|item| item.value.as_str()),
+                Some(second_id.to_string().as_str())
+            );
+        } else {
+            return Err(anyhow::anyhow!("expected browser widget"));
+        }
+
+        // Clear query, switch to Content search mode with Tab, and search message content.
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for ch in "OAuth".chars() {
+            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let search_rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(search_rendered.contains("[Content]"));
+        assert!(search_rendered.contains("1 match"));
+        assert!(search_rendered.contains("Auth refactor"));
+        assert!(search_rendered.contains("OAuth token refresh"));
+
+        // Pressing Enter switches to the matched session.
+        let switch = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.widget.is_none());
+        assert_eq!(app.active_session, Some(first_id));
+        assert_eq!(app.session_name.as_deref(), Some("Auth refactor"));
+        assert!(matches!(
+            switch,
+            Action::Send(op) if matches!(*op, Op::ResumeSession { session_id, .. } if session_id == first_id)
+        ));
+
+        // Alias /sessions also opens the session browser.
+        app.input = "/sessions".into();
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        assert!(matches!(app.widget, Some(InteractiveWidget::Browser(_))));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.widget.is_none());
+        Ok(())
     }
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use ratatui::{Frame, widgets::Block};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::widget::InteractiveWidget;
+use crate::widget::{InteractiveWidget, WidgetPlacement};
 use crate::{App, EntryKind};
 
 pub(crate) mod components;
@@ -28,8 +28,19 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
         .widget
         .as_ref()
         .map_or(0, |widget| widget.desired_height(max_widget_height));
+    let full_pane_widget = app
+        .widget
+        .as_ref()
+        .is_some_and(|widget| widget.placement() == WidgetPlacement::MainSection);
     let regions = layout::split(frame.area(), input_lines, widget_height, app.is_busy());
-    draw_conversation(frame, regions.conversation, app, styles);
+    if full_pane_widget {
+        let symbols = &app.symbols;
+        if let Some(InteractiveWidget::Browser(browser)) = app.widget.as_mut() {
+            components::browser::draw(frame, regions.conversation, browser, styles, symbols);
+        }
+    } else {
+        draw_conversation(frame, regions.conversation, app, styles);
+    }
     if let Some(area) = regions.action {
         components::action_line::draw(frame, area, app, styles);
     }
@@ -40,6 +51,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
             InteractiveWidget::Picker(picker) => {
                 components::picker::draw(frame, area, picker, styles, symbols);
             }
+            InteractiveWidget::Browser(_) => {}
         }
     }
     components::status_line::draw(frame, regions.status, app, styles);

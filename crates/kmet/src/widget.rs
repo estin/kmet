@@ -3,10 +3,20 @@
 use ante_protocol_shape::ModelSpec;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-/// Identifies which command owns an interactive picker.
+/// Identifies which command owns an interactive widget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WidgetTarget {
     Model,
+    Session,
+}
+
+/// Where an interactive widget renders on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WidgetPlacement {
+    /// Compact overlay rendered between the main section and the composer.
+    Inline,
+    /// Full-pane menu occupying the entire main section.
+    MainSection,
 }
 
 /// Async data request triggered when a widget opens.
@@ -38,33 +48,101 @@ pub(crate) enum PickerState {
     Error(String),
 }
 
+/// Width specification for a [`BrowserColumn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColumnWidth {
+    Fixed(usize),
+    Fill,
+}
+
+/// Column definition for a full-pane [`Browser`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrowserColumn {
+    pub(crate) title: String,
+    pub(crate) width: ColumnWidth,
+}
+
+impl BrowserColumn {
+    pub(crate) fn fixed(title: impl Into<String>, width: usize) -> Self {
+        Self {
+            title: title.into(),
+            width: ColumnWidth::Fixed(width),
+        }
+    }
+
+    pub(crate) fn fill(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            width: ColumnWidth::Fill,
+        }
+    }
+}
+
+/// One selectable row in a full-pane [`Browser`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrowserItem {
+    pub(crate) value: String,
+    pub(crate) cells: Vec<String>,
+    pub(crate) subtitle: Option<String>,
+    pub(crate) detail: Option<String>,
+    pub(crate) search_text: String,
+    pub(crate) active: bool,
+}
+
+/// Query mode in a [`Browser`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserMode {
+    /// Instant client-side filtering over loaded items.
+    Filter,
+    /// Content or backend search triggered via [`WidgetEvent::Search`].
+    Search,
+}
+
+/// Lifecycle state of a [`Browser`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BrowserState {
+    #[allow(dead_code)]
+    Loading(String),
+    Ready,
+    #[allow(dead_code)]
+    Error(String),
+}
+
 /// Result of routing a key event to an [`InteractiveWidget`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WidgetEvent {
     None,
     Cancel,
-    Select {
-        target: WidgetTarget,
-        item: PickerItem,
-    },
+    Select { target: WidgetTarget, value: String },
+    Search { target: WidgetTarget, query: String },
 }
 
-/// Active interactive UI widget rendered above the composer.
+/// Active interactive UI widget.
 #[derive(Clone, Debug)]
 pub(crate) enum InteractiveWidget {
     Picker(Picker),
+    Browser(Browser),
 }
 
 impl InteractiveWidget {
+    pub(crate) fn placement(&self) -> WidgetPlacement {
+        match self {
+            Self::Picker(_) => WidgetPlacement::Inline,
+            Self::Browser(_) => WidgetPlacement::MainSection,
+        }
+    }
+
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
         match self {
             Self::Picker(picker) => picker.handle_key(key),
+            Self::Browser(browser) => browser.handle_key(key),
         }
     }
 
     pub(crate) fn desired_height(&self, max_height: u16) -> u16 {
         match self {
             Self::Picker(picker) => picker.desired_height(max_height),
+            Self::Browser(_) => 0,
         }
     }
 }
@@ -197,7 +275,7 @@ impl Picker {
                 {
                     return WidgetEvent::Select {
                         target: self.target,
-                        item: item.clone(),
+                        value: item.value.clone(),
                     };
                 }
             }
@@ -258,6 +336,292 @@ impl Picker {
     }
 }
 
+/// Full-pane, multi-column list browser with instant filtering and optional content search.
+#[derive(Clone, Debug)]
+pub(crate) struct Browser {
+    pub(crate) target: WidgetTarget,
+    pub(crate) title: String,
+    pub(crate) empty_message: String,
+    pub(crate) search_empty_message: String,
+    pub(crate) columns: Vec<BrowserColumn>,
+    pub(crate) supports_search: bool,
+    pub(crate) mode: BrowserMode,
+    pub(crate) query: String,
+    pub(crate) items: Vec<BrowserItem>,
+    pub(crate) search_items: Vec<BrowserItem>,
+    pub(crate) filtered: Vec<usize>,
+    pub(crate) selected: usize,
+    pub(crate) scroll: usize,
+    pub(crate) state: BrowserState,
+    pub(crate) search_error: Option<String>,
+}
+
+impl Browser {
+    pub(crate) fn new(
+        target: WidgetTarget,
+        title: impl Into<String>,
+        empty_message: impl Into<String>,
+        search_empty_message: impl Into<String>,
+        columns: Vec<BrowserColumn>,
+        supports_search: bool,
+        items: Vec<BrowserItem>,
+    ) -> Self {
+        let mut browser = Self {
+            target,
+            title: title.into(),
+            empty_message: empty_message.into(),
+            search_empty_message: search_empty_message.into(),
+            columns,
+            supports_search,
+            mode: BrowserMode::Filter,
+            query: String::new(),
+            items: Vec::new(),
+            search_items: Vec::new(),
+            filtered: Vec::new(),
+            selected: 0,
+            scroll: 0,
+            state: BrowserState::Ready,
+            search_error: None,
+        };
+        browser.set_items(items);
+        browser
+    }
+
+    pub(crate) fn with_initial_query(mut self, query: impl Into<String>) -> Self {
+        let query = query.into();
+        if !query.is_empty() {
+            self.query = query;
+            self.apply_filter(false);
+        }
+        self
+    }
+
+    pub(crate) fn set_items(&mut self, items: Vec<BrowserItem>) {
+        self.items = items;
+        self.state = BrowserState::Ready;
+        self.apply_filter(true);
+    }
+
+    pub(crate) fn set_search_results(&mut self, items: Vec<BrowserItem>) {
+        self.search_items = items;
+        self.search_error = None;
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    pub(crate) fn set_search_error(&mut self, error: impl Into<String>) {
+        self.search_items.clear();
+        self.search_error = Some(error.into());
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    pub(crate) fn is_showing_search_results(&self) -> bool {
+        self.mode == BrowserMode::Search && !self.query.trim().is_empty()
+    }
+
+    pub(crate) fn visible_len(&self) -> usize {
+        if self.is_showing_search_results() {
+            self.search_items.len()
+        } else {
+            self.filtered.len()
+        }
+    }
+
+    pub(crate) fn visible_item(&self, position: usize) -> Option<&BrowserItem> {
+        if self.is_showing_search_results() {
+            self.search_items.get(position)
+        } else {
+            self.filtered
+                .get(position)
+                .and_then(|&index| self.items.get(index))
+        }
+    }
+
+    pub(crate) fn selected_item(&self) -> Option<&BrowserItem> {
+        self.visible_item(self.selected)
+    }
+
+    pub(crate) fn sync_scroll(&mut self, viewport_items: usize) {
+        let count = self.visible_len();
+        if viewport_items == 0 || count == 0 {
+            self.scroll = 0;
+            return;
+        }
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + viewport_items {
+            self.scroll = self.selected + 1 - viewport_items;
+        }
+        let max_scroll = count.saturating_sub(viewport_items);
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
+        if key.code == KeyCode::Esc
+            || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'))
+        {
+            return WidgetEvent::Cancel;
+        }
+
+        if !matches!(self.state, BrowserState::Ready) {
+            return WidgetEvent::None;
+        }
+
+        if key.code == KeyCode::Tab && self.supports_search {
+            return self.toggle_mode();
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('p' | 'k') => self.move_selection(-1),
+                KeyCode::Char('n' | 'j') => self.move_selection(1),
+                KeyCode::Char('u') => return self.clear_query(),
+                _ => {}
+            }
+            return WidgetEvent::None;
+        }
+
+        match key.code {
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-10),
+            KeyCode::PageDown => self.move_selection(10),
+            KeyCode::Home => {
+                self.selected = 0;
+                self.scroll = 0;
+            }
+            KeyCode::End => {
+                let count = self.visible_len();
+                if count > 0 {
+                    self.selected = count - 1;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(item) = self.selected_item() {
+                    return WidgetEvent::Select {
+                        target: self.target,
+                        value: item.value.clone(),
+                    };
+                }
+            }
+            KeyCode::Backspace => {
+                self.query.pop();
+                return self.on_query_changed();
+            }
+            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.query.push(ch);
+                return self.on_query_changed();
+            }
+            _ => {}
+        }
+        WidgetEvent::None
+    }
+
+    fn toggle_mode(&mut self) -> WidgetEvent {
+        self.mode = match self.mode {
+            BrowserMode::Filter => BrowserMode::Search,
+            BrowserMode::Search => BrowserMode::Filter,
+        };
+        self.search_error = None;
+        match self.mode {
+            BrowserMode::Filter => {
+                self.apply_filter(self.query.trim().is_empty());
+                WidgetEvent::None
+            }
+            BrowserMode::Search => {
+                if self.query.trim().is_empty() {
+                    self.search_items.clear();
+                    self.apply_filter(true);
+                    WidgetEvent::None
+                } else {
+                    WidgetEvent::Search {
+                        target: self.target,
+                        query: self.query.clone(),
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_query(&mut self) -> WidgetEvent {
+        self.query.clear();
+        self.search_items.clear();
+        self.search_error = None;
+        self.apply_filter(true);
+        WidgetEvent::None
+    }
+
+    fn on_query_changed(&mut self) -> WidgetEvent {
+        match self.mode {
+            BrowserMode::Filter => {
+                self.apply_filter(false);
+                WidgetEvent::None
+            }
+            BrowserMode::Search => {
+                if self.query.trim().is_empty() {
+                    self.search_items.clear();
+                    self.search_error = None;
+                    self.apply_filter(true);
+                    WidgetEvent::None
+                } else {
+                    WidgetEvent::Search {
+                        target: self.target,
+                        query: self.query.clone(),
+                    }
+                }
+            }
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let count = self.visible_len();
+        if count == 0 {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        let max_index = count - 1;
+        if delta < 0 {
+            self.selected = self.selected.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.selected = self
+                .selected
+                .saturating_add(delta.unsigned_abs())
+                .min(max_index);
+        }
+    }
+
+    fn apply_filter(&mut self, prefer_active: bool) {
+        let terms: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        self.filtered.clear();
+        for (index, item) in self.items.iter().enumerate() {
+            if terms.is_empty() || browser_item_matches(item, &terms) {
+                self.filtered.push(index);
+            }
+        }
+        if self.filtered.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        if prefer_active
+            && let Some(active_pos) = self
+                .filtered
+                .iter()
+                .position(|&index| self.items.get(index).is_some_and(|item| item.active))
+        {
+            self.selected = active_pos;
+        } else {
+            self.selected = self.selected.min(self.filtered.len() - 1);
+        }
+    }
+}
+
 fn item_matches(item: &PickerItem, query_lower: &str) -> bool {
     item.label.to_ascii_lowercase().contains(query_lower)
         || item.value.to_ascii_lowercase().contains(query_lower)
@@ -265,6 +629,28 @@ fn item_matches(item: &PickerItem, query_lower: &str) -> bool {
             .detail
             .as_deref()
             .is_some_and(|detail| detail.to_ascii_lowercase().contains(query_lower))
+}
+
+fn browser_item_matches(item: &BrowserItem, terms: &[String]) -> bool {
+    let mut haystack = String::new();
+    haystack.push_str(&item.value.to_ascii_lowercase());
+    for cell in &item.cells {
+        haystack.push(' ');
+        haystack.push_str(&cell.to_ascii_lowercase());
+    }
+    if let Some(subtitle) = &item.subtitle {
+        haystack.push(' ');
+        haystack.push_str(&subtitle.to_ascii_lowercase());
+    }
+    if let Some(detail) = &item.detail {
+        haystack.push(' ');
+        haystack.push_str(&detail.to_ascii_lowercase());
+    }
+    if !item.search_text.is_empty() {
+        haystack.push(' ');
+        haystack.push_str(&item.search_text.to_ascii_lowercase());
+    }
+    terms.iter().all(|term| haystack.contains(term.as_str()))
 }
 
 #[cfg(test)]
@@ -298,6 +684,27 @@ mod tests {
         ]
     }
 
+    fn sample_browser_items() -> Vec<BrowserItem> {
+        vec![
+            BrowserItem {
+                value: "s1".into(),
+                cells: vec!["Fix cursor color".into(), "2026-12-18 10:00".into()],
+                subtitle: None,
+                detail: Some("id: s1 · master".into()),
+                search_text: "cursor theme".into(),
+                active: false,
+            },
+            BrowserItem {
+                value: "s2".into(),
+                cells: vec!["Add session browser".into(), "2026-12-18 12:00".into()],
+                subtitle: None,
+                detail: Some("id: s2 · main".into()),
+                search_text: "session widget".into(),
+                active: true,
+            },
+        ]
+    }
+
     #[test]
     fn picker_preselects_active_item_and_selects_on_enter() {
         let mut picker = Picker::ready(
@@ -316,7 +723,7 @@ mod tests {
             event,
             WidgetEvent::Select {
                 target: WidgetTarget::Model,
-                item: sample_items()[2].clone(),
+                value: "gemini-2.5-pro".into(),
             }
         );
     }
@@ -351,6 +758,61 @@ mod tests {
         assert_eq!(
             picker.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             WidgetEvent::Cancel
+        );
+    }
+
+    #[test]
+    fn browser_filters_and_toggles_content_search_mode() {
+        let mut browser = Browser::new(
+            WidgetTarget::Session,
+            "Sessions",
+            "No sessions",
+            "No matching content",
+            vec![
+                BrowserColumn::fill("Name"),
+                BrowserColumn::fixed("Created", 16),
+            ],
+            true,
+            sample_browser_items(),
+        );
+        assert_eq!(browser.selected, 1);
+
+        for ch in "cursor".chars() {
+            assert_eq!(
+                browser.handle_key(key(KeyCode::Char(ch))),
+                WidgetEvent::None
+            );
+        }
+        assert_eq!(browser.visible_len(), 1);
+        assert_eq!(
+            browser.selected_item().map(|item| item.value.as_str()),
+            Some("s1")
+        );
+
+        let search_event = browser.handle_key(key(KeyCode::Tab));
+        assert_eq!(browser.mode, BrowserMode::Search);
+        assert_eq!(
+            search_event,
+            WidgetEvent::Search {
+                target: WidgetTarget::Session,
+                query: "cursor".into(),
+            }
+        );
+
+        browser.set_search_results(vec![BrowserItem {
+            value: "s2".into(),
+            cells: vec!["Add session browser".into(), "2026-12-18 12:00".into()],
+            subtitle: Some("user: mention cursor here".into()),
+            detail: None,
+            search_text: String::new(),
+            active: true,
+        }]);
+        assert_eq!(
+            browser.handle_key(key(KeyCode::Enter)),
+            WidgetEvent::Select {
+                target: WidgetTarget::Session,
+                value: "s2".into(),
+            }
         );
     }
 }
