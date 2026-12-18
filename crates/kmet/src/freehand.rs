@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 use crate::{
     client::{Client, OpSender},
     context::{PrefixInputs, StablePrefix, assemble_request, split_editable_and_recent},
+    models_dev::SharedCatalog,
     session_store::{ReplaceReason, SessionMeta, SessionStore, validate_messages},
     settings::{ContextSettings, Settings},
 };
@@ -43,6 +44,8 @@ type Events = mpsc::UnboundedSender<EventMsg>;
 
 #[derive(Clone)]
 struct AgentSettings {
+    base_url: Option<String>,
+    default_context_limit: Option<u32>,
     fallback_system_prompt: String,
     context: ContextSettings,
     max_steps: usize,
@@ -80,14 +83,7 @@ fn provider(id: &str, settings: &Settings) -> Result<Arc<dyn ChatClient>> {
         "gemini" => Arc::new(Gemini::from_key(api_key(settings, "GEMINI_API_KEY", id)?)),
         "openai-compatible" => {
             let url = settings
-                .base_url
-                .clone()
-                .filter(|url| !url.trim().is_empty())
-                .or_else(|| {
-                    env::var("LLM_BASE_URL")
-                        .ok()
-                        .filter(|url| !url.trim().is_empty())
-                })
+                .compatible_base_url()
                 .context("Set KMET__BASE_URL or LLM_BASE_URL for provider openai-compatible.")?;
             let http = reqwest::Client::new();
             let auth = match optional_api_key(settings, "LLM_API_KEY") {
@@ -107,6 +103,7 @@ pub fn start(
     request: &SessionRequest,
     settings: &Settings,
     store: Option<Arc<SessionStore>>,
+    model_catalog: SharedCatalog,
 ) -> Result<Client> {
     let id = request.provider.as_deref().unwrap_or(&settings.provider);
     let model = match request.model.as_deref().map(str::trim) {
@@ -134,6 +131,8 @@ pub fn start(
         .unwrap_or(&settings.system_prompt)
         .to_string();
     let agent = AgentSettings {
+        base_url: settings.compatible_base_url(),
+        default_context_limit,
         fallback_system_prompt,
         context: settings.context.clone(),
         max_steps: request.max_steps_per_turn.unwrap_or(settings.max_steps),
@@ -148,6 +147,7 @@ pub fn start(
         default_context_limit,
         transcript,
         agent,
+        model_catalog,
         events,
         ops,
         store,
@@ -162,6 +162,7 @@ async fn serve_session(
     default_context_limit: Option<u32>,
     transcript: Transcript,
     agent: AgentSettings,
+    model_catalog: SharedCatalog,
     events: Events,
     mut ops: mpsc::Receiver<OpMsg>,
     store: Option<Arc<SessionStore>>,
@@ -237,6 +238,7 @@ async fn serve_session(
                     info: &info,
                     transcript: &transcript,
                     prefix,
+                    model_catalog: Some(&model_catalog),
                     settings: &agent,
                     events: &events,
                     store: session_persisted.then_some(store.as_deref()).flatten(),
@@ -643,6 +645,7 @@ struct TurnContext<'a> {
     info: &'a SessionInfo,
     transcript: &'a Transcript,
     prefix: &'a StablePrefix,
+    model_catalog: Option<&'a SharedCatalog>,
     settings: &'a AgentSettings,
     events: &'a Events,
     store: Option<&'a SessionStore>,
@@ -688,6 +691,7 @@ struct Meter {
     input_tokens: u64,
     cached_tokens: u64,
     output_tokens: u64,
+    estimated_cost_usd: Option<f64>,
 }
 
 impl Default for Meter {
@@ -698,16 +702,34 @@ impl Default for Meter {
             input_tokens: 0,
             cached_tokens: 0,
             output_tokens: 0,
+            estimated_cost_usd: Some(0.0),
         }
     }
 }
 
 impl Meter {
-    fn record_turn(&mut self, usage: Usage, context_limit: Option<u32>) -> Message {
+    fn record_turn(
+        &mut self,
+        usage: Usage,
+        context_limit: Option<u32>,
+        cost: Option<&crate::models_dev::Cost>,
+    ) -> Message {
         self.turn += 1;
         self.input_tokens += u64::from(usage.input_tokens);
         self.cached_tokens += u64::from(usage.cache_read_tokens.unwrap_or_default());
         self.output_tokens += u64::from(usage.output_tokens);
+        if let Some(total) = &mut self.estimated_cost_usd {
+            if let Some(turn_cost) = cost.and_then(|cost| cost.estimate_usd(usage)) {
+                let sum = *total + turn_cost;
+                self.estimated_cost_usd = sum.is_finite().then_some(sum);
+            } else {
+                self.estimated_cost_usd = None;
+            }
+        }
+        let cost = self.estimated_cost_usd.map_or_else(
+            || "unknown".to_string(),
+            |value| format!("${value:.4} estimated"),
+        );
         let mut context = match usage.total() {
             0 => "unknown".to_string(),
             tokens => tokens.to_string(),
@@ -716,7 +738,7 @@ impl Meter {
             let _ = write!(context, " / {limit}");
         }
         Message::system(format!(
-            "[harness] turn {} | context {context} tokens | total in {} (cached {}) out {} | cost unknown | {:.1} min elapsed",
+            "[harness] turn {} | context {context} tokens | total in {} (cached {}) out {} | cost {cost} | {:.1} min elapsed",
             self.turn,
             self.input_tokens,
             self.cached_tokens,
@@ -801,10 +823,27 @@ async fn run_turn(
         info,
         transcript,
         prefix,
+        model_catalog,
         settings,
         events,
         store,
     } = context;
+    let model_info = if let Some(catalog) = model_catalog {
+        crate::models_dev::load_shared(catalog).await.find_model(
+            &info.provider.id,
+            settings.base_url.as_deref(),
+            &info.model.id,
+        )
+    } else {
+        None
+    };
+    let context_limit = info
+        .model
+        .context_limit
+        .filter(|limit| Some(*limit) != settings.default_context_limit)
+        .or_else(|| model_info.as_ref().and_then(|model| model.context_limit))
+        .or(info.model.context_limit);
+    let model_cost = model_info.and_then(|model| model.cost);
     let mut messages = transcript.load()?;
     let user_message = Message::user_text(text);
     messages.push(user_message.clone());
@@ -832,7 +871,7 @@ async fn run_turn(
             .await
             .into_result()?;
         let usage = response.usage;
-        let context = context_window(info.model.context_limit, usage.total());
+        let context = context_window(context_limit, usage.total());
         emit(events, id, Evt::UsageUpdate { usage, context });
         let reply = response.message;
         let text = reply.content.as_text();
@@ -850,7 +889,7 @@ async fn run_turn(
         if !done {
             added.push(Message::user(Content::Parts(results)));
         }
-        added.push(meter.record_turn(usage, info.model.context_limit));
+        added.push(meter.record_turn(usage, context_limit, model_cost.as_ref()));
         save_step(
             transcript,
             *store,
@@ -1089,6 +1128,8 @@ mod tests {
             )
             .build();
         let settings = AgentSettings {
+            base_url: None,
+            default_context_limit: None,
             fallback_system_prompt: "test".into(),
             context,
             max_steps: 4,
@@ -1156,6 +1197,7 @@ mod tests {
             info: &info,
             transcript: &transcript,
             prefix: &prefix,
+            model_catalog: None,
             settings: &settings,
             events: &events,
             store: None,
@@ -1289,6 +1331,7 @@ mod tests {
             info: &info,
             transcript: &transcript,
             prefix: &prefix,
+            model_catalog: None,
             settings: &settings,
             events: &events,
             store: Some(&store),
@@ -1376,6 +1419,17 @@ mod tests {
             pick_context_limit("other", &models, Some(200_000)),
             Some(64_000)
         );
+    }
+
+    #[test]
+    fn meter_accumulates_estimated_cost_in_valid_notes() -> Result<()> {
+        let cost = serde_json::from_str(r#"{"input": 2, "output": 5}"#)?;
+        let mut meter = Meter::default();
+        let usage = Usage::new(1000, 1000);
+        meter.record_turn(usage, Some(128_000), Some(&cost));
+        let note = meter.record_turn(usage, Some(128_000), Some(&cost));
+        assert!(note.content.as_text().contains("cost $0.0140 estimated"));
+        validate_messages(&[note])
     }
 
     #[test]
@@ -1520,6 +1574,7 @@ mod tests {
             info: &info,
             transcript: &transcript,
             prefix: &prefix,
+            model_catalog: None,
             settings: &settings,
             events: &events,
             store: Some(&store),
@@ -1700,6 +1755,7 @@ mod tests {
             info: &info,
             transcript: &transcript,
             prefix: &prefix,
+            model_catalog: None,
             settings: &settings,
             events: &events,
             store: None,

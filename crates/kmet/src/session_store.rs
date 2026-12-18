@@ -491,7 +491,7 @@ fn is_meter_note(text: &str) -> bool {
         return false;
     };
     let valid_context = if let Some((used, limit)) = context.split_once(" / ") {
-        number(used) && number(limit)
+        (used == "unknown" || number(used)) && number(limit)
     } else {
         context == "unknown" || number(context)
     };
@@ -501,9 +501,20 @@ fn is_meter_note(text: &str) -> bool {
     let Some((cached, rest)) = rest.split_once(") out ") else {
         return false;
     };
-    let Some((output, elapsed)) = rest.split_once(" | cost unknown | ") else {
+    let Some((output, elapsed)) = rest.split_once(" | cost ") else {
         return false;
     };
+    let Some((cost, elapsed)) = elapsed.split_once(" | ") else {
+        return false;
+    };
+    let valid_cost = cost == "unknown"
+        || cost
+            .strip_prefix('$')
+            .and_then(|value| value.strip_suffix(" estimated"))
+            .and_then(|value| value.split_once('.'))
+            .is_some_and(|(whole, fraction)| {
+                number(whole) && fraction.len() == 4 && number(fraction)
+            });
     let Some(minutes) = elapsed.strip_suffix(" min elapsed") else {
         return false;
     };
@@ -513,6 +524,7 @@ fn is_meter_note(text: &str) -> bool {
 
     number(turn)
         && valid_context
+        && valid_cost
         && number(input)
         && number(cached)
         && number(output)

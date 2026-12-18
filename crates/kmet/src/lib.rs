@@ -36,6 +36,7 @@ mod freehand;
 mod herdr;
 mod history;
 mod keybindings;
+mod models_dev;
 pub mod session_store;
 mod settings;
 mod ui;
@@ -164,6 +165,7 @@ pub(crate) struct App {
     pub(crate) suggest: SlashSuggest,
     history: PromptHistory,
     available_models: Vec<ModelSpec>,
+    catalog_base_url: Option<String>,
     keybindings: KeyBindings,
 }
 
@@ -219,6 +221,7 @@ impl App {
             suggest: SlashSuggest::default(),
             history: PromptHistory::new(),
             available_models: Vec::new(),
+            catalog_base_url: settings.compatible_base_url(),
             keybindings,
         };
         if let Some(error) = theme_error {
@@ -1015,9 +1018,16 @@ impl App {
         }
     }
 
-    fn apply_widget_update(&mut self, update: WidgetUpdate) {
+    fn apply_widget_update(&mut self, update: WidgetUpdate, catalog: Option<&models_dev::Catalog>) {
         match update {
-            WidgetUpdate::Models(Ok(models)) => {
+            WidgetUpdate::Models(Ok(mut models)) => {
+                let prices = catalog.map_or_else(HashMap::new, |catalog| {
+                    catalog.enrich_models(
+                        &self.provider_id,
+                        self.catalog_base_url.as_deref(),
+                        &mut models,
+                    )
+                });
                 self.available_models = models;
                 let items: Vec<PickerItem> = self
                     .available_models
@@ -1025,7 +1035,7 @@ impl App {
                     .map(|model| PickerItem {
                         value: model.id.clone(),
                         label: model.id.clone(),
-                        detail: model_detail(model),
+                        detail: model_detail(model, prices.get(&model.id).map(String::as_str)),
                         active: model.id == self.model_id,
                     })
                     .collect();
@@ -1739,7 +1749,17 @@ pub async fn run() -> Result<()> {
     } else {
         None
     };
-    let mut client = freehand::start(&request, &settings, store.clone())?;
+    let model_catalog = models_dev::shared_catalog();
+    let catalog_target = Arc::clone(&model_catalog);
+    tokio::spawn(async move {
+        models_dev::load_shared(&catalog_target).await;
+    });
+    let mut client = freehand::start(
+        &request,
+        &settings,
+        store.clone(),
+        Arc::clone(&model_catalog),
+    )?;
     let resume_id = if let Some(raw) = &cli.resume {
         if store.is_none() {
             bail!("--resume needs the session store; remove --no-sessions");
@@ -1775,11 +1795,10 @@ pub async fn run() -> Result<()> {
     let result = run_ui(
         &mut terminal,
         &mut client,
-        project_path,
+        App::new(&project_path, &settings, request).with_store(store),
         &settings,
-        request,
-        store,
         initial_session,
+        model_catalog,
     )
     .await;
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
@@ -1821,17 +1840,14 @@ async fn open_external_editor(
 async fn run_ui(
     terminal: &mut DefaultTerminal,
     client: &mut Client,
-    project_path: PathBuf,
+    mut app: App,
     settings: &Settings,
-    base_request: SessionRequest,
-    store: Option<Arc<SessionStore>>,
     initial_session: Option<LoadedSession>,
+    model_catalog: models_dev::SharedCatalog,
 ) -> Result<()> {
     let history =
         PromptHistory::default_path().map_or_else(PromptHistory::new, PromptHistory::load);
-    let mut app = App::new(&project_path, settings, base_request)
-        .with_store(store)
-        .with_history(history);
+    app = app.with_history(history);
     if let Some(session) = &initial_session {
         app.restore_session(session);
     }
@@ -1855,7 +1871,7 @@ async fn run_ui(
                 Action::None
             }
             Some(update) = widget_rx.recv() => {
-                app.apply_widget_update(update);
+                app.apply_widget_update(update, model_catalog.get());
                 Action::None
             }
             Some(event) = keys.receiver.recv() => match event {
@@ -1892,7 +1908,7 @@ async fn run_ui(
                 ))),
             },
             Action::LoadWidget(load) => {
-                spawn_widget_load(load, client, &widget_tx);
+                spawn_widget_load(load, client, &widget_tx, Arc::clone(&model_catalog));
             }
         }
 
@@ -1921,6 +1937,7 @@ fn spawn_widget_load(
     load: WidgetLoad,
     client: &Client,
     tx: &tokio::sync::mpsc::UnboundedSender<WidgetUpdate>,
+    catalog: models_dev::SharedCatalog,
 ) {
     match load {
         WidgetLoad::Models => {
@@ -1932,12 +1949,11 @@ fn spawn_widget_load(
             };
             let tx = tx.clone();
             tokio::spawn(async move {
-                let result = match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    backend.list_models(),
-                )
-                .await
-                {
+                let (models, _) = tokio::join!(
+                    tokio::time::timeout(Duration::from_secs(10), backend.list_models()),
+                    models_dev::load_shared(&catalog),
+                );
+                let result = match models {
                     Ok(Ok(models)) => Ok(models),
                     Ok(Err(error)) => Err(error.to_string()),
                     Err(_) => Err("Timed out while loading models.".into()),
@@ -2039,8 +2055,11 @@ fn session_search_browser_items(
         .collect()
 }
 
-fn model_detail(model: &ModelSpec) -> Option<String> {
+fn model_detail(model: &ModelSpec, price: Option<&str>) -> Option<String> {
     let mut parts = Vec::new();
+    if let Some(price) = price {
+        parts.push(price.to_string());
+    }
     if let Some(name) = model
         .display_name
         .as_deref()
@@ -3072,19 +3091,22 @@ mod tests {
         assert!(matches!(action, Action::LoadWidget(WidgetLoad::Models)));
         assert!(app.widget.is_some());
 
-        app.apply_widget_update(WidgetUpdate::Models(Ok(vec![
-            ModelSpec {
-                id: "gpt-4.1".into(),
-                context_limit: Some(128_000),
-                ..Default::default()
-            },
-            ModelSpec {
-                id: "claude-sonnet-4".into(),
-                display_name: Some("Claude Sonnet 4".into()),
-                context_limit: Some(200_000),
-                ..Default::default()
-            },
-        ])));
+        app.apply_widget_update(
+            WidgetUpdate::Models(Ok(vec![
+                ModelSpec {
+                    id: "gpt-4.1".into(),
+                    context_limit: Some(128_000),
+                    ..Default::default()
+                },
+                ModelSpec {
+                    id: "claude-sonnet-4".into(),
+                    display_name: Some("Claude Sonnet 4".into()),
+                    context_limit: Some(200_000),
+                    ..Default::default()
+                },
+            ])),
+            None,
+        );
 
         let backend = ratatui::backend::TestBackend::new(90, 20);
         let mut terminal = ratatui::Terminal::new(backend)?;
@@ -3115,6 +3137,36 @@ mod tests {
                 }) if id == "claude-sonnet-4"
             )
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn slash_model_shows_catalog_prices_for_proxy_aliases() -> Result<()> {
+        let mut app = test_app();
+        app.provider_id = "openai-compatible".into();
+        app.catalog_base_url = Some("http://127.0.0.1:8317/v1".into());
+        app.command_model("");
+        let id = "opencodego-fx:deepseek-v4.1-flash";
+        let catalog = serde_json::from_str(
+            r#"{
+            "providers": {"opencode-go": {"models": {"deepseek-v4.1-flash": {
+                "name": "DeepSeek V4.1 Flash", "limit": {"context": 1000000},
+                "cost": {"input": 0.25, "output": 1.5}
+            }}}}
+        }"#,
+        )?;
+        app.apply_widget_update(
+            WidgetUpdate::Models(Ok(vec![ModelSpec {
+                id: id.into(),
+                ..Default::default()
+            }])),
+            Some(&catalog),
+        );
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 20))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains(id));
+        assert!(rendered.contains("$0.25 in / $1.5 out"));
         Ok(())
     }
 

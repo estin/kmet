@@ -239,6 +239,17 @@ pub struct ThemeSettings {
 }
 
 impl Settings {
+    pub(crate) fn compatible_base_url(&self) -> Option<String> {
+        self.base_url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| {
+                std::env::var("LLM_BASE_URL")
+                    .ok()
+                    .filter(|url| !url.trim().is_empty())
+            })
+    }
+
     /// Load settings from defaults, the kmet config file, and `KMET__*` vars.
     pub fn load() -> bonfig::Result<Self> {
         Loader::builder()

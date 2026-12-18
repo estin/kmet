@@ -1,0 +1,549 @@
+//! Cached model metadata from <https://models.dev>.
+
+use std::{
+    collections::HashMap,
+    env, fs,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use ante_protocol_shape::Usage;
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use tempfile::NamedTempFile;
+
+const CATALOG_URL: &str = "https://models.dev/catalog.json?type=all";
+const CACHE_TTL: Duration = Duration::from_hours(3);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(crate) struct Catalog {
+    #[serde(default)]
+    providers: HashMap<String, Provider>,
+}
+
+pub(crate) type SharedCatalog = Arc<tokio::sync::OnceCell<Catalog>>;
+
+pub(crate) fn shared_catalog() -> SharedCatalog {
+    Arc::new(tokio::sync::OnceCell::new())
+}
+
+pub(crate) async fn load_shared(catalog: &SharedCatalog) -> &Catalog {
+    catalog
+        .get_or_init(|| async {
+            match CatalogClient::new() {
+                Ok(client) => client.load().await.unwrap_or_default(),
+                Err(_) => Catalog::default(),
+            }
+        })
+        .await
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Provider {
+    #[serde(default)]
+    api: Option<String>,
+    #[serde(default)]
+    models: HashMap<String, Model>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Model {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    canonical_model_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    limit: Option<Limit>,
+    #[serde(default)]
+    cost: Option<Cost>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct Limit {
+    #[serde(default)]
+    context: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Cost {
+    #[serde(flatten)]
+    base: Rates,
+    #[serde(default)]
+    tiers: Vec<CostTier>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Rates {
+    input: Option<f64>,
+    output: Option<f64>,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct CostTier {
+    tier: TierCondition,
+    #[serde(flatten)]
+    rates: Rates,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct TierCondition {
+    #[serde(rename = "type")]
+    kind: String,
+    size: Option<u32>,
+}
+
+impl Cost {
+    /// Estimate USD from catalog prices, which are per million tokens.
+    pub(crate) fn estimate_usd(&self, usage: Usage) -> Option<f64> {
+        if usage.total() == 0 {
+            return None;
+        }
+        let rates = self
+            .tiers
+            .iter()
+            .filter_map(|tier| {
+                let size = tier.tier.size?;
+                (tier.tier.kind == "context" && usage.input_tokens > size)
+                    .then_some((size, &tier.rates))
+            })
+            .max_by_key(|(size, _)| *size)
+            .map_or(&self.base, |(_, rates)| rates);
+        let input_rate = valid_rate(rates.input)?;
+        let output_rate = valid_rate(rates.output)?;
+        let input = usage.input_tokens;
+        let cached_read = usage.cache_read_tokens.unwrap_or_default().min(input);
+        let cached_write = usage
+            .cache_write_tokens
+            .unwrap_or_default()
+            .min(input.saturating_sub(cached_read));
+        let uncached = input.saturating_sub(cached_read + cached_write);
+        let read_rate = valid_rate(rates.cache_read).unwrap_or(input_rate);
+        let write_rate = valid_rate(rates.cache_write).unwrap_or(input_rate);
+        let usd = (f64::from(uncached) * input_rate
+            + f64::from(cached_read) * read_rate
+            + f64::from(cached_write) * write_rate
+            + f64::from(usage.output_tokens) * output_rate)
+            / 1_000_000.0;
+        usd.is_finite().then_some(usd)
+    }
+
+    pub(crate) fn display(&self) -> Option<String> {
+        let input = valid_rate(self.base.input)?;
+        let output = valid_rate(self.base.output)?;
+        Some(format!("${input} in / ${output} out per 1M tokens"))
+    }
+}
+
+fn valid_rate(rate: Option<f64>) -> Option<f64> {
+    rate.filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ModelInfo {
+    pub(crate) name: Option<String>,
+    pub(crate) context_limit: Option<u32>,
+    pub(crate) cost: Option<Cost>,
+}
+
+impl Catalog {
+    pub(crate) fn find_model(
+        &self,
+        provider_id: &str,
+        base_url: Option<&str>,
+        model_id: &str,
+    ) -> Option<ModelInfo> {
+        let (provider, model_id) = if let Some(provider) = self.provider(provider_id, base_url) {
+            (provider, model_id)
+        } else if provider_id == "openai-compatible" {
+            let (prefix, id) = model_id.split_once(':')?;
+            let upstream = match prefix {
+                "opencodego" | "opencodego-fx" => "opencode-go",
+                "ms" => "alibaba",
+                "tr" => "tokenrouter",
+                other => other,
+            };
+            (self.providers.get(upstream)?, id)
+        } else {
+            return None;
+        };
+        let model = provider.models.get(model_id).or_else(|| {
+            let mut matches = provider.models.values().filter(|model| {
+                model.id.as_deref() == Some(model_id)
+                    || model.canonical_model_id.as_deref() == Some(model_id)
+            });
+            let model = matches.next()?;
+            matches.next().is_none().then_some(model)
+        })?;
+        Some(model.info())
+    }
+
+    fn provider(&self, provider_id: &str, base_url: Option<&str>) -> Option<&Provider> {
+        let normalized = match provider_id {
+            "gemini" => "google",
+            other => other,
+        };
+        if provider_id != "openai-compatible" {
+            return self.providers.get(normalized);
+        }
+        let base_url = base_url?.trim_end_matches('/');
+        let mut matches = self.providers.values().filter(|provider| {
+            provider
+                .api
+                .as_deref()
+                .is_some_and(|api| api.trim_end_matches('/') == base_url)
+        });
+        let provider = matches.next()?;
+        matches.next().is_none().then_some(provider)
+    }
+
+    pub(crate) fn enrich_models(
+        &self,
+        provider_id: &str,
+        base_url: Option<&str>,
+        models: &mut [ante_protocol_shape::ModelSpec],
+    ) -> HashMap<String, String> {
+        let mut details = HashMap::new();
+        for model in models {
+            let Some(info) = self.find_model(provider_id, base_url, &model.id) else {
+                continue;
+            };
+            model.context_limit = model
+                .context_limit
+                .filter(|limit| *limit > 0)
+                .or(info.context_limit);
+            model.display_name = model.display_name.take().or(info.name);
+            if let Some(price) = info.cost.and_then(|cost| cost.display()) {
+                details.insert(model.id.clone(), price);
+            }
+        }
+        details
+    }
+}
+
+impl Model {
+    fn info(&self) -> ModelInfo {
+        ModelInfo {
+            name: self.name.clone(),
+            context_limit: self
+                .limit
+                .as_ref()
+                .and_then(|limit| limit.context)
+                .and_then(|limit| u32::try_from(limit).ok())
+                .filter(|limit| *limit > 0),
+            cost: self.cost.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogClient {
+    cache_path: PathBuf,
+    endpoint: String,
+    http: reqwest::Client,
+}
+
+impl CatalogClient {
+    pub(crate) fn new() -> Result<Self> {
+        let cache_dir = env::var_os("XDG_CACHE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("HOME")
+                    .filter(|value| !value.is_empty())
+                    .map(|home| PathBuf::from(home).join(".cache"))
+            })
+            .context("Set HOME or XDG_CACHE_HOME to cache models.dev data")?;
+        Self::with_paths(
+            cache_dir.join("kmet/models.dev/catalog.json"),
+            CATALOG_URL.to_string(),
+        )
+    }
+
+    fn with_paths(cache_path: PathBuf, endpoint: String) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent(concat!("kmet/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("Build models.dev HTTP client")?;
+        Ok(Self {
+            cache_path,
+            endpoint,
+            http,
+        })
+    }
+
+    pub(crate) async fn load(&self) -> Result<Catalog> {
+        self.load_with_cache_ttl(CACHE_TTL).await
+    }
+
+    async fn load_with_cache_ttl(&self, cache_ttl: Duration) -> Result<Catalog> {
+        let cached = self.read_cache();
+        let stale = match cached {
+            Some((catalog, modified)) if is_fresh(modified, cache_ttl) => return Ok(catalog),
+            Some((catalog, _)) => Some(catalog),
+            None => None,
+        };
+
+        let downloaded = async {
+            let response = self
+                .http
+                .get(&self.endpoint)
+                .send()
+                .await
+                .context("Request models.dev catalog")?
+                .error_for_status()
+                .context("models.dev catalog returned an error status")?;
+            let bytes = response
+                .bytes()
+                .await
+                .context("Read models.dev catalog response")?;
+            let catalog: Catalog =
+                serde_json::from_slice(&bytes).context("Parse models.dev catalog response")?;
+            ensure!(!catalog.providers.is_empty(), "models.dev catalog is empty");
+            let _ = self.write_cache(&bytes);
+            Ok::<_, anyhow::Error>(catalog)
+        }
+        .await;
+
+        match downloaded {
+            Ok(catalog) => Ok(catalog),
+            Err(error) => stale.ok_or(error),
+        }
+    }
+
+    fn read_cache(&self) -> Option<(Catalog, SystemTime)> {
+        let metadata = fs::metadata(&self.cache_path).ok()?;
+        let modified = metadata.modified().ok()?;
+        let bytes = fs::read(&self.cache_path).ok()?;
+        let catalog: Catalog = serde_json::from_slice(&bytes).ok()?;
+        (!catalog.providers.is_empty()).then_some((catalog, modified))
+    }
+
+    fn write_cache(&self, bytes: &[u8]) -> Result<()> {
+        let parent = self
+            .cache_path
+            .parent()
+            .context("Catalog cache has no parent")?;
+        fs::create_dir_all(parent).context("Create models.dev cache directory")?;
+        let mut temp = NamedTempFile::new_in(parent).context("Create temporary catalog cache")?;
+        std::io::Write::write_all(&mut temp, bytes).context("Write temporary catalog cache")?;
+        temp.persist(&self.cache_path)
+            .map_err(|error| error.error)
+            .context("Replace models.dev cache")?;
+        Ok(())
+    }
+}
+
+fn is_fresh(modified: SystemTime, cache_ttl: Duration) -> bool {
+    modified.elapsed().is_ok_and(|age| age <= cache_ttl)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    const CATALOG: &str = r#"{
+        "providers": {
+            "openai": {
+                "api": "https://api.openai.com/v1",
+                "models": {
+                    "gpt-test": {
+                        "id": "gpt-test",
+                        "name": "Test GPT",
+                        "limit": {"context": 128000},
+                        "cost": {"input": 1.0, "output": 2.0, "cache_read": 0.2}
+                    }
+                }
+            },
+            "openrouter": {
+                "api": "https://openrouter.ai/api/v1",
+                "models": {
+                    "vendor/gpt-test": {
+                        "id": "vendor/gpt-test",
+                        "canonical_model_id": "vendor/gpt-test",
+                        "name": "Hosted GPT",
+                        "limit": {"context": 64000},
+                        "cost": {"input": 0.5, "output": 1.5}
+                    }
+                }
+            },
+            "google": {
+                "models": {
+                    "gemini-test": {
+                        "id": "gemini-test",
+                        "name": "Gemini Test",
+                        "limit": {"context": 100000},
+                        "cost": {"input": 0.1, "output": 0.3}
+                    }
+                }
+            }
+        },
+        "models": {}
+    }"#;
+
+    #[test]
+    fn finds_model_by_provider_and_compatible_base_url() -> Result<()> {
+        let catalog: Catalog = serde_json::from_str(CATALOG)?;
+        let native = catalog
+            .find_model("openai", None, "gpt-test")
+            .context("OpenAI model")?;
+        assert_eq!(native.name.as_deref(), Some("Test GPT"));
+        assert_eq!(native.context_limit, Some(128_000));
+
+        let compatible = catalog
+            .find_model(
+                "openai-compatible",
+                Some("https://openrouter.ai/api/v1"),
+                "vendor/gpt-test",
+            )
+            .context("OpenRouter model")?;
+        assert_eq!(compatible.name.as_deref(), Some("Hosted GPT"));
+        assert_eq!(compatible.context_limit, Some(64_000));
+
+        let gemini = catalog
+            .find_model("gemini", None, "gemini-test")
+            .context("Gemini model")?;
+        assert_eq!(gemini.context_limit, Some(100_000));
+        Ok(())
+    }
+
+    #[test]
+    fn estimates_cost_with_cache_rates_and_displays_rates() -> Result<()> {
+        let catalog: Catalog = serde_json::from_str(CATALOG)?;
+        let cost = catalog
+            .find_model("openai", None, "gpt-test")
+            .and_then(|info| info.cost)
+            .context("OpenAI pricing")?;
+        let usage = Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_read_tokens: Some(100_000),
+            cache_write_tokens: Some(50_000),
+        };
+        assert_eq!(cost.estimate_usd(usage), Some(2.92));
+        assert_eq!(
+            cost.display().as_deref(),
+            Some("$1 in / $2 out per 1M tokens")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn uses_long_context_rates_only_above_the_threshold() -> Result<()> {
+        let cost: Cost = serde_json::from_str(
+            r#"{
+            "input": 1, "output": 2,
+            "tiers": [{"input": 4, "output": 8, "tier": {"type": "context", "size": 500000}}]
+        }"#,
+        )?;
+        assert_eq!(cost.estimate_usd(Usage::new(500_000, 1_000_000)), Some(2.5));
+        assert_eq!(
+            cost.estimate_usd(Usage::new(1_000_000, 1_000_000)),
+            Some(12.0)
+        );
+        assert_eq!(cost.estimate_usd(Usage::default()), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn downloads_and_replaces_a_stale_cache() -> Result<()> {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = format!("http://{}/catalog", listener.local_addr()?);
+        listener.set_nonblocking(true)?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            let start = std::time::Instant::now();
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && start.elapsed() < REQUEST_TIMEOUT =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+            let mut reader = std::io::BufReader::new(&stream);
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                reader.read_exact(&mut byte)?;
+                request.push(byte[0]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CATALOG}",
+                CATALOG.len()
+            )?;
+            Ok(())
+        });
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("catalog.json");
+        fs::write(&path, r#"{"providers":{"old":{}}}"#)?;
+        let client = CatalogClient::with_paths(path.clone(), endpoint)?;
+        let catalog = client.load_with_cache_ttl(Duration::ZERO).await?;
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("catalog test server panicked"))??;
+        assert!(catalog.find_model("openai", None, "gpt-test").is_some());
+        assert_eq!(fs::read_to_string(path)?, CATALOG);
+        assert!(
+            client
+                .load()
+                .await?
+                .find_model("openai", None, "gpt-test")
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cache_ttl_expires_after_three_hours() {
+        assert!(is_fresh(
+            SystemTime::now() - Duration::from_secs(3 * 60 * 60 - 1),
+            CACHE_TTL
+        ));
+        assert!(!is_fresh(
+            SystemTime::now() - Duration::from_secs(3 * 60 * 60 + 1),
+            CACHE_TTL
+        ));
+    }
+
+    #[tokio::test]
+    async fn fresh_cache_avoids_network_request() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("catalog.json");
+        fs::write(&path, CATALOG)?;
+        let client = CatalogClient::with_paths(path, "http://127.0.0.1:1/catalog".into())?;
+        let catalog = client.load().await?;
+        assert!(catalog.find_model("openai", None, "gpt-test").is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_cache_is_used_when_refresh_fails() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("catalog.json");
+        fs::write(&path, CATALOG)?;
+        let client = CatalogClient::with_paths(path, "http://127.0.0.1:1/catalog".into())?;
+        let catalog = client.load_with_cache_ttl(Duration::ZERO).await?;
+        assert!(catalog.find_model("openai", None, "gpt-test").is_some());
+        Ok(())
+    }
+}

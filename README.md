@@ -55,6 +55,18 @@ provider's `list_models` endpoint for the model's context limit when available. 
 shown before input and user messages, defaulting to `❯`. It uses the active
 theme accent color.
 
+Kmet uses [models.dev](https://models.dev/) to fill in model names and context
+limits and to show standard input and output prices in `/model`. It uses
+reported token counts and catalog prices to estimate cost in `[harness]` notes.
+For a proxy model such as `opencodego-fx:deepseek-v4.1-flash`, Kmet looks up
+prices from the named upstream provider. The proxy can charge a different rate.
+If Kmet cannot match a model to its provider, it leaves cost unknown.
+
+Kmet caches the catalog for three hours in
+`$XDG_CACHE_HOME/kmet/models.dev/catalog.json` or
+`~/.cache/kmet/models.dev/catalog.json`. If a refresh fails, Kmet uses the last
+valid copy. The catalog request does not send API keys or conversation data.
+
 When Kmet runs inside a Herdr pane (`HERDR_ENV=1`), it reports idle and
 working state to Herdr and releases the pane on exit. This is enabled by
 default; set `herdr = false` in the config or `KMET__HERDR=false` to disable it.
