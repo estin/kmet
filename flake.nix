@@ -109,8 +109,12 @@
           default = pkgs.mkShell {
             packages = [
               rustToolchain
+              pkgs.cargo-edit
               pkgs.cargo-nextest
               pkgs.git
+              pkgs.git-cliff
+              pkgs.gnused
+              pkgs.jq
               pkgs.just
             ]
             ++ muslTools;

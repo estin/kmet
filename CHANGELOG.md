@@ -1,0 +1,59 @@
+# Changelog
+
+All notable changes to Kmet are documented here.
+
+## v0.1.0 (2026-12-19)
+
+### Features
+
+- Add Kmet terminal interface mockup
+- Implement freehand agent
+- Refine terminal UI and editor support
+- Refine terminal UI and freehand agent
+- Use plain secondary style for status line
+- Streamline collapsed tool output and drop status footer
+- Add optional Herdr state reporting
+- Add persistent session store and resume flow
+- Update context usage from response tokens
+- Add /model command and interactive picker widget
+- Add blinking action indicator above composer
+- Use theme cursor color for prompt cursor
+- Add /session browser command with generalized full-pane widget
+- Add /rename, context stable prefix, and Helix-style keybindings
+- Add /copy, slash command autosuggest, and read-only /help popup
+- Add user prompt history with reset draft recall
+- Add lazy context prefix summary and bar cursor at end of prompt
+- Add collapsible inline indicator for model context edits
+- Add mouse scroll, 120 default max_steps, and per-tool collapse
+- Add model-facing usage meter notes
+- Add cached models.dev catalog pricing
+- Add skill loading and slash commands
+- Restore tree-style Bash tool output preview
+- Steer queued prompts after tool calls
+- Add LLM request retries with sane defaults
+- Add effort picker controls and session error history
+- Format session times and add hover details
+- Improve prompt editing and live output UI
+- Scroll multiline prompt with wrapped rows
+- Refine session list ages, columns, and hover footer
+- Render Markdown in assistant output
+- Archive sessions from the session list with confirmation
+- Add non-interactive one-shot mode
+
+### Bug Fixes
+
+- Flake setup
+
+### Documentation
+
+- Document Kmet motivation and link FreeHand and Ante in README
+
+### Build and CI
+
+- Honor rust-toolchain.toml in flake.nix and trim dev shell packages
+- Add kmet package output to flake.nix
+- Configure static optimized builds and CI artifact
+
+### Maintenance
+
+- Remove misc directory

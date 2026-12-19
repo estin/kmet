@@ -2020,6 +2020,7 @@ Options:
   --resume <id>                Resume a saved session
   --continue                   Resume the latest session for this directory
   --no-sessions                Disable session persistence
+  -V, --version                Show the version
   -h, --help                   Show this help
 ";
 
@@ -2032,6 +2033,7 @@ struct Cli {
     print: bool,
     prompt: Option<String>,
     output_format: OutputFormat,
+    version: bool,
     help: bool,
 }
 
@@ -2073,6 +2075,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
                 cli.output_format = OutputFormat::parse(&value)?;
             }
             "-h" | "--help" => cli.help = true,
+            "-V" | "--version" => cli.version = true,
             "--" => positional_only = true,
             other if other.starts_with('-') && other != "-" => {
                 bail!("Unknown argument: {other}");
@@ -2248,6 +2251,12 @@ fn session_request(
 #[allow(clippy::too_many_lines)]
 pub async fn run() -> Result<()> {
     let cli = parse_cli(std::env::args().skip(1))?;
+    if cli.version {
+        let mut stdout = std::io::stdout();
+        writeln!(stdout, "kmet {}", env!("CARGO_PKG_VERSION"))?;
+        stdout.flush()?;
+        return Ok(());
+    }
     if cli.help {
         let mut stdout = std::io::stdout();
         stdout.write_all(HELP.as_bytes())?;
@@ -2865,6 +2874,7 @@ mod tests {
         assert!(!cli.print);
         assert_eq!(cli.prompt, None);
         assert_eq!(cli.output_format, OutputFormat::Text);
+        assert!(!cli.version);
         assert!(!cli.help);
         assert!(parse_cli(["--continue".to_string(), "--resume".to_string()]).is_err());
         Ok(())
@@ -2904,6 +2914,8 @@ mod tests {
 
         let cli = parse_cli(["--help"].map(str::to_string))?;
         assert!(cli.help);
+        let cli = parse_cli(["--version"].map(str::to_string))?;
+        assert!(cli.version);
         let cli = parse_cli(["positional prompt"].map(str::to_string))?;
         assert_eq!(cli.prompt.as_deref(), Some("positional prompt"));
         assert!(!cli.print);
@@ -2922,6 +2934,7 @@ mod tests {
         assert_eq!(combine_prompt(None, "  "), "");
         assert!(HELP.contains("-p, --print"));
         assert!(HELP.contains("--output-format"));
+        assert!(HELP.contains("--version"));
         Ok(())
     }
 
