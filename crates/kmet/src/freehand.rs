@@ -17,11 +17,15 @@ use ante_llm::{
     anthropic::Anthropic,
     auth::{AuthedClient, Placement},
     client::{ChatClient, Client as Transport},
+    error::LlmError,
     gemini::Gemini,
     openai::OpenAi,
     openai_compatible::OpenAiCompatible,
     streaming,
-    types::{Content, ContentPart, Message, Role, StreamEvent, ToolResult, ToolUse, Usage},
+    types::{
+        ChatRequest, ChatResponse, Content, ContentPart, Message, Role, StreamEvent, ToolResult,
+        ToolUse, Usage,
+    },
 };
 use ante_protocol_shape::{
     ContextWindow, EventMsg, Evt, Id, Op, OpMsg, SessionInfo, SessionRequest, SessionUpdate,
@@ -38,7 +42,7 @@ use crate::{
     context::{PrefixInputs, StablePrefix, assemble_request, split_editable_and_recent},
     models_dev::SharedCatalog,
     session_store::{ReplaceReason, SessionMeta, SessionStore, validate_messages},
-    settings::{ContextSettings, Settings},
+    settings::{ContextSettings, RetrySettings, Settings},
     skills::SkillCatalog,
 };
 
@@ -54,6 +58,7 @@ struct AgentSettings {
     bash_timeout: Duration,
     bash_output_bytes: usize,
     skills: Arc<SkillCatalog>,
+    retry: RetrySettings,
 }
 
 fn emit(events: &Events, id: Id, event: Evt) {
@@ -143,6 +148,7 @@ pub fn start(
         bash_timeout: Duration::from_secs(settings.bash_timeout_secs),
         bash_output_bytes: settings.bash_output_bytes,
         skills,
+        retry: settings.retry.clone(),
     };
     let (sender, ops) = mpsc::channel::<OpMsg>(16);
     let (events, receiver) = mpsc::unbounded_channel();
@@ -886,6 +892,57 @@ fn drain_pending(pending: &Arc<Mutex<VecDeque<(Id, String)>>>) -> Vec<(Id, Strin
     queue.drain(..).collect()
 }
 
+async fn stream_chat_with_retry(
+    client: &dyn ChatClient,
+    request: &ChatRequest,
+    retry: &RetrySettings,
+    events: &Events,
+    id: Id,
+) -> std::result::Result<ChatResponse, LlmError> {
+    let max_retries = if retry.enabled { retry.max_retries } else { 0 };
+    let mut attempt = 1u32;
+    loop {
+        let result = async {
+            let stream = client.stream_chat(request.clone()).await?;
+            streaming::collect(stream, |event| match event {
+                StreamEvent::TextDelta(text) => emit(events, id, Evt::MessageDelta(text.clone())),
+                StreamEvent::ThinkingDelta { thinking, .. } if !thinking.is_empty() => {
+                    emit(events, id, Evt::ThinkingDelta(thinking.clone()));
+                }
+                StreamEvent::ContentPart(ContentPart::Thinking { text, .. })
+                    if !text.is_empty() =>
+                {
+                    emit(events, id, Evt::ThinkingDelta(text.clone()));
+                }
+                _ => {}
+            })
+            .await
+            .into_result()
+        }
+        .await;
+        match result {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                let Some(delay) = error
+                    .retry_delay(attempt)
+                    .filter(|_| attempt <= max_retries)
+                else {
+                    return Err(error);
+                };
+                emit(
+                    events,
+                    id,
+                    Evt::Info(
+                        format!("Retrying LLM request in {}s: {error}", delay.as_secs()).into(),
+                    ),
+                );
+                tokio::time::sleep(delay).await;
+                attempt = attempt.saturating_add(1);
+            }
+        }
+    }
+}
+
 async fn run_turn(
     context: &TurnContext<'_>,
     meter: &mut Meter,
@@ -931,20 +988,7 @@ async fn run_turn(
             split_editable_and_recent(&messages, settings.context.recent_messages);
         let request = assemble_request(prefix, &info.model, editable, recent);
         let response =
-            streaming::collect(client.stream_chat(request).await?, |event| match event {
-                StreamEvent::TextDelta(text) => emit(events, id, Evt::MessageDelta(text.clone())),
-                StreamEvent::ThinkingDelta { thinking, .. } if !thinking.is_empty() => {
-                    emit(events, id, Evt::ThinkingDelta(thinking.clone()));
-                }
-                StreamEvent::ContentPart(ContentPart::Thinking { text, .. })
-                    if !text.is_empty() =>
-                {
-                    emit(events, id, Evt::ThinkingDelta(text.clone()));
-                }
-                _ => {}
-            })
-            .await
-            .into_result()?;
+            stream_chat_with_retry(*client, &request, &settings.retry, events, id).await?;
         let usage = response.usage;
         let context = context_window(context_limit, usage.total());
         emit(events, id, Evt::UsageUpdate { usage, context });
@@ -1192,7 +1236,7 @@ mod tests {
         Arc::new(Mutex::new(VecDeque::new()))
     }
     use ante_llm::{
-        error::LlmError,
+        error::{LlmError, LlmErrorKind},
         types::{ChatRequest, ChatResponseStream},
     };
     use anyhow::bail;
@@ -1224,6 +1268,7 @@ mod tests {
             bash_timeout: Duration::from_secs(30),
             bash_output_bytes: 32 * 1024,
             skills: Arc::new(SkillCatalog::default()),
+            retry: RetrySettings::default(),
         };
         let prefix = StablePrefix::build(&PrefixInputs {
             cwd: Path::new("."),
@@ -2098,6 +2143,175 @@ mod tests {
         );
         assert!(disabled_prefix.is_some());
         assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    struct RetryModel {
+        attempts: Mutex<u32>,
+        failures: u32,
+        kind: LlmErrorKind,
+        mid_stream: bool,
+    }
+
+    impl RetryModel {
+        fn new(failures: u32, kind: LlmErrorKind, mid_stream: bool) -> Self {
+            Self {
+                attempts: Mutex::new(0),
+                failures,
+                kind,
+                mid_stream,
+            }
+        }
+
+        fn attempts(&self) -> u32 {
+            *self
+                .attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatClient for RetryModel {
+        async fn stream_chat(&self, _: ChatRequest) -> Result<ChatResponseStream, LlmError> {
+            let attempt = {
+                let mut attempts = self
+                    .attempts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *attempts += 1;
+                *attempts
+            };
+            if attempt <= self.failures {
+                if self.mid_stream {
+                    return Ok(Box::pin(futures_util::stream::iter([
+                        Ok(StreamEvent::TextDelta("partial".into())),
+                        Err(LlmError::unexpected_eof("stream cut")),
+                    ])));
+                }
+                return Err(LlmError::message(self.kind, "temporary provider failure"));
+            }
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(StreamEvent::TextDelta("done".into())),
+                Ok(StreamEvent::MessageStop {
+                    usage: Usage::default(),
+                    stop_reason: None,
+                }),
+            ])))
+        }
+    }
+
+    async fn run_with_retry_model(
+        client: &RetryModel,
+        edit: impl FnOnce(&mut AgentSettings),
+    ) -> Result<(Result<usize>, Vec<EventMsg>)> {
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let info = SessionInfo::default();
+        let (mut settings, prefix) = test_agent_settings(&transcript, 0)?;
+        edit(&mut settings);
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let context = TurnContext {
+            client,
+            info: &info,
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: None,
+        };
+        let pending = empty_pending();
+        let result = run_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &pending,
+        )
+        .await;
+        drop(events);
+        let mut emitted = Vec::new();
+        while let Some(msg) = rx.recv().await {
+            emitted.push(msg);
+        }
+        Ok((result, emitted))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_transient_model_request_with_wait_notice() -> Result<()> {
+        let client = RetryModel::new(1, LlmErrorKind::RateLimited, false);
+        let (result, emitted) = run_with_retry_model(&client, |_| {}).await?;
+        assert!(result.is_ok());
+        assert_eq!(client.attempts(), 2);
+        assert!(emitted.iter().any(|msg| matches!(
+            &msg.event,
+            Evt::AgentMessage(text) if text == "done"
+        )));
+        assert!(emitted.iter().any(|msg| matches!(
+            &msg.event,
+            Evt::Info(text) if text.headline.starts_with("Retrying LLM request in 1s:")
+        )));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn does_not_retry_terminal_model_errors() -> Result<()> {
+        let client = RetryModel::new(10, LlmErrorKind::Auth, false);
+        let (result, emitted) = run_with_retry_model(&client, |_| {}).await?;
+        assert!(result.is_err());
+        assert_eq!(client.attempts(), 1);
+        assert!(!emitted.iter().any(
+            |msg| matches!(&msg.event, Evt::Info(text) if text.headline.starts_with("Retrying"))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stops_after_max_retries() -> Result<()> {
+        let client = RetryModel::new(10, LlmErrorKind::ServerError, false);
+        let (result, emitted) = run_with_retry_model(&client, |settings| {
+            settings.retry.max_retries = 2;
+        })
+        .await?;
+        assert!(result.is_err());
+        assert_eq!(client.attempts(), 3);
+        assert_eq!(
+            emitted
+                .iter()
+                .filter(|msg| matches!(&msg.event, Evt::Info(text) if text.headline.starts_with("Retrying")))
+                .count(),
+            2
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_retries_fail_immediately() -> Result<()> {
+        let client = RetryModel::new(1, LlmErrorKind::RateLimited, false);
+        let (result, _) = run_with_retry_model(&client, |settings| {
+            settings.retry.enabled = false;
+        })
+        .await?;
+        assert!(result.is_err());
+        assert_eq!(client.attempts(), 1);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_broken_stream() -> Result<()> {
+        let client = RetryModel::new(1, LlmErrorKind::UnexpectedEof, true);
+        let (result, emitted) = run_with_retry_model(&client, |_| {}).await?;
+        assert!(result.is_ok());
+        assert_eq!(client.attempts(), 2);
+        assert!(emitted.iter().any(|msg| matches!(
+            &msg.event,
+            Evt::AgentMessage(text) if text == "done"
+        )));
+        assert!(emitted.iter().any(|msg| matches!(
+            &msg.event,
+            Evt::MessageDelta(text) if text == "partial"
+        )));
         Ok(())
     }
 }

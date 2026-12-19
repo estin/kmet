@@ -52,8 +52,8 @@ provider environment variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 
 Other settings include `effort`, `max_steps`, `context_limit`,
 `prompt_symbol`, `ascii_symbols`, `herdr`, `bash_timeout_secs`,
-`bash_output_bytes`, `transcript_limit_bytes`, `system_prompt`, and
-`skills`.
+`bash_output_bytes`, `transcript_limit_bytes`, `system_prompt`, `skills`,
+and `retry`.
 `context_limit` sets the fallback model context window used for the status
 line percentage, defaulting to `200000`. At startup Kmet also asks the current
 provider's `list_models` endpoint for the model's context limit when available. `prompt_symbol` sets the prompt
@@ -168,6 +168,23 @@ only when you invoke the skill.
 Built-in commands win when a skill has the same name. For example, `/model`
 stays the built-in command when a skill is also named `model`, and
 `/skill model` still invokes that skill.
+
+## Retries
+
+Kmet retries transient LLM provider failures such as rate limits, overload,
+server errors, timeouts, and broken streams. A retry waits for the provider's
+`Retry-After` value when it is present, or uses exponential backoff from 1
+second up to 60 seconds. Terminal failures such as bad credentials or invalid
+requests are not retried.
+
+```toml
+[retry]
+enabled = true
+max_retries = 3
+```
+
+`max_retries` counts retries after the first request attempt. Set
+`enabled = false` to fail on the first error.
 
 ## Sessions
 

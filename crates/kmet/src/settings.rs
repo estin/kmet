@@ -83,6 +83,9 @@ pub struct Settings {
     /// Skill discovery roots and enable switch.
     #[builder(default)]
     pub skills: SkillsSettings,
+    /// Retry policy for LLM provider requests.
+    #[builder(default)]
+    pub retry: RetrySettings,
 }
 
 /// One keybinding target in `[keys]`: a single command string or a command sequence.
@@ -202,6 +205,19 @@ pub struct ToolDefinitionSettings {
     /// JSON Schema for tool arguments, serialized as a JSON string.
     #[builder(default = "{\"type\":\"object\"}")]
     pub input_schema: String,
+}
+
+/// Retry policy for LLM provider requests.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct RetrySettings {
+    /// Retry transient model request failures.
+    #[builder(default = true)]
+    pub enabled: bool,
+    /// Maximum retries after the first model request attempt.
+    #[builder(default = 3)]
+    pub max_retries: u32,
 }
 
 /// Skill discovery settings.
@@ -504,6 +520,23 @@ model = "m"
         let settings =
             Settings::from_toml("model = \"m\"\n[skills]\npaths = [\"./local-skills\"]")?;
         assert_eq!(settings.skills.paths, vec![PathBuf::from("./local-skills")]);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_defaults_and_toml_overrides() -> bonfig::Result<()> {
+        let defaults = Settings::default();
+        assert!(defaults.retry.enabled);
+        assert_eq!(defaults.retry.max_retries, 3);
+
+        let disabled = Settings::from_toml("model = \"m\"\n[retry]\nenabled = false")?;
+        assert!(!disabled.retry.enabled);
+        assert_eq!(disabled.retry.max_retries, 3);
+
+        let custom =
+            Settings::from_toml("model = \"m\"\n[retry]\nenabled = true\nmax_retries = 5")?;
+        assert!(custom.retry.enabled);
+        assert_eq!(custom.retry.max_retries, 5);
         Ok(())
     }
 
