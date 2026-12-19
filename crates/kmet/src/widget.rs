@@ -123,6 +123,10 @@ pub(crate) enum WidgetEvent {
         value: String,
         effort: Option<Effort>,
     },
+    Archive {
+        target: WidgetTarget,
+        value: String,
+    },
     Search {
         target: WidgetTarget,
         query: String,
@@ -706,6 +710,21 @@ impl Browser {
         }
 
         if !matches!(self.state, BrowserState::Ready) {
+            return WidgetEvent::None;
+        }
+
+        let session_archive = self.target == WidgetTarget::Session
+            && ((key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a'))
+                || (key.code == KeyCode::Delete
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT)));
+        if session_archive {
+            if let Some(item) = self.selected_item() {
+                return WidgetEvent::Archive {
+                    target: self.target,
+                    value: item.value.clone(),
+                };
+            }
             return WidgetEvent::None;
         }
 

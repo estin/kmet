@@ -74,6 +74,9 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     if let Some(InteractiveWidget::Popup(popup)) = app.widget.as_mut() {
         components::popup::draw(frame, frame.area(), popup, styles);
     }
+    if let Some(confirm) = app.archive_confirm.as_ref() {
+        components::confirm::draw(frame, frame.area(), &confirm.question, styles);
+    }
 }
 
 fn draw_conversation(

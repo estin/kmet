@@ -177,6 +177,7 @@ pub struct LoadedSession {
 /// Disk-backed session store.
 pub struct SessionStore {
     root: PathBuf,
+    archive_dir: PathBuf,
     max_sessions: Option<usize>,
     transcript_limit_bytes: u64,
 }
@@ -195,8 +196,10 @@ impl SessionStore {
         );
         let root = resolve_root(dir.as_deref())?;
         create_dir_private(&root)?;
+        let archive_dir = root.join("archive");
         Ok(Self {
             root,
+            archive_dir,
             max_sessions,
             transcript_limit_bytes,
         })
@@ -205,6 +208,11 @@ impl SessionStore {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    #[must_use]
+    pub fn archive_dir(&self) -> &Path {
+        &self.archive_dir
     }
 
     /// Create a new session file and return its path.
@@ -317,6 +325,22 @@ impl SessionStore {
     pub fn load_transcript(&self, id: &Id) -> Result<LoadedSession> {
         let path = self.find_session_path(id)?;
         self.load_path(&path)
+    }
+
+    /// Move an active session file into the archive directory.
+    pub fn archive(&self, id: &Id) -> Result<()> {
+        let path = self.find_session_path(id)?;
+        create_dir_private(&self.archive_dir)?;
+        let file_name = path.file_name().context("Session path has no file name")?;
+        let destination = self.archive_dir.join(file_name);
+        ensure!(
+            !destination.exists(),
+            "Archived session already exists: {}",
+            destination.display()
+        );
+        fs::rename(&path, &destination)?;
+        remove_empty_parents(&path, &self.root);
+        Ok(())
     }
 
     /// Delete a session file and remove empty dated parent directories.
@@ -465,7 +489,7 @@ impl SessionStore {
 
     fn session_files(&self) -> Result<Vec<PathBuf>> {
         let mut files = Vec::new();
-        collect_jsonl_files(&self.root, &mut files)?;
+        collect_jsonl_files(&self.root, &self.archive_dir, &mut files)?;
         files.sort_by(|left, right| right.cmp(left));
         Ok(files)
     }
@@ -652,7 +676,7 @@ fn append_record(path: &Path, record: &SessionRecord) -> Result<()> {
     Ok(())
 }
 
-fn collect_jsonl_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_jsonl_files(dir: &Path, excluded: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -663,7 +687,9 @@ fn collect_jsonl_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
         let path = entry.path();
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            collect_jsonl_files(&path, files)?;
+            if path != excluded {
+                collect_jsonl_files(&path, excluded, files)?;
+            }
         } else if file_type.is_file()
             && path
                 .extension()
@@ -1264,6 +1290,28 @@ mod tests {
             Err(error) => error.to_string(),
         };
         assert!(message.contains(&missing.to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn archives_session_out_of_active_store() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        let path = store.create_session(meta)?;
+        store.append_messages(&id, &[Message::user_text("archive me".into())])?;
+
+        store.archive(&id)?;
+
+        assert!(!path.exists());
+        assert!(!temp.path().join("2026").exists());
+        let file_name = path.file_name().context("session file name")?;
+        let archived = store.archive_dir().join(file_name);
+        assert!(archived.is_file());
+        assert!(store.list_sessions(&ListFilter::default())?.is_empty());
+        assert!(store.load_transcript(&id).is_err());
+        assert!(store.delete(&id).is_err());
         Ok(())
     }
 

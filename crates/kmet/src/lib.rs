@@ -150,6 +150,13 @@ pub(crate) struct TextSelection {
     pub(crate) dragging: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveConfirm {
+    id: Id,
+    title: String,
+    pub(crate) question: String,
+}
+
 pub(crate) struct App {
     base_request: SessionRequest,
     project_path: PathBuf,
@@ -182,6 +189,7 @@ pub(crate) struct App {
     thinking_started: Option<Instant>,
     turn_started: Option<Instant>,
     active_session: Option<Id>,
+    pub(crate) archive_confirm: Option<ArchiveConfirm>,
     pub(crate) widget: Option<InteractiveWidget>,
     pub(crate) suggest: SlashSuggest,
     history: PromptHistory,
@@ -242,6 +250,7 @@ impl App {
             thinking_started: None,
             turn_started: None,
             active_session: None,
+            archive_confirm: None,
             widget: None,
             suggest: SlashSuggest::default(),
             history: PromptHistory::new(),
@@ -790,6 +799,9 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) -> Action {
         self.selection = None;
+        if self.archive_confirm.is_some() {
+            return self.handle_archive_confirm_key(key);
+        }
         if let Some(widget) = self.widget.as_mut() {
             return match widget.handle_key(key) {
                 WidgetEvent::None => Action::None,
@@ -804,6 +816,10 @@ impl App {
                 } => {
                     self.widget = None;
                     self.apply_widget_selection(target, &value, effort)
+                }
+                WidgetEvent::Archive { target, value } => {
+                    self.begin_archive(target, &value);
+                    Action::None
                 }
                 WidgetEvent::Search { target, query } => {
                     self.apply_widget_search(target, &query);
@@ -1176,6 +1192,125 @@ impl App {
                 }
                 self.command_resume(value)
             }
+        }
+    }
+
+    fn handle_archive_confirm_key(&mut self, key: KeyEvent) -> Action {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter if !control && !alt => {
+                if let Some(confirm) = self.archive_confirm.take() {
+                    self.archive_confirmed(&confirm);
+                }
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => self.archive_confirm = None,
+            KeyCode::Char('c' | 'C') if control => self.archive_confirm = None,
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn begin_archive(&mut self, target: WidgetTarget, value: &str) {
+        if target != WidgetTarget::Session {
+            return;
+        }
+        let id = match value.parse::<Id>() {
+            Ok(id) => id,
+            Err(error) => {
+                self.push_entry(EntryKind::Error(format!("Invalid session id: {error}")));
+                return;
+            }
+        };
+        if self.active_session == Some(id) {
+            self.push_entry(EntryKind::Error(
+                "Cannot archive the active session. Use /clear first.".into(),
+            ));
+            return;
+        }
+        let title = self
+            .widget
+            .as_ref()
+            .and_then(|widget| match widget {
+                InteractiveWidget::Browser(browser) => browser
+                    .selected_item()
+                    .filter(|item| item.value == value)
+                    .and_then(|item| item.cells.first())
+                    .cloned(),
+                InteractiveWidget::Picker(_) | InteractiveWidget::Popup(_) => None,
+            })
+            .unwrap_or_else(|| id.to_string());
+        let name = if title == "(untitled)" {
+            id.to_string()
+        } else {
+            format!("\"{}\" ({id})", title.trim())
+        };
+        let question = format!("Archive session {name}?");
+        self.archive_confirm = Some(ArchiveConfirm {
+            id,
+            title,
+            question,
+        });
+    }
+
+    fn archive_confirmed(&mut self, confirm: &ArchiveConfirm) {
+        let Some(store) = self.store.clone() else {
+            self.push_entry(EntryKind::Error("Session store is disabled.".into()));
+            return;
+        };
+        if self.active_session == Some(confirm.id) {
+            self.push_entry(EntryKind::Error(
+                "Cannot archive the active session. Use /clear first.".into(),
+            ));
+            return;
+        }
+        let label = if confirm.title == "(untitled)" {
+            confirm.id.to_string()
+        } else {
+            format!("\"{}\" ({})", confirm.title.trim(), confirm.id)
+        };
+        match store.archive(&confirm.id) {
+            Ok(()) => {
+                self.push_entry(EntryKind::Info(format!("Archived session {label}")));
+                self.refresh_session_browser();
+            }
+            Err(error) => self.push_entry(EntryKind::Error(format!(
+                "Failed to archive session: {error}"
+            ))),
+        }
+    }
+
+    fn refresh_session_browser(&mut self) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let sessions = match store.list_sessions(&ListFilter {
+            cwd: Some(self.project_path.clone()),
+        }) {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                self.push_entry(EntryKind::Error(error.to_string()));
+                return;
+            }
+        };
+        let active_session = self.active_session;
+        let items = sessions
+            .iter()
+            .map(|summary| session_browser_item(summary, active_session, None))
+            .collect();
+        let search_query = match self.widget.as_mut() {
+            Some(InteractiveWidget::Browser(browser))
+                if browser.target == WidgetTarget::Session =>
+            {
+                browser.set_items(items);
+                browser
+                    .is_showing_search_results()
+                    .then(|| browser.query.clone())
+            }
+            _ => None,
+        };
+        if let Some(query) = search_query {
+            self.apply_widget_search(WidgetTarget::Session, &query);
         }
     }
 
@@ -4348,6 +4483,111 @@ mod tests {
         assert!(matches!(app.widget, Some(InteractiveWidget::Browser(_))));
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.widget.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn session_browser_archives_after_named_confirmation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(dir.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1_048_576,
+        })?);
+        let project = PathBuf::from("/tmp/project");
+        let id = Id::new("session-archive-1");
+        let path = store.create_session(session_store::SessionMeta {
+            id,
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-12-18T09:00:00Z")?
+                .with_timezone(&Utc),
+            cwd: project.clone(),
+            git_branch: None,
+            provider: "openai".into(),
+            model: "gpt-4.1".into(),
+            effort: None,
+            title: Some("Archive me".into()),
+        })?;
+        store.append_messages(&id, &[Message::user_text("old conversation".into())])?;
+        let file_name = path
+            .file_name()
+            .context("session file name")?
+            .to_os_string();
+        let archived = store.archive_dir().join(&file_name);
+
+        let mut app = test_app().with_store(Some(Arc::clone(&store)));
+        app.project_path = project;
+        app.input = "/session".into();
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        assert!(matches!(app.widget, Some(InteractiveWidget::Browser(_))));
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("Archive me"));
+        assert!(rendered.contains("Ctrl+A archive"));
+
+        // The active session cannot be archived.
+        app.active_session = Some(id);
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(matches!(action, Action::None));
+        assert!(app.archive_confirm.is_none());
+        assert!(path.is_file());
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry {
+                kind: EntryKind::Error(text)
+            }) if text.contains("active session")
+        ));
+        app.active_session = None;
+
+        // Ctrl+A opens a confirmation that names the selected session.
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(matches!(action, Action::None));
+        let confirm = app
+            .archive_confirm
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing archive confirmation"))?;
+        assert!(confirm.question.contains("Archive me"));
+        assert!(confirm.question.contains(&id.to_string()));
+        assert!(path.is_file());
+        assert!(!archived.exists());
+
+        let modal = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(modal.contains("Archive session"));
+        assert!(modal.contains("Archive me"));
+        assert!(modal.contains("Enter/y confirm"));
+        assert!(modal.contains("Esc/n cancel"));
+
+        // Esc cancels without changing the session store.
+        let action = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(app.archive_confirm.is_none());
+        assert!(path.is_file());
+        assert!(!archived.exists());
+        assert_eq!(store.list_sessions(&ListFilter::default())?.len(), 1);
+        assert!(matches!(app.widget, Some(InteractiveWidget::Browser(_))));
+
+        // Delete opens the same confirmation, and y confirms the archive.
+        let action = app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(app.archive_confirm.is_some());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(app.archive_confirm.is_none());
+        assert!(!path.exists());
+        assert!(archived.is_file());
+        assert!(store.list_sessions(&ListFilter::default())?.is_empty());
+        if let Some(InteractiveWidget::Browser(browser)) = &app.widget {
+            assert_eq!(browser.visible_len(), 0);
+        } else {
+            anyhow::bail!("session browser closed after archive");
+        }
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry {
+                kind: EntryKind::Info(text)
+            }) if text.contains("Archived session") && text.contains("Archive me")
+        ));
         Ok(())
     }
 

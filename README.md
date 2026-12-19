@@ -207,7 +207,9 @@ Disable persistence with `sessions.enabled = false`, `--no-sessions`, or
 `kmet --resume <id>` or resume the latest session for the current directory
 with `kmet --continue`. The session list shows rough ages in one unit such as
 `3h` or `2d`, and hovering a session shows its absolute created and last-turn
-dates at the bottom.
+dates at the bottom. In the session list, `Ctrl+A` or `Delete` asks to confirm
+archiving the selected session, then moves it into the `archive/` directory
+under the sessions directory.
 
 Themes use semantic color names. Pick a built-in preset and optionally override
 colors with `#RRGGBB` values or terminal color names:
@@ -257,7 +259,7 @@ access and environment, not in a sandbox.
 - `/model` (or `/models`): choose a model interactively, adjust its effort
   slider with Left/Right, and press Enter to apply both; `/model <id>` sets the
   model directly
-- `/session` (or `/sessions`): open the session browser to filter, search content, and switch sessions
+- `/session` (or `/sessions`): open the session browser to filter, search content, switch sessions, or archive a session with `Ctrl+A`/`Delete` after confirmation
 - `/rename <name>`: rename the current session
 - `/resume <id>`: resume a saved session
 - `/search <query>`: search session content

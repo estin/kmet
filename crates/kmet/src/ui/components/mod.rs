@@ -9,6 +9,7 @@ use crate::{Entry, EntryKind};
 pub(crate) mod action_line;
 pub(crate) mod browser;
 pub(crate) mod composer;
+pub(crate) mod confirm;
 pub(crate) mod context_edit;
 pub(crate) mod markdown;
 pub(crate) mod message;

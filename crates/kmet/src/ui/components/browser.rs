@@ -12,7 +12,9 @@ use crate::ui::layout::content_area;
 use crate::ui::styles::Styles;
 use crate::ui::symbols::Symbols;
 use crate::ui::{to_u16, truncate_to_width};
-use crate::widget::{Browser, BrowserColumn, BrowserItem, BrowserMode, BrowserState, ColumnWidth};
+use crate::widget::{
+    Browser, BrowserColumn, BrowserItem, BrowserMode, BrowserState, ColumnWidth, WidgetTarget,
+};
 
 const COLUMN_GAP: usize = 2;
 const PREFIX_WIDTH: usize = 4;
@@ -197,7 +199,9 @@ fn header_line(browser: &Browser, width: usize, styles: Styles) -> Line<'static>
         format!(" ({}/{})", browser.visible_len(), browser.items.len())
     };
     let header_title = format!("{}{count}", browser.title);
-    let hint = if browser.supports_search {
+    let hint = if browser.supports_search && browser.target == WidgetTarget::Session {
+        "Tab mode · ↑↓ move · Enter select · Ctrl+A archive · Esc close"
+    } else if browser.supports_search {
         "Tab mode · ↑↓ move · Enter select · Esc close"
     } else {
         "↑↓ move · Enter select · Esc close"
