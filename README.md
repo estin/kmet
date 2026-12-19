@@ -46,6 +46,21 @@ Failed or interrupted turns exit non-zero after writing the diagnostic to
 `stderr`. `Ctrl+C` interrupts the turn, closes the `FreeHand` session, and
 exits non-zero.
 
+## Static binary
+
+Linux builds can produce a statically linked, release-optimized binary with
+the musl target:
+
+```sh
+just static
+```
+
+The recipe builds `target/x86_64-unknown-linux-musl/release/kmet`, verifies
+with `file` and `ldd` that it is static, and runs `--help` to confirm it starts.
+The release profile enables LTO, one codegen unit, symbol stripping, and abort
+on panic. GitHub CI builds this artifact and uploads it as
+`kmet-x86_64-unknown-linux-musl`.
+
 ## Settings
 
 Settings use the `bonfig` layers: defaults, the kmet config file, then `KMET__*`

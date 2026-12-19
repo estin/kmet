@@ -31,27 +31,35 @@
               inherit system;
               overlays = [ (import rust-overlay) ];
             }
-          )
+          ) system
         );
-      # Rust toolchain from rust-toolchain.toml.
+      muslTargets = {
+        x86_64-linux = "x86_64-unknown-linux-musl";
+        aarch64-linux = "aarch64-unknown-linux-musl";
+      };
+      # Rust toolchain from rust-toolchain.toml, plus optional cross targets.
       mkToolchain =
-        pkgs:
+        pkgs: targets:
         let
           toolchain = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
+          allTargets = pkgs.lib.unique ((toolchain.targets or [ ]) ++ targets);
         in
         pkgs.rust-bin.fromRustupToolchain (
           toolchain
           // {
             components = pkgs.lib.unique ((toolchain.components or [ ]) ++ [ "rust-src" ]);
           }
+          // pkgs.lib.optionalAttrs (allTargets != [ ]) {
+            targets = allTargets;
+          }
         );
       packageVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
     in
     {
       packages = forAllSystems (
-        pkgs:
+        pkgs: _system:
         let
-          rustToolchain = mkToolchain pkgs;
+          rustToolchain = mkToolchain pkgs [ ];
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
             rustc = rustToolchain;
@@ -81,9 +89,21 @@
 
       # Rust toolchain from rust-toolchain.toml plus dev/CI tools.
       devShells = forAllSystems (
-        pkgs:
+        pkgs: system:
         let
-          rustToolchain = mkToolchain pkgs;
+          muslTarget = muslTargets.${system} or null;
+          rustToolchain = mkToolchain pkgs (
+            if muslTarget == null then [ ] else [ muslTarget ]
+          );
+          muslTools =
+            if muslTarget == null
+            then [ ]
+            else [
+              (pkgs.writeShellScriptBin "musl-gcc" ''
+                exec ${pkgs.pkgsStatic.stdenv.cc}/bin/${muslTarget}-gcc "$@"
+              '')
+              pkgs.file
+            ];
         in
         {
           default = pkgs.mkShell {
@@ -92,7 +112,8 @@
               pkgs.cargo-nextest
               pkgs.git
               pkgs.just
-            ];
+            ]
+            ++ muslTools;
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
           };
         }
