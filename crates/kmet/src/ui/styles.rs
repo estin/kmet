@@ -109,6 +109,46 @@ impl Styles {
         Style::new().fg(self.palette.secondary)
     }
 
+    pub(crate) fn markdown_heading(self, level: u8) -> Style {
+        let color = match level {
+            1 => self.palette.accent,
+            2 => self.palette.info,
+            3 => self.palette.secondary,
+            _ => self.palette.text,
+        };
+        Style::new().fg(color).add_modifier(Modifier::BOLD)
+    }
+
+    pub(crate) fn markdown_bold(self, base: Style) -> Style {
+        self.assistant_text()
+            .patch(base)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub(crate) fn markdown_italic(self, base: Style) -> Style {
+        self.assistant_text()
+            .patch(base)
+            .add_modifier(Modifier::ITALIC)
+    }
+
+    pub(crate) fn markdown_list_marker(self) -> Style {
+        Style::new().fg(self.palette.accent)
+    }
+
+    pub(crate) fn markdown_table_header(self) -> Style {
+        Style::new()
+            .fg(self.palette.text)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub(crate) fn markdown_table_border(self) -> Style {
+        Style::new().fg(self.palette.border)
+    }
+
+    pub(crate) fn markdown_code_language(self) -> Style {
+        Style::new().fg(self.palette.muted)
+    }
+
     pub(crate) fn thinking(self) -> Style {
         Style::new().fg(self.palette.muted)
     }

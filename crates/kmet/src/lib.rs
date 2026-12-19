@@ -3269,8 +3269,91 @@ mod tests {
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let text = buffer_text(terminal.backend().buffer());
         assert!(text.contains("● Fixed."));
-        assert!(text.contains("- item with code"));
+        assert!(text.contains("• item with code"));
         assert!(text.contains("let x = 1;"));
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_markdown_renders_rich_output_and_preserves_raw_text() -> Result<()> {
+        let backend = TestBackend::new(100, 36);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        let raw = "# Result\n\nA **bold** and *italic* word with `inline`.\n\n| Name | Value |\n| --- | --- |\n| Alpha | beta |\n\n```rust\nlet x = 1;\n```";
+        app.push_entry(EntryKind::Assistant(raw.into()));
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("● Result"));
+        assert!(text.contains("A bold and italic word with inline."));
+        assert!(text.contains("Name"));
+        assert!(text.contains("Alpha"));
+        assert!(text.contains("┌"));
+        assert!(text.contains("│ Name"));
+        assert!(text.contains("let x = 1;"));
+        assert!(!text.contains("# Result"));
+        assert!(!text.contains("**bold**"));
+        assert!(!text.contains("`inline`"));
+        assert!(matches!(
+            &app.entries[0].kind,
+            EntryKind::Assistant(text) if text == raw
+        ));
+
+        app.input = "/copy".into();
+        app.cursor = app.input.len();
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::Copy(text) if text == raw));
+        Ok(())
+    }
+
+    #[test]
+    fn assistant_markdown_height_and_scroll_match_rendered_lines() -> Result<()> {
+        let small = "# Title\n\n**short** paragraph";
+        let backend = TestBackend::new(60, 14);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.push_entry(EntryKind::Assistant(small.into()));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let width = app.conversation_area.width;
+        let rendered = ui::components::message::assistant_text(
+            small,
+            width,
+            &app.symbols,
+            crate::ui::styles::Styles::new(app.theme().palette),
+            false,
+        );
+        let expected_height = rendered.lines.len().max(1);
+        let bound = app.entry_bounds[0];
+        assert_eq!(usize::from(bound.2 - bound.1), expected_height);
+        assert_eq!(
+            app.max_scroll,
+            expected_height.saturating_sub(usize::from(app.conversation_area.height))
+        );
+
+        let long = (0..12)
+            .map(|index| format!("- **item {index}** with enough text to wrap across several rows"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.push_entry(EntryKind::Assistant(long.clone()));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let width = app.conversation_area.width;
+        let rendered = ui::components::message::assistant_text(
+            &long,
+            width,
+            &app.symbols,
+            crate::ui::styles::Styles::new(app.theme().palette),
+            false,
+        );
+        let expected_height = rendered.lines.len().max(1);
+        assert!(expected_height > usize::from(app.conversation_area.height));
+        assert_eq!(
+            app.max_scroll,
+            expected_height.saturating_sub(usize::from(app.conversation_area.height))
+        );
+        assert_eq!(app.scroll, app.max_scroll);
         Ok(())
     }
 

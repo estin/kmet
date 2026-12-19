@@ -18,6 +18,18 @@ pub(crate) struct Symbols {
     pub interrupted: &'static str,
     pub collapsed: &'static str,
     pub tokens: &'static str,
+    pub list_bullet: &'static str,
+    pub table_vertical: &'static str,
+    pub table_horizontal: &'static str,
+    pub table_top_left: &'static str,
+    pub table_top_join: &'static str,
+    pub table_top_right: &'static str,
+    pub table_mid_left: &'static str,
+    pub table_mid_join: &'static str,
+    pub table_mid_right: &'static str,
+    pub table_bottom_left: &'static str,
+    pub table_bottom_join: &'static str,
+    pub table_bottom_right: &'static str,
 }
 
 impl Symbols {
@@ -48,6 +60,18 @@ impl Symbols {
             interrupted: "■",
             collapsed: "…",
             tokens: "↓",
+            list_bullet: "•",
+            table_vertical: "│",
+            table_horizontal: "─",
+            table_top_left: "┌",
+            table_top_join: "┬",
+            table_top_right: "┐",
+            table_mid_left: "├",
+            table_mid_join: "┼",
+            table_mid_right: "┤",
+            table_bottom_left: "└",
+            table_bottom_join: "┴",
+            table_bottom_right: "┘",
         }
     }
 
@@ -67,6 +91,18 @@ impl Symbols {
             interrupted: "!",
             collapsed: "...",
             tokens: "v",
+            list_bullet: "-",
+            table_vertical: "|",
+            table_horizontal: "-",
+            table_top_left: "+",
+            table_top_join: "+",
+            table_top_right: "+",
+            table_mid_left: "+",
+            table_mid_join: "+",
+            table_mid_right: "+",
+            table_bottom_left: "+",
+            table_bottom_join: "+",
+            table_bottom_right: "+",
         }
     }
 }
@@ -85,5 +121,9 @@ mod tests {
         let ascii = Symbols::ascii(">".into());
         assert_eq!(ascii.assistant, "*");
         assert_eq!(ascii.last_branch, "\\-");
+        assert_eq!(unicode.list_bullet, "•");
+        assert_eq!(ascii.list_bullet, "-");
+        assert_eq!(unicode.table_vertical, "│");
+        assert_eq!(ascii.table_top_left, "+");
     }
 }

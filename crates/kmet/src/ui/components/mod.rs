@@ -10,6 +10,7 @@ pub(crate) mod action_line;
 pub(crate) mod browser;
 pub(crate) mod composer;
 pub(crate) mod context_edit;
+pub(crate) mod markdown;
 pub(crate) mod message;
 pub(crate) mod picker;
 pub(crate) mod popup;
@@ -33,7 +34,11 @@ pub(crate) fn entry_paragraph(
     let text = match &entry.kind {
         EntryKind::User(text) => message::user_text(text, symbols, styles),
         EntryKind::QueuedUser(text) => message::queued_user_text(text, symbols, styles),
-        EntryKind::Assistant(text) => message::assistant_text(text, symbols, styles, streaming),
+        EntryKind::Assistant(text) => {
+            let text = message::assistant_text(text, width, symbols, styles, streaming);
+            let height = text.lines.len().max(1);
+            return (Paragraph::new(text), height);
+        }
         EntryKind::Thinking { text, duration } => {
             let effective = match (*duration, live_thinking) {
                 (Some(base), Some(extra)) => Some(base.saturating_add(extra)),
