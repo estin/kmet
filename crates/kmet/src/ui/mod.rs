@@ -14,7 +14,7 @@ pub(crate) mod styles;
 pub(crate) mod symbols;
 pub(crate) mod theme;
 
-use layout::content_area;
+use layout::{HORIZONTAL_INSET, content_area};
 use styles::Styles;
 
 pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
@@ -22,7 +22,8 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     let styles = Styles::new(palette);
     frame.render_widget(Block::default().style(styles.background()), frame.area());
 
-    let input_lines = to_u16(app.input.split('\n').count());
+    let composer_width = frame.area().width.saturating_sub(HORIZONTAL_INSET * 2);
+    let input_lines = components::composer::visual_line_count(app, composer_width);
     let max_widget_height = frame.area().height / 2;
     let widget_height = if let Some(widget) = app.widget.as_ref() {
         widget.desired_height(max_widget_height)

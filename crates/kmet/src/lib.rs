@@ -3135,6 +3135,26 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_prompt_scrolls_to_keep_cursor_visible() -> Result<()> {
+        let backend = TestBackend::new(40, 14);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.input = format!("START {} END", "word ".repeat(40));
+        app.cursor = app.input.len();
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("END"));
+        assert!(!text.contains("START"));
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("START"));
+        Ok(())
+    }
+
+    #[test]
     fn invalid_theme_config_shows_startup_error() {
         let settings = Settings {
             theme: settings::ThemeSettings {
