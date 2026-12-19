@@ -2,6 +2,15 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.1.1 (2026-12-19)
+
+### Features
+
+- Copy Markdown source from mouse selections
+- Build release binaries with cargo-zigbuild on glibc
+- Fix persistence, retry, streaming, and session issues
+- Add envrc
+
 ## v0.1.0 (2026-12-19)
 
 ### Features
