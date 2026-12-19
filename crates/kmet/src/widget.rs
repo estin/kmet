@@ -89,6 +89,7 @@ pub(crate) struct BrowserItem {
     pub(crate) cells: Vec<String>,
     pub(crate) subtitle: Option<String>,
     pub(crate) detail: Option<String>,
+    pub(crate) hover_detail: Option<String>,
     pub(crate) search_text: String,
     pub(crate) active: bool,
 }
@@ -571,6 +572,8 @@ pub(crate) struct Browser {
     pub(crate) scroll: usize,
     pub(crate) state: BrowserState,
     pub(crate) search_error: Option<String>,
+    pub(crate) hovered: Option<String>,
+    pub(crate) row_bounds: Vec<(String, u16, u16)>,
 }
 
 impl Browser {
@@ -599,6 +602,8 @@ impl Browser {
             scroll: 0,
             state: BrowserState::Ready,
             search_error: None,
+            hovered: None,
+            row_bounds: Vec::new(),
         };
         browser.set_items(items);
         browser
@@ -657,6 +662,25 @@ impl Browser {
 
     pub(crate) fn selected_item(&self) -> Option<&BrowserItem> {
         self.visible_item(self.selected)
+    }
+
+    pub(crate) fn update_hover(&mut self, _column: u16, row: u16) {
+        self.hovered = self
+            .row_bounds
+            .iter()
+            .find(|(_, top, bottom)| row >= *top && row < *bottom)
+            .map(|(value, _, _)| value.clone());
+    }
+
+    pub(crate) fn hovered_item(&self) -> Option<&BrowserItem> {
+        let hovered = self.hovered.as_deref()?;
+        if !self.row_bounds.iter().any(|(value, _, _)| value == hovered) {
+            return None;
+        }
+        self.items
+            .iter()
+            .chain(self.search_items.iter())
+            .find(|item| item.value == hovered)
     }
 
     pub(crate) fn sync_scroll(&mut self, viewport_items: usize) {
@@ -915,6 +939,7 @@ mod tests {
                 cells: vec!["Fix cursor color".into(), "2026-12-18 10:00".into()],
                 subtitle: None,
                 detail: Some("id: s1 · master".into()),
+                hover_detail: None,
                 search_text: "cursor theme".into(),
                 active: false,
             },
@@ -923,6 +948,7 @@ mod tests {
                 cells: vec!["Add session browser".into(), "2026-12-18 12:00".into()],
                 subtitle: None,
                 detail: Some("id: s2 · main".into()),
+                hover_detail: None,
                 search_text: "session widget".into(),
                 active: true,
             },
@@ -1148,6 +1174,7 @@ mod tests {
             cells: vec!["Add session browser".into(), "2026-12-18 12:00".into()],
             subtitle: Some("user: mention cursor here".into()),
             detail: None,
+            hover_detail: None,
             search_text: String::new(),
             active: true,
         }]);

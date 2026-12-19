@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::ui::layout::content_area;
 use crate::ui::styles::Styles;
 use crate::ui::symbols::Symbols;
-use crate::ui::truncate_to_width;
+use crate::ui::{to_u16, truncate_to_width};
 use crate::widget::{Browser, BrowserColumn, BrowserItem, BrowserMode, BrowserState, ColumnWidth};
 
 const COLUMN_GAP: usize = 2;
@@ -24,6 +24,7 @@ pub(crate) fn draw(
     styles: Styles,
     symbols: &Symbols,
 ) {
+    browser.row_bounds.clear();
     let inner = content_area(area);
     if inner.height == 0 || inner.width == 0 {
         return;
@@ -89,6 +90,7 @@ pub(crate) fn draw(
             browser,
             &col_widths,
             body_rows,
+            content.y,
             width,
             styles,
             symbols,
@@ -99,12 +101,21 @@ pub(crate) fn draw(
         while lines.len() < total_rows.saturating_sub(1) {
             lines.push(Line::default());
         }
-        let detail = browser
-            .selected_item()
-            .and_then(|item| item.detail.as_deref())
-            .unwrap_or("");
+        let detail = if let Some(item) = browser.hovered_item() {
+            match (&item.hover_detail, &item.detail) {
+                (Some(hover), Some(detail)) => format!("{hover} · {detail}"),
+                (Some(hover), None) => hover.clone(),
+                (None, Some(detail)) => detail.clone(),
+                (None, None) => String::new(),
+            }
+        } else {
+            browser
+                .selected_item()
+                .and_then(|item| item.detail.clone())
+                .unwrap_or_default()
+        };
         lines.push(Line::from(Span::styled(
-            truncate_to_width(detail, width),
+            truncate_to_width(&detail, width),
             styles.muted(),
         )));
     }
@@ -112,11 +123,13 @@ pub(crate) fn draw(
     frame.render_widget(Paragraph::new(lines), content);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_body_lines(
     lines: &mut Vec<Line<'static>>,
     browser: &mut Browser,
     col_widths: &[usize],
     body_rows: usize,
+    content_y: u16,
     width: usize,
     styles: Styles,
     symbols: &Symbols,
@@ -152,6 +165,7 @@ fn push_body_lines(
     for position in browser.scroll..end {
         if let Some(item) = browser.visible_item(position) {
             let is_selected = position == browser.selected;
+            let top = content_y.saturating_add(to_u16(lines.len()));
             lines.push(item_row(
                 item,
                 col_widths,
@@ -160,11 +174,16 @@ fn push_body_lines(
                 styles,
                 symbols,
             ));
+            let mut span = 1u16;
             if rows_per_item == 2
                 && let Some(subtitle) = &item.subtitle
             {
                 lines.push(subtitle_row(subtitle, is_selected, width, styles));
+                span = span.saturating_add(1);
             }
+            browser
+                .row_bounds
+                .push((item.value.clone(), top, top.saturating_add(span)));
         }
     }
 }
@@ -349,7 +368,7 @@ fn item_row(
         }
         let cell = item.cells.get(index).map_or("", String::as_str);
         let style = if index == 0 {
-            styles.primary()
+            styles.status_text()
         } else {
             styles.muted()
         };

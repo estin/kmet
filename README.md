@@ -205,7 +205,8 @@ enabled = true
 Disable persistence with `sessions.enabled = false`, `--no-sessions`, or
 `KMET__SESSIONS__ENABLED=false`. Start with another session using
 `kmet --resume <id>` or resume the latest session for the current directory
-with `kmet --continue`.
+with `kmet --continue`. The session list shows relative dates, and hovering a
+session shows its absolute created and last-turn dates at the bottom.
 
 Themes use semantic color names. Pick a built-in preset and optionally override
 colors with `#RRGGBB` values or terminal color names:

@@ -624,6 +624,11 @@ impl App {
                     self.scroll_down(Self::MOUSE_SCROLL_LINES);
                 }
             }
+            MouseEventKind::Moved => {
+                if let Some(InteractiveWidget::Browser(browser)) = self.widget.as_mut() {
+                    browser.update_hover(mouse.column, mouse.row);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if matches!(
                     self.widget,
@@ -2161,8 +2166,8 @@ fn spawn_widget_load(
 fn session_browser_columns() -> Vec<BrowserColumn> {
     vec![
         BrowserColumn::fill("Name"),
-        BrowserColumn::fixed("Created", 16),
-        BrowserColumn::fixed("Last turn", 16),
+        BrowserColumn::fixed("Created", 20),
+        BrowserColumn::fixed("Last turn", 20),
         BrowserColumn::fixed("Model", 18),
     ]
 }
@@ -2172,6 +2177,22 @@ fn format_session_time(timestamp: DateTime<Utc>) -> String {
         .with_timezone(&Local)
         .format("%Y-%m-%d %H:%M")
         .to_string()
+}
+
+fn format_human_session_time(timestamp: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    if let Ok(age) = now.signed_duration_since(timestamp).to_std() {
+        format!(
+            "{} ago",
+            humantime::format_duration(Duration::from_secs(age.as_secs()))
+        )
+    } else if let Ok(ahead) = timestamp.signed_duration_since(now).to_std() {
+        format!(
+            "in {}",
+            humantime::format_duration(Duration::from_secs(ahead.as_secs()))
+        )
+    } else {
+        format_session_time(timestamp)
+    }
 }
 
 fn session_browser_item(
@@ -2185,8 +2206,14 @@ fn session_browser_item(
         .filter(|title| !title.trim().is_empty())
         .unwrap_or("(untitled)")
         .to_string();
-    let created = format_session_time(summary.created_at);
-    let last_turn = format_session_time(summary.last_turn_at);
+    let now = Utc::now();
+    let created = format_human_session_time(summary.created_at, now);
+    let last_turn = format_human_session_time(summary.last_turn_at, now);
+    let hover_detail = Some(format!(
+        "Created {} · Last turn {}",
+        format_session_time(summary.created_at),
+        format_session_time(summary.last_turn_at)
+    ));
     let mut detail_parts = vec![
         summary.id.to_string(),
         format!("{}/{}", summary.provider, summary.model),
@@ -2210,6 +2237,7 @@ fn session_browser_item(
         cells: vec![title, created, last_turn, summary.model.clone()],
         subtitle,
         detail: Some(detail_parts.join(" · ")),
+        hover_detail,
         search_text,
         active: active_session == Some(summary.id),
     }
@@ -3743,6 +3771,69 @@ mod tests {
     }
 
     #[test]
+    fn session_times_use_humantime_relative_format() -> Result<()> {
+        let now = DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")?.with_timezone(&Utc);
+        let past = DateTime::parse_from_rfc3339("2026-12-18T10:30:00Z")?.with_timezone(&Utc);
+        let future = DateTime::parse_from_rfc3339("2026-12-19T12:05:00Z")?.with_timezone(&Utc);
+        assert_eq!(format_human_session_time(past, now), "1day 1h 30m ago");
+        assert_eq!(format_human_session_time(future, now), "in 5m");
+        assert_eq!(format_human_session_time(now, now), "0s ago");
+        Ok(())
+    }
+
+    fn assert_session_browser_style_and_hover(
+        app: &mut App,
+        terminal: &mut Terminal<TestBackend>,
+        first_id: Id,
+        rendered: &str,
+    ) -> Result<()> {
+        assert!(rendered.contains("ago"));
+        let created_abs = format_session_time(
+            DateTime::parse_from_rfc3339("2026-12-17T09:00:00Z")?.with_timezone(&Utc),
+        );
+        assert!(!rendered.contains(&format!("Created {created_abs}")));
+
+        let buffer = terminal.backend().buffer();
+        let auth_row = rendered
+            .lines()
+            .position(|line| line.contains("Auth refactor"))
+            .ok_or_else(|| anyhow::anyhow!("auth row missing"))?;
+        let auth_line = rendered
+            .lines()
+            .nth(auth_row)
+            .ok_or_else(|| anyhow::anyhow!("auth line missing"))?;
+        let auth_byte = auth_line
+            .find("Auth refactor")
+            .ok_or_else(|| anyhow::anyhow!("auth label missing"))?;
+        let auth_x = u16::try_from(auth_line[..auth_byte].chars().count())?;
+        assert_eq!(
+            buffer[(auth_x, u16::try_from(auth_row)?)].fg,
+            Theme::dark().palette.secondary
+        );
+
+        let hover_row = if let Some(InteractiveWidget::Browser(browser)) = &app.widget {
+            browser
+                .row_bounds
+                .iter()
+                .find(|(value, _, _)| *value == first_id.to_string())
+                .map(|&(_, top, _)| top)
+        } else {
+            None
+        };
+        let hover_row = hover_row.ok_or_else(|| anyhow::anyhow!("missing hover row"))?;
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 10,
+            row: hover_row,
+            modifiers: KeyModifiers::NONE,
+        });
+        let hovered = render_buffer_text(terminal, app)?;
+        assert!(hovered.contains(&format!("Created {created_abs}")));
+        assert!(hovered.contains("Last turn "));
+        Ok(())
+    }
+
+    #[test]
     fn slash_session_opens_main_section_browser_filters_searches_and_switches() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Arc::new(SessionStore::open(SessionStoreConfig {
@@ -3809,6 +3900,7 @@ mod tests {
         assert!(rendered.contains("Auth refactor"));
         assert!(rendered.contains("UI polish"));
         assert!(!rendered.contains("Unique conversation line"));
+        assert_session_browser_style_and_hover(&mut app, &mut terminal, first_id, &rendered)?;
 
         // Filter mode narrows by session metadata.
         for ch in "polish".chars() {
