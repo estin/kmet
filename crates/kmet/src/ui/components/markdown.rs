@@ -1,5 +1,7 @@
 //! Width-aware Markdown rendering for assistant messages.
 
+use std::ops::Range;
+
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
@@ -12,17 +14,31 @@ const GUTTER_WIDTH: usize = 2;
 const LIST_INDENT: usize = 2;
 const CODE_INDENT: &str = "  ";
 
+pub(crate) type SourceRange = Range<usize>;
+
 #[derive(Clone, Debug)]
 struct StyledRun {
     text: String,
     style: Style,
+    sources: Option<Vec<Option<SourceRange>>>,
 }
 
-#[derive(Clone, Copy, Debug)]
+impl StyledRun {
+    fn plain(text: impl Into<String>, style: Style) -> Self {
+        Self {
+            text: text.into(),
+            style,
+            sources: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct Glyph {
     ch: char,
     width: usize,
     style: Style,
+    source: Option<SourceRange>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,11 +50,13 @@ enum Block {
     ListItem {
         depth: usize,
         marker: String,
+        marker_source: Option<SourceRange>,
         spans: Vec<StyledRun>,
     },
     Code {
         language: Option<String>,
         text: String,
+        source: SourceRange,
     },
     Table {
         align: Vec<Alignment>,
@@ -62,6 +80,7 @@ struct Renderer {
     styles: Styles,
     symbols: Symbols,
     streaming: bool,
+    map_sources: bool,
     lines: Vec<Vec<StyledRun>>,
 }
 
@@ -72,44 +91,154 @@ pub(crate) fn text(
     styles: Styles,
     streaming: bool,
 ) -> Text<'static> {
+    render(source, width, symbols, styles, streaming, false).0
+}
+
+/// Return the raw Markdown source range for every rendered content cell.
+pub(crate) fn source_columns(
+    source: &str,
+    width: u16,
+    symbols: &Symbols,
+    styles: Styles,
+) -> Vec<Vec<Option<SourceRange>>> {
+    render(source, width, symbols, styles, false, true).1
+}
+
+fn render(
+    source: &str,
+    width: u16,
+    symbols: &Symbols,
+    styles: Styles,
+    streaming: bool,
+    map_sources: bool,
+) -> (Text<'static>, Vec<Vec<Option<SourceRange>>>) {
     let width = usize::from(width);
     let content_width = width.saturating_sub(GUTTER_WIDTH);
-    let events: Vec<Event<'_>> = Parser::new_ext(source, Options::ENABLE_TABLES).collect();
-    let blocks = parse_blocks(&events, styles, symbols);
+    let mut events = Vec::new();
+    let mut ranges = Vec::new();
+    for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
+        events.push(event);
+        ranges.push(range);
+    }
+    let ctx = ParseCtx {
+        events: &events,
+        ranges: &ranges,
+        source,
+        styles,
+        symbols,
+        map_sources,
+    };
+    let blocks = parse_blocks(&ctx);
     let mut renderer = Renderer {
         width,
         content_width,
         styles,
         symbols: symbols.clone(),
         streaming,
+        map_sources,
         lines: Vec::new(),
     };
     renderer.render_blocks(&blocks);
-    renderer.finish()
+    renderer.finish_with_sources()
+}
+
+struct ParseCtx<'a, 'b> {
+    events: &'a [Event<'b>],
+    ranges: &'a [SourceRange],
+    source: &'a str,
+    styles: Styles,
+    symbols: &'a Symbols,
+    map_sources: bool,
+}
+
+fn union_source_ranges<I>(ranges: I) -> Option<SourceRange>
+where
+    I: IntoIterator<Item = SourceRange>,
+{
+    let mut iter = ranges.into_iter();
+    let first = iter.next()?;
+    let mut start = first.start;
+    let mut end = first.end;
+    for range in iter {
+        start = start.min(range.start);
+        end = end.max(range.end);
+    }
+    Some(start..end)
+}
+
+fn char_sources(
+    source: &str,
+    range: SourceRange,
+    text: &str,
+    force_whole: bool,
+) -> Vec<Option<SourceRange>> {
+    if force_whole || source.get(range.clone()) != Some(text) {
+        return vec![Some(range); text.chars().count()];
+    }
+    let mut position = range.start;
+    text.chars()
+        .map(|ch| {
+            let end = position.saturating_add(ch.len_utf8());
+            let item = position..end;
+            position = end;
+            Some(item)
+        })
+        .collect()
+}
+
+fn push_event_run(
+    ctx: &ParseCtx<'_, '_>,
+    out: &mut Vec<StyledRun>,
+    event_index: usize,
+    text: &str,
+    style: Style,
+    expanded: Option<SourceRange>,
+) {
+    if !ctx.map_sources {
+        push_run(out, text, style);
+        return;
+    }
+    let (range, force_whole) = if let Some(range) = expanded {
+        (range, true)
+    } else {
+        let base = ctx.ranges.get(event_index).cloned().unwrap_or(0..0);
+        let force_whole = ctx.source.get(base.clone()) != Some(text);
+        (base, force_whole)
+    };
+    let sources = char_sources(ctx.source, range, text, force_whole);
+    push_sourced_run(out, text, style, Some(sources));
+}
+
+fn trimmed_line_range(source: &str, range: SourceRange) -> SourceRange {
+    let trimmed = source
+        .get(range.clone())
+        .unwrap_or_default()
+        .trim_end_matches(['\r', '\n']);
+    range.start..range.start.saturating_add(trimmed.len())
 }
 
 #[allow(clippy::too_many_lines)]
-fn parse_blocks(events: &[Event<'_>], styles: Styles, symbols: &Symbols) -> Vec<Block> {
+fn parse_blocks(ctx: &ParseCtx<'_, '_>) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut index = 0usize;
-    while index < events.len() {
-        match &events[index] {
+    while index < ctx.events.len() {
+        match &ctx.events[index] {
             Event::Start(Tag::Paragraph) => {
                 index += 1;
                 let mut spans = Vec::new();
                 collect_inlines(
-                    events,
+                    ctx,
                     &mut index,
                     TagEnd::Paragraph,
-                    styles.assistant_text(),
-                    styles,
+                    ctx.styles.assistant_text(),
+                    None,
                     &mut spans,
                 );
                 blocks.push(Block::Paragraph(spans));
             }
             Event::Start(Tag::Heading { level, .. }) => {
                 let level = heading_level(*level);
-                let base = styles.markdown_heading(level);
+                let base = ctx.styles.markdown_heading(level);
                 let end = TagEnd::Heading(match level {
                     1 => HeadingLevel::H1,
                     2 => HeadingLevel::H2,
@@ -118,17 +247,30 @@ fn parse_blocks(events: &[Event<'_>], styles: Styles, symbols: &Symbols) -> Vec<
                     5 => HeadingLevel::H5,
                     _ => HeadingLevel::H6,
                 });
+                let heading_source = ctx
+                    .ranges
+                    .get(index)
+                    .cloned()
+                    .map(|range| trimmed_line_range(ctx.source, range));
                 index += 1;
                 let mut spans = Vec::new();
-                collect_inlines(events, &mut index, end, base, styles, &mut spans);
+                collect_inlines(
+                    ctx,
+                    &mut index,
+                    end,
+                    base,
+                    heading_source.as_ref(),
+                    &mut spans,
+                );
                 blocks.push(Block::Heading { spans });
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 let language = code_language(kind);
+                let source = ctx.ranges.get(index).cloned().unwrap_or(0..0);
                 index += 1;
                 let mut text = String::new();
-                while index < events.len() {
-                    match &events[index] {
+                while index < ctx.events.len() {
+                    match &ctx.events[index] {
                         Event::End(TagEnd::CodeBlock) => {
                             index += 1;
                             break;
@@ -147,32 +289,50 @@ fn parse_blocks(events: &[Event<'_>], styles: Styles, symbols: &Symbols) -> Vec<
                 if let Some(stripped) = text.strip_suffix('\n') {
                     text = stripped.to_string();
                 }
-                blocks.push(Block::Code { language, text });
+                blocks.push(Block::Code {
+                    language,
+                    text,
+                    source,
+                });
             }
             Event::Start(Tag::List(start)) => {
                 index += 1;
-                parse_list(events, &mut index, *start, 0, styles, symbols, &mut blocks);
+                parse_list(ctx, &mut index, *start, 0, &mut blocks);
             }
             Event::Start(Tag::Table(align)) => {
                 let align = align.clone();
                 index += 1;
-                parse_table(events, &mut index, align, styles, &mut blocks);
+                parse_table(ctx, &mut index, align, &mut blocks);
             }
             Event::Start(Tag::HtmlBlock) => {
                 index += 1;
                 let mut spans = Vec::new();
-                while index < events.len() {
-                    match &events[index] {
+                while index < ctx.events.len() {
+                    match &ctx.events[index] {
                         Event::End(TagEnd::HtmlBlock) => {
                             index += 1;
                             break;
                         }
                         Event::Html(part) | Event::Text(part) => {
-                            push_run(&mut spans, part.as_ref(), styles.assistant_text());
+                            push_event_run(
+                                ctx,
+                                &mut spans,
+                                index,
+                                part.as_ref(),
+                                ctx.styles.assistant_text(),
+                                None,
+                            );
                             index += 1;
                         }
                         Event::SoftBreak | Event::HardBreak => {
-                            push_run(&mut spans, "\n", styles.assistant_text());
+                            push_event_run(
+                                ctx,
+                                &mut spans,
+                                index,
+                                "\n",
+                                ctx.styles.assistant_text(),
+                                None,
+                            );
                             index += 1;
                         }
                         _ => index += 1,
@@ -196,19 +356,23 @@ fn parse_blocks(events: &[Event<'_>], styles: Styles, symbols: &Symbols) -> Vec<
     blocks
 }
 
+fn item_marker_source(ctx: &ParseCtx<'_, '_>, event_index: usize) -> Option<SourceRange> {
+    let start = ctx.ranges.get(event_index)?.start;
+    let line_start = ctx.source[..start].rfind('\n').map_or(0, |index| index + 1);
+    Some(line_start..start)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn parse_list(
-    events: &[Event<'_>],
+    ctx: &ParseCtx<'_, '_>,
     index: &mut usize,
     start: Option<u64>,
     depth: usize,
-    styles: Styles,
-    symbols: &Symbols,
     blocks: &mut Vec<Block>,
 ) {
     let mut number = start.unwrap_or(1);
-    while *index < events.len() {
-        match &events[*index] {
+    while *index < ctx.events.len() {
+        match &ctx.events[*index] {
             Event::End(TagEnd::List(_)) => {
                 *index += 1;
                 break;
@@ -220,9 +384,9 @@ fn parse_list(
                     number = number.saturating_add(1);
                     marker
                 } else {
-                    format!("{} ", symbols.list_bullet)
+                    format!("{} ", ctx.symbols.list_bullet)
                 };
-                parse_list_item(events, index, depth, marker, styles, symbols, blocks);
+                parse_list_item(ctx, index, depth, marker, blocks);
             }
             _ => *index += 1,
         }
@@ -231,23 +395,25 @@ fn parse_list(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn parse_list_item(
-    events: &[Event<'_>],
+    ctx: &ParseCtx<'_, '_>,
     index: &mut usize,
     depth: usize,
     marker: String,
-    styles: Styles,
-    symbols: &Symbols,
     blocks: &mut Vec<Block>,
 ) {
     let mut spans = Vec::new();
     let mut bold = 0usize;
     let mut italic = 0usize;
+    let mut inline_ranges: Vec<SourceRange> = Vec::new();
+    let mut marker_source = None;
     let marker_width = marker.width();
     let mut emitted = false;
-    let base = styles.assistant_text();
+    let base = ctx.styles.assistant_text();
 
-    while *index < events.len() {
-        match &events[*index] {
+    while *index < ctx.events.len() {
+        let event_index = *index;
+        let event = &ctx.events[event_index];
+        match event {
             Event::End(TagEnd::Item) => {
                 *index += 1;
                 break;
@@ -260,6 +426,35 @@ fn parse_list_item(
             }
             Event::End(TagEnd::Paragraph | TagEnd::Link | TagEnd::Image)
             | Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                if matches!(event, Event::Start(Tag::Link { .. } | Tag::Image { .. }))
+                    && let Some(range) = ctx.ranges.get(event_index)
+                {
+                    inline_ranges.push(range.clone());
+                }
+                *index += 1;
+            }
+            Event::End(TagEnd::Strong) => {
+                bold = bold.saturating_sub(1);
+                inline_ranges.pop();
+                *index += 1;
+            }
+            Event::Start(Tag::Strong) => {
+                bold = bold.saturating_add(1);
+                if let Some(range) = ctx.ranges.get(event_index) {
+                    inline_ranges.push(range.clone());
+                }
+                *index += 1;
+            }
+            Event::End(TagEnd::Emphasis) => {
+                italic = italic.saturating_sub(1);
+                inline_ranges.pop();
+                *index += 1;
+            }
+            Event::Start(Tag::Emphasis) => {
+                italic = italic.saturating_add(1);
+                if let Some(range) = ctx.ranges.get(event_index) {
+                    inline_ranges.push(range.clone());
+                }
                 *index += 1;
             }
             Event::Start(Tag::List(nested)) => {
@@ -272,14 +467,16 @@ fn parse_list_item(
                         } else {
                             marker.clone()
                         },
+                        marker_source: if emitted { None } else { marker_source.clone() },
                         spans: std::mem::take(&mut spans),
                     });
                     emitted = true;
                 }
-                parse_list(events, index, *nested, depth + 1, styles, symbols, blocks);
+                parse_list(ctx, index, *nested, depth + 1, blocks);
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 let language = code_language(kind);
+                let code_source = ctx.ranges.get(event_index).cloned().unwrap_or(0..0);
                 *index += 1;
                 if !spans.is_empty() {
                     blocks.push(Block::ListItem {
@@ -289,54 +486,83 @@ fn parse_list_item(
                         } else {
                             marker.clone()
                         },
+                        marker_source: if emitted { None } else { marker_source.clone() },
                         spans: std::mem::take(&mut spans),
                     });
                     emitted = true;
                 }
-                let code = collect_code_block(events, index);
+                let code = collect_code_block(ctx.events, index);
                 blocks.push(Block::Code {
                     language,
                     text: code,
+                    source: code_source,
                 });
             }
-            Event::Start(Tag::Strong) => {
-                bold = bold.saturating_add(1);
-                *index += 1;
-            }
-            Event::End(TagEnd::Strong) => {
-                bold = bold.saturating_sub(1);
-                *index += 1;
-            }
-            Event::Start(Tag::Emphasis) => {
-                italic = italic.saturating_add(1);
-                *index += 1;
-            }
-            Event::End(TagEnd::Emphasis) => {
-                italic = italic.saturating_sub(1);
-                *index += 1;
-            }
             Event::Text(part) => {
-                push_run(
+                if marker_source.is_none() {
+                    marker_source = item_marker_source(ctx, event_index);
+                }
+                let expanded = union_source_ranges(
+                    inline_ranges
+                        .iter()
+                        .cloned()
+                        .chain(ctx.ranges.get(event_index).cloned()),
+                );
+                let expanded = (!inline_ranges.is_empty()).then_some(expanded).flatten();
+                push_event_run(
+                    ctx,
                     &mut spans,
+                    event_index,
                     part.as_ref(),
-                    inline_style(base, bold, italic, false, styles),
+                    inline_style(base, bold, italic, false, ctx.styles),
+                    expanded,
                 );
                 *index += 1;
             }
             Event::Code(code) => {
-                push_run(
+                if marker_source.is_none() {
+                    marker_source = item_marker_source(ctx, event_index);
+                }
+                let expanded = union_source_ranges(
+                    inline_ranges
+                        .iter()
+                        .cloned()
+                        .chain(ctx.ranges.get(event_index).cloned()),
+                );
+                push_event_run(
+                    ctx,
                     &mut spans,
+                    event_index,
                     code.as_ref(),
-                    inline_style(base, bold, italic, true, styles),
+                    inline_style(base, bold, italic, true, ctx.styles),
+                    Some(expanded.unwrap_or_else(|| ctx.ranges[event_index].clone())),
                 );
                 *index += 1;
             }
             Event::SoftBreak | Event::HardBreak => {
-                push_run(&mut spans, "\n", base);
+                push_event_run(
+                    ctx,
+                    &mut spans,
+                    event_index,
+                    "\n",
+                    inline_style(base, bold, italic, false, ctx.styles),
+                    None,
+                );
+                *index += 1;
+            }
+            Event::Html(part) | Event::InlineHtml(part) => {
+                push_event_run(ctx, &mut spans, event_index, part.as_ref(), base, None);
                 *index += 1;
             }
             Event::TaskListMarker(checked) => {
-                push_run(&mut spans, if *checked { "[x] " } else { "[ ] " }, base);
+                push_event_run(
+                    ctx,
+                    &mut spans,
+                    event_index,
+                    if *checked { "[x] " } else { "[ ] " },
+                    base,
+                    Some(ctx.ranges[event_index].clone()),
+                );
                 *index += 1;
             }
             _ => *index += 1,
@@ -351,6 +577,7 @@ fn parse_list_item(
             } else {
                 marker
             },
+            marker_source: if emitted { None } else { marker_source },
             spans,
         });
     }
@@ -383,10 +610,9 @@ fn collect_code_block(events: &[Event<'_>], index: &mut usize) -> String {
 }
 
 fn parse_table(
-    events: &[Event<'_>],
+    ctx: &ParseCtx<'_, '_>,
     index: &mut usize,
     align: Vec<Alignment>,
-    styles: Styles,
     blocks: &mut Vec<Block>,
 ) {
     let mut table = TableBuilder {
@@ -396,8 +622,8 @@ fn parse_table(
         row: Vec::new(),
         in_head: false,
     };
-    while *index < events.len() {
-        match &events[*index] {
+    while *index < ctx.events.len() {
+        match &ctx.events[*index] {
             Event::End(TagEnd::Table) => {
                 *index += 1;
                 flush_table_row(&mut table);
@@ -424,12 +650,12 @@ fn parse_table(
             Event::Start(Tag::TableCell) => {
                 *index += 1;
                 let base = if table.in_head {
-                    styles.markdown_table_header()
+                    ctx.styles.markdown_table_header()
                 } else {
-                    styles.assistant_text()
+                    ctx.styles.assistant_text()
                 };
                 let mut cell = Vec::new();
-                collect_inlines(events, index, TagEnd::TableCell, base, styles, &mut cell);
+                collect_inlines(ctx, index, TagEnd::TableCell, base, None, &mut cell);
                 for run in &mut cell {
                     run.text = run.text.replace('\n', " ");
                 }
@@ -457,43 +683,122 @@ fn flush_table_row(table: &mut TableBuilder) {
     table.rows.push(std::mem::take(&mut table.row));
 }
 
+#[allow(clippy::too_many_lines)]
 fn collect_inlines(
-    events: &[Event<'_>],
+    ctx: &ParseCtx<'_, '_>,
     index: &mut usize,
     stop: TagEnd,
     base: Style,
-    styles: Styles,
+    source_override: Option<&SourceRange>,
     out: &mut Vec<StyledRun>,
 ) {
     let mut bold = 0usize;
     let mut italic = 0usize;
-    while *index < events.len() {
-        let event = &events[*index];
+    let mut inline_ranges: Vec<SourceRange> = Vec::new();
+    while *index < ctx.events.len() {
+        let event_index = *index;
+        let event = &ctx.events[event_index];
         *index += 1;
         match event {
             Event::End(end) if *end == stop => break,
-            Event::Start(Tag::Strong) => bold = bold.saturating_add(1),
-            Event::End(TagEnd::Strong) => bold = bold.saturating_sub(1),
-            Event::Start(Tag::Emphasis) => italic = italic.saturating_add(1),
-            Event::End(TagEnd::Emphasis) => italic = italic.saturating_sub(1),
-            Event::Text(part) => push_run(
-                out,
-                part.as_ref(),
-                inline_style(base, bold, italic, false, styles),
-            ),
-            Event::Code(code) => push_run(
-                out,
-                code.as_ref(),
-                inline_style(base, bold, italic, true, styles),
-            ),
+            Event::Start(Tag::Strong) => {
+                bold = bold.saturating_add(1);
+                if let Some(range) = ctx.ranges.get(event_index) {
+                    inline_ranges.push(range.clone());
+                }
+            }
+            Event::End(TagEnd::Strong) => {
+                bold = bold.saturating_sub(1);
+                inline_ranges.pop();
+            }
+            Event::Start(Tag::Emphasis) => {
+                italic = italic.saturating_add(1);
+                if let Some(range) = ctx.ranges.get(event_index) {
+                    inline_ranges.push(range.clone());
+                }
+            }
+            Event::End(TagEnd::Emphasis) => {
+                italic = italic.saturating_sub(1);
+                inline_ranges.pop();
+            }
+            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                if let Some(range) = ctx.ranges.get(event_index) {
+                    inline_ranges.push(range.clone());
+                }
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                inline_ranges.pop();
+            }
+            Event::Text(part) => {
+                let expanded = if let Some(range) = source_override {
+                    Some(range.clone())
+                } else {
+                    union_source_ranges(
+                        inline_ranges
+                            .iter()
+                            .cloned()
+                            .chain(ctx.ranges.get(event_index).cloned()),
+                    )
+                    .filter(|_| !inline_ranges.is_empty())
+                };
+                push_event_run(
+                    ctx,
+                    out,
+                    event_index,
+                    part.as_ref(),
+                    inline_style(base, bold, italic, false, ctx.styles),
+                    expanded,
+                );
+            }
+            Event::Code(code) => {
+                let expanded = if let Some(range) = source_override {
+                    Some(range.clone())
+                } else {
+                    union_source_ranges(
+                        inline_ranges
+                            .iter()
+                            .cloned()
+                            .chain(ctx.ranges.get(event_index).cloned()),
+                    )
+                };
+                push_event_run(
+                    ctx,
+                    out,
+                    event_index,
+                    code.as_ref(),
+                    inline_style(base, bold, italic, true, ctx.styles),
+                    Some(expanded.unwrap_or_else(|| ctx.ranges[event_index].clone())),
+                );
+            }
             Event::SoftBreak | Event::HardBreak => {
-                push_run(out, "\n", inline_style(base, bold, italic, false, styles));
+                push_event_run(
+                    ctx,
+                    out,
+                    event_index,
+                    "\n",
+                    inline_style(base, bold, italic, false, ctx.styles),
+                    source_override.cloned(),
+                );
             }
             Event::Html(part) | Event::InlineHtml(part) => {
-                push_run(out, part.as_ref(), base);
+                push_event_run(
+                    ctx,
+                    out,
+                    event_index,
+                    part.as_ref(),
+                    base,
+                    source_override.cloned(),
+                );
             }
             Event::TaskListMarker(checked) => {
-                push_run(out, if *checked { "[x] " } else { "[ ] " }, base);
+                push_event_run(
+                    ctx,
+                    out,
+                    event_index,
+                    if *checked { "[x] " } else { "[ ] " },
+                    base,
+                    Some(ctx.ranges[event_index].clone()),
+                );
             }
             Event::Rule => push_run(out, "\n", base),
             _ => {}
@@ -531,18 +836,38 @@ fn inline_style(base: Style, bold: usize, italic: usize, code: bool, styles: Sty
 }
 
 fn push_run(out: &mut Vec<StyledRun>, text: &str, style: Style) {
+    push_sourced_run(out, text, style, None);
+}
+
+fn push_sourced_run(
+    out: &mut Vec<StyledRun>,
+    text: &str,
+    style: Style,
+    sources: Option<Vec<Option<SourceRange>>>,
+) {
     if text.is_empty() {
         return;
     }
     if let Some(last) = out.last_mut()
         && last.style == style
     {
-        last.text.push_str(text);
-        return;
+        match (&mut last.sources, &sources) {
+            (None, None) => {
+                last.text.push_str(text);
+                return;
+            }
+            (Some(last_sources), Some(new_sources)) => {
+                last.text.push_str(text);
+                last_sources.extend(new_sources.iter().cloned());
+                return;
+            }
+            _ => {}
+        }
     }
     out.push(StyledRun {
         text: text.to_string(),
         style,
+        sources,
     });
 }
 
@@ -571,10 +896,15 @@ impl Renderer {
             Block::ListItem {
                 depth,
                 marker,
+                marker_source,
                 spans,
-            } => self.render_list_item(*depth, marker, spans),
-            Block::Code { language, text } => {
-                self.render_code_block(language.as_deref(), text);
+            } => self.render_list_item(*depth, marker, marker_source.as_ref(), spans),
+            Block::Code {
+                language,
+                text,
+                source,
+            } => {
+                self.render_code_block(language.as_deref(), text, source);
             }
             Block::Table {
                 align,
@@ -589,12 +919,19 @@ impl Renderer {
                 self.push_line(&[StyledRun {
                     text: rule,
                     style: self.styles.markdown_table_border(),
+                    sources: None,
                 }]);
             }
         }
     }
 
-    fn render_list_item(&mut self, depth: usize, marker: &str, spans: &[StyledRun]) {
+    fn render_list_item(
+        &mut self,
+        depth: usize,
+        marker: &str,
+        marker_source: Option<&SourceRange>,
+        spans: &[StyledRun],
+    ) {
         let indent = " ".repeat(depth.saturating_mul(LIST_INDENT));
         let indent_width = indent.width();
         let marker_width = marker.width();
@@ -604,32 +941,36 @@ impl Renderer {
             let mut out = Vec::new();
             if index == 0 {
                 if !indent.is_empty() {
-                    out.push(StyledRun {
-                        text: indent.clone(),
-                        style: self.styles.assistant_text(),
-                    });
+                    out.push(StyledRun::plain(
+                        indent.clone(),
+                        self.styles.assistant_text(),
+                    ));
                 }
-                out.push(StyledRun {
-                    text: marker.to_string(),
-                    style: self.styles.markdown_list_marker(),
-                });
+                out.push(sourced_run(
+                    marker.to_string(),
+                    self.styles.markdown_list_marker(),
+                    marker_source,
+                    self.map_sources,
+                ));
             } else if prefix_width > 0 {
-                out.push(StyledRun {
-                    text: " ".repeat(prefix_width),
-                    style: self.styles.assistant_text(),
-                });
+                out.push(StyledRun::plain(
+                    " ".repeat(prefix_width),
+                    self.styles.assistant_text(),
+                ));
             }
             out.extend(line);
             self.push_line(&out);
         }
     }
 
-    fn render_code_block(&mut self, language: Option<&str>, code: &str) {
+    fn render_code_block(&mut self, language: Option<&str>, code: &str, source: &SourceRange) {
         if let Some(language) = language.filter(|language| !language.is_empty()) {
-            self.push_line(&[StyledRun {
-                text: format!("{CODE_INDENT}{language}"),
-                style: self.styles.markdown_code_language(),
-            }]);
+            self.push_line(&[sourced_run(
+                format!("{CODE_INDENT}{language}"),
+                self.styles.markdown_code_language(),
+                Some(source),
+                self.map_sources,
+            )]);
         }
         if code.is_empty() {
             return;
@@ -640,15 +981,17 @@ impl Renderer {
             .max(1);
         for raw in code.split('\n') {
             for part in wrap_plain_line(raw, available) {
-                let mut line = vec![StyledRun {
-                    text: CODE_INDENT.to_string(),
-                    style: self.styles.code_block(),
-                }];
+                let mut line = vec![StyledRun::plain(
+                    CODE_INDENT.to_string(),
+                    self.styles.code_block(),
+                )];
                 if !part.is_empty() {
-                    line.push(StyledRun {
-                        text: part,
-                        style: self.styles.code_block(),
-                    });
+                    line.push(sourced_run(
+                        part,
+                        self.styles.code_block(),
+                        Some(source),
+                        self.map_sources,
+                    ));
                 }
                 self.push_line(&line);
             }
@@ -711,29 +1054,29 @@ impl Renderer {
                 .collect();
             let row_height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
             for visual_row in 0..row_height {
-                let mut line = vec![StyledRun {
-                    text: self.symbols.table_vertical.to_string(),
-                    style: border_style,
-                }];
+                let mut line = vec![StyledRun::plain(
+                    self.symbols.table_vertical.to_string(),
+                    border_style,
+                )];
                 for col in 0..cols {
                     let width = widths[col];
                     let cell_line = wrapped[col].get(visual_row).map_or(&[][..], Vec::as_slice);
                     let used = runs_width(cell_line);
                     let (left_pad, right_pad) =
                         table_padding(width.saturating_sub(used), align.get(col));
-                    line.push(StyledRun {
-                        text: format!(" {}", " ".repeat(left_pad)),
-                        style: self.styles.assistant_text(),
-                    });
+                    line.push(StyledRun::plain(
+                        format!(" {}", " ".repeat(left_pad)),
+                        self.styles.assistant_text(),
+                    ));
                     line.extend(cell_line.iter().cloned());
-                    line.push(StyledRun {
-                        text: format!("{} ", " ".repeat(right_pad)),
-                        style: self.styles.assistant_text(),
-                    });
-                    line.push(StyledRun {
-                        text: self.symbols.table_vertical.to_string(),
-                        style: border_style,
-                    });
+                    line.push(StyledRun::plain(
+                        format!("{} ", " ".repeat(right_pad)),
+                        self.styles.assistant_text(),
+                    ));
+                    line.push(StyledRun::plain(
+                        self.symbols.table_vertical.to_string(),
+                        border_style,
+                    ));
                 }
                 self.push_line(&line);
             }
@@ -774,7 +1117,7 @@ impl Renderer {
             );
         }
         text.push_str(parts[2]);
-        self.push_line(&[StyledRun { text, style }]);
+        self.push_line(&[StyledRun::plain(text, style)]);
     }
 
     fn render_plain_table(&mut self, rows: &[Vec<Vec<StyledRun>>], border_style: Style) {
@@ -800,13 +1143,21 @@ impl Renderer {
         self.lines.push(clip_runs(runs, self.content_width));
     }
 
-    fn finish(self) -> Text<'static> {
+    fn finish_with_sources(self) -> (Text<'static>, Vec<Vec<Option<SourceRange>>>) {
         let prefix_style = if self.streaming {
             self.styles.assistant_prefix_streaming()
         } else {
             self.styles.assistant_prefix()
         };
         let continuation_style = self.styles.assistant_text();
+        let source_lines = if self.map_sources {
+            self.lines
+                .iter()
+                .map(|runs| source_columns_for_line(runs))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut lines = Vec::with_capacity(self.lines.len());
         for (index, runs) in self.lines.into_iter().enumerate() {
             let prefix = if index == 0 {
@@ -829,7 +1180,22 @@ impl Renderer {
             );
             lines.push(Line::from(spans));
         }
-        Text::from(lines)
+        (Text::from(lines), source_lines)
+    }
+}
+
+fn sourced_run(
+    text: impl Into<String>,
+    style: Style,
+    source: Option<&SourceRange>,
+    enabled: bool,
+) -> StyledRun {
+    let text = text.into();
+    let sources = enabled.then(|| vec![source.cloned(); text.chars().count()]);
+    StyledRun {
+        text,
+        style,
+        sources,
     }
 }
 
@@ -880,7 +1246,7 @@ fn wrap_runs(runs: &[StyledRun], max_width: usize) -> Vec<Vec<StyledRun>> {
     let mut lines = Vec::new();
     let mut segment = Vec::new();
     for run in runs {
-        for ch in run.text.chars() {
+        for (index, ch) in run.text.chars().enumerate() {
             if ch == '\n' {
                 wrap_glyph_segment(&segment, width, &mut lines);
                 segment.clear();
@@ -889,6 +1255,12 @@ fn wrap_runs(runs: &[StyledRun], max_width: usize) -> Vec<Vec<StyledRun>> {
                     ch,
                     width: ch.width().unwrap_or(0),
                     style: run.style,
+                    source: run
+                        .sources
+                        .as_ref()
+                        .and_then(|sources| sources.get(index))
+                        .cloned()
+                        .flatten(),
                 });
             }
         }
@@ -898,6 +1270,25 @@ fn wrap_runs(runs: &[StyledRun], max_width: usize) -> Vec<Vec<StyledRun>> {
         lines.push(Vec::new());
     }
     lines
+}
+
+fn source_columns_for_line(runs: &[StyledRun]) -> Vec<Option<SourceRange>> {
+    let mut columns = Vec::new();
+    for run in runs {
+        for (index, ch) in run.text.chars().enumerate() {
+            let source = run
+                .sources
+                .as_ref()
+                .and_then(|sources| sources.get(index))
+                .cloned()
+                .flatten();
+            let width = ch.width().unwrap_or(0);
+            for _ in 0..width {
+                columns.push(source.clone());
+            }
+        }
+    }
+    columns
 }
 
 fn wrap_glyph_segment(glyphs: &[Glyph], width: usize, lines: &mut Vec<Vec<StyledRun>>) {
@@ -912,9 +1303,10 @@ fn wrap_glyph_segment(glyphs: &[Glyph], width: usize, lines: &mut Vec<Vec<Styled
     let mut index = 0usize;
     while index < glyphs.len() {
         if glyphs[index].ch.is_whitespace() {
-            let glyph = glyphs[index];
+            let glyph = glyphs[index].clone();
+            let glyph_width = glyph.width;
             pending.push(glyph);
-            pending_width = pending_width.saturating_add(glyph.width);
+            pending_width = pending_width.saturating_add(glyph_width);
             index += 1;
             continue;
         }
@@ -954,7 +1346,7 @@ fn wrap_glyph_segment(glyphs: &[Glyph], width: usize, lines: &mut Vec<Vec<Styled
                 line.clear();
                 used = 0;
             }
-            line.push(*glyph);
+            line.push(glyph.clone());
             used = used.saturating_add(glyph.width);
         }
     }
@@ -970,14 +1362,18 @@ fn glyph_to_runs(glyphs: &[Glyph]) -> Vec<StyledRun> {
     for glyph in glyphs {
         if let Some(last) = runs.last_mut()
             && last.style == glyph.style
+            && last.sources.is_some() == glyph.source.is_some()
         {
-            let last: &mut StyledRun = last;
             last.text.push(glyph.ch);
+            if let (Some(sources), Some(source)) = (last.sources.as_mut(), &glyph.source) {
+                sources.push(Some(source.clone()));
+            }
             continue;
         }
         runs.push(StyledRun {
             text: glyph.ch.to_string(),
             style: glyph.style,
+            sources: glyph.source.clone().map(|source| vec![Some(source)]),
         });
     }
     runs
@@ -991,34 +1387,54 @@ fn clip_runs(runs: &[StyledRun], max_width: usize) -> Vec<StyledRun> {
     let mut out = Vec::new();
     for run in runs {
         let mut text = String::new();
-        for ch in run.text.chars() {
+        let mut sources = run.sources.as_ref().map(|_| Vec::new());
+        for (index, ch) in run.text.chars().enumerate() {
             let width = ch.width().unwrap_or(0);
             if used.saturating_add(width) > max_width {
-                actual_push(&mut out, &text, run.style);
+                actual_push(&mut out, &text, run.style, sources);
                 return out;
             }
             used = used.saturating_add(width);
             text.push(ch);
+            if let (Some(out_sources), Some(in_sources)) = (&mut sources, &run.sources) {
+                out_sources.push(in_sources.get(index).cloned().flatten());
+            }
         }
-        actual_push(&mut out, &text, run.style);
+        actual_push(&mut out, &text, run.style, sources);
     }
     out
 }
 
-fn actual_push(out: &mut Vec<StyledRun>, text: &str, style: Style) {
+fn actual_push(
+    out: &mut Vec<StyledRun>,
+    text: &str,
+    style: Style,
+    sources: Option<Vec<Option<SourceRange>>>,
+) {
     if text.is_empty() {
         return;
     }
     if let Some(last) = out.last_mut()
         && last.style == style
     {
-        last.text.push_str(text);
-    } else {
-        out.push(StyledRun {
-            text: text.to_string(),
-            style,
-        });
+        match (&mut last.sources, &sources) {
+            (None, None) => {
+                last.text.push_str(text);
+                return;
+            }
+            (Some(last_sources), Some(new_sources)) => {
+                last.text.push_str(text);
+                last_sources.extend(new_sources.iter().cloned());
+                return;
+            }
+            _ => {}
+        }
     }
+    out.push(StyledRun {
+        text: text.to_string(),
+        style,
+        sources,
+    });
 }
 
 fn clip_plain(text: &str, max_width: usize) -> String {
@@ -1237,6 +1653,113 @@ mod tests {
             rendered_text(&plain).replace(['•', ' '], "")
         );
         assert_fits(&markdown, width);
+    }
+
+    fn line_content(text: &Text<'_>, index: usize) -> String {
+        text.lines[index]
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>()
+            .chars()
+            .skip(GUTTER_WIDTH)
+            .collect()
+    }
+
+    fn find_rendered(text: &Text<'_>, needle: &str) -> Option<(usize, usize, usize)> {
+        for (index, _) in text.lines.iter().enumerate() {
+            let content = line_content(text, index);
+            if let Some(byte) = content.find(needle) {
+                let start = content[..byte].chars().count();
+                return Some((index, start, start + needle.chars().count()));
+            }
+        }
+        None
+    }
+
+    fn source_slice(
+        source: &str,
+        columns: &[Vec<Option<SourceRange>>],
+        line: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<String> {
+        let mut range: Option<SourceRange> = None;
+        for column in start..end {
+            let Some(Some(item)) = columns.get(line).and_then(|line| line.get(column)) else {
+                continue;
+            };
+            match &mut range {
+                Some(existing) => {
+                    existing.start = existing.start.min(item.start);
+                    existing.end = existing.end.max(item.end);
+                }
+                None => range = Some(item.clone()),
+            }
+        }
+        range.and_then(|range| source.get(range).map(str::to_string))
+    }
+
+    #[test]
+    fn source_columns_map_rendered_content_back_to_markdown() -> Result<(), &'static str> {
+        let source = "# Title\n\nA **bold** and `code` word.\n\n- item *em*\n\n```rust\nlet x = 1;\n```\n\n| Name | Value |\n| --- | --- |\n| **Zeta** | `qzx` |";
+        let width = 80;
+        let rendered = text(source, width, &symbols(), styles(), false);
+        let columns = source_columns(source, width, &symbols(), styles());
+        assert_eq!(rendered.lines.len(), columns.len());
+
+        let (line, start, end) = find_rendered(&rendered, "Title").ok_or("heading rendered")?;
+        assert_eq!(
+            source_slice(source, &columns, line, start, end).as_deref(),
+            Some("# Title")
+        );
+        let (line, start, end) = find_rendered(&rendered, "bold").ok_or("bold rendered")?;
+        assert_eq!(
+            source_slice(source, &columns, line, start, end).as_deref(),
+            Some("**bold**")
+        );
+        let (line, start, end) = find_rendered(&rendered, "code").ok_or("code rendered")?;
+        assert_eq!(
+            source_slice(source, &columns, line, start, end).as_deref(),
+            Some("`code`")
+        );
+        let (line, start, end) = find_rendered(&rendered, "word").ok_or("word rendered")?;
+        assert_eq!(
+            source_slice(source, &columns, line, start, end).as_deref(),
+            Some("word")
+        );
+        let (line, start, _) = find_rendered(&rendered, "item").ok_or("item rendered")?;
+        let line_end = columns[line].len();
+        assert_eq!(
+            source_slice(source, &columns, line, 0, line_end).as_deref(),
+            Some("- item *em*")
+        );
+        assert_eq!(
+            source_slice(source, &columns, line, start, start + 4).as_deref(),
+            Some("item")
+        );
+        let (line, start, end) = find_rendered(&rendered, "let x").ok_or("code block rendered")?;
+        assert_eq!(
+            source_slice(source, &columns, line, start, end).as_deref(),
+            Some("```rust\nlet x = 1;\n```")
+        );
+        let (line, zeta_start, zeta_end) =
+            find_rendered(&rendered, "Zeta").ok_or("table cell rendered")?;
+        assert_eq!(
+            source_slice(source, &columns, line, zeta_start, zeta_end).as_deref(),
+            Some("**Zeta**")
+        );
+        let (_, qzx_start, qzx_end) =
+            find_rendered(&rendered, "qzx").ok_or("table code rendered")?;
+        assert_eq!(
+            source_slice(source, &columns, line, zeta_start, qzx_end).as_deref(),
+            Some("**Zeta** | `qzx`")
+        );
+        assert_eq!(
+            source_slice(source, &columns, line, qzx_start, qzx_end).as_deref(),
+            Some("`qzx`")
+        );
+        Ok(())
     }
 
     #[test]

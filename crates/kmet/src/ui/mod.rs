@@ -89,6 +89,7 @@ fn draw_conversation(
     app.conversation_area = inner;
     app.entry_bounds.clear();
     app.conversation_cells.clear();
+    app.conversation_rows = vec![None; usize::from(inner.height)];
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -150,13 +151,16 @@ fn draw_conversation(
             let skipped =
                 u16::try_from((isize::try_from(visible_y).unwrap_or(isize::MAX) - y).max(0))
                     .unwrap_or(u16::MAX);
-            let visible = ratatui::layout::Rect::new(
-                inner.x,
-                visible_y,
-                inner.width,
-                visible_bottom.saturating_sub(visible_y),
-            );
+            let visible_height = visible_bottom.saturating_sub(visible_y);
+            let visible =
+                ratatui::layout::Rect::new(inner.x, visible_y, inner.width, visible_height);
             app.entry_bounds.push((index, visible_y, visible_bottom));
+            for offset in 0..visible_height {
+                let rel_row = usize::from(visible_y.saturating_add(offset).saturating_sub(inner.y));
+                if let Some(slot) = app.conversation_rows.get_mut(rel_row) {
+                    *slot = Some((index, usize::from(skipped.saturating_add(offset))));
+                }
+            }
             frame.render_widget(paragraph.scroll((skipped, 0)), visible);
         }
         y = bottom + 1;

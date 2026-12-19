@@ -185,6 +185,7 @@ pub(crate) struct App {
     pub(crate) entry_bounds: Vec<(usize, u16, u16)>,
     pub(crate) selection: Option<TextSelection>,
     pub(crate) conversation_cells: Vec<Vec<String>>,
+    pub(crate) conversation_rows: Vec<Option<(usize, usize)>>,
     pub(crate) symbols: Symbols,
     themes: Vec<Theme>,
     theme_index: usize,
@@ -246,6 +247,7 @@ impl App {
             entry_bounds: Vec::new(),
             selection: None,
             conversation_cells: Vec::new(),
+            conversation_rows: Vec::new(),
             symbols: Symbols::from_settings(settings),
             themes,
             theme_index: 0,
@@ -321,6 +323,7 @@ impl App {
         self.entry_bounds.clear();
         self.selection = None;
         self.conversation_cells.clear();
+        self.conversation_rows.clear();
         self.thinking_index = None;
         self.thinking_started = None;
         self.turn_started = None;
@@ -749,14 +752,17 @@ impl App {
         let area = self.conversation_area;
         let start = selection.anchor.min(selection.focus);
         let end = selection.anchor.max(selection.focus);
-        let mut rows = Vec::new();
+        let styles = crate::ui::styles::Styles::new(self.theme().palette);
+        let mut segments = Vec::new();
+        let mut active_assistant: Option<(usize, usize, usize)> = None;
+        let mut assistant_map: Option<(
+            usize,
+            Vec<Vec<Option<crate::ui::components::markdown::SourceRange>>>,
+        )> = None;
+
         for row in start.row..=end.row {
-            let Some(cells) = self
-                .conversation_cells
-                .get(usize::from(row.saturating_sub(area.y)))
-            else {
-                continue;
-            };
+            let rel_row = usize::from(row.saturating_sub(area.y));
+            let row_entry = self.conversation_rows.get(rel_row).copied().flatten();
             let start_col = if row == start.row {
                 start.col.saturating_sub(area.x)
             } else {
@@ -767,15 +773,79 @@ impl App {
             } else {
                 area.width.saturating_sub(1)
             };
+
+            let Some((entry_index, local_line)) = row_entry else {
+                flush_assistant_range(&self.entries, &mut active_assistant, &mut segments);
+                segments.push(String::new());
+                continue;
+            };
+
+            let is_assistant = matches!(
+                self.entries.get(entry_index).map(|entry| &entry.kind),
+                Some(EntryKind::Assistant(_))
+            );
+            if is_assistant {
+                if active_assistant
+                    .as_ref()
+                    .is_none_or(|(index, _, _)| *index != entry_index)
+                {
+                    flush_assistant_range(&self.entries, &mut active_assistant, &mut segments);
+                    assistant_map =
+                        self.entries
+                            .get(entry_index)
+                            .and_then(|entry| match &entry.kind {
+                                EntryKind::Assistant(text) => Some((
+                                    entry_index,
+                                    crate::ui::components::markdown::source_columns(
+                                        text,
+                                        area.width,
+                                        &self.symbols,
+                                        styles,
+                                    ),
+                                )),
+                                _ => None,
+                            });
+                }
+                if let Some((index, map)) = assistant_map.as_ref()
+                    && *index == entry_index
+                    && end_col >= 2
+                {
+                    let content_start = usize::from(start_col).saturating_sub(2);
+                    let content_end = usize::from(end_col).saturating_sub(2);
+                    if let Some(columns) = map.get(local_line) {
+                        for col in content_start..=content_end {
+                            if let Some(Some(range)) = columns.get(col) {
+                                match &mut active_assistant {
+                                    Some((_, source_start, source_end)) => {
+                                        *source_start = (*source_start).min(range.start);
+                                        *source_end = (*source_end).max(range.end);
+                                    }
+                                    None => {
+                                        active_assistant =
+                                            Some((entry_index, range.start, range.end));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            flush_assistant_range(&self.entries, &mut active_assistant, &mut segments);
+            let Some(cells) = self.conversation_cells.get(rel_row) else {
+                continue;
+            };
             let mut line = String::new();
             for col in start_col..=end_col {
                 if let Some(cell) = cells.get(usize::from(col)) {
                     line.push_str(cell);
                 }
             }
-            rows.push(line.trim_end().to_string());
+            segments.push(line.trim_end().to_string());
         }
-        rows.join("\n").trim_end().to_string()
+        flush_assistant_range(&self.entries, &mut active_assistant, &mut segments);
+        segments.join("\n").trim_end().to_string()
     }
 
     fn scroll_up(&mut self, lines: usize) {
@@ -1065,6 +1135,7 @@ impl App {
                 self.max_scroll = 0;
                 self.selection = None;
                 self.conversation_cells.clear();
+                self.conversation_rows.clear();
                 self.thinking_index = None;
                 self.thinking_started = None;
                 self.turn_started = None;
@@ -2132,6 +2203,23 @@ fn resume_op(base: &SessionRequest, session_id: Id, interactive: bool) -> Op {
     }
 }
 
+fn flush_assistant_range(
+    entries: &[Entry],
+    active: &mut Option<(usize, usize, usize)>,
+    segments: &mut Vec<String>,
+) {
+    let Some((entry_index, source_start, source_end)) = active.take() else {
+        return;
+    };
+    if let Some(Entry {
+        kind: EntryKind::Assistant(text),
+    }) = entries.get(entry_index)
+        && let Some(slice) = text.get(source_start..source_end)
+    {
+        segments.push(slice.to_string());
+    }
+}
+
 fn entries_from_messages(messages: &[Message]) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut tool_indices: HashMap<String, usize> = HashMap::new();
@@ -2482,15 +2570,13 @@ async fn run_ui(
                     "Failed to copy model output: {error}"
                 ))),
             },
-            Action::CopySelection(text) => match clipboard::copy_text(&text) {
-                Ok(method) => app.push_entry(EntryKind::Info(format!(
-                    "Copied selection ({} chars) via {method}.",
-                    text.chars().count()
-                ))),
-                Err(error) => app.push_entry(EntryKind::Error(format!(
-                    "Failed to copy selection: {error}"
-                ))),
-            },
+            Action::CopySelection(text) => {
+                if let Err(error) = clipboard::copy_text(&text) {
+                    app.push_entry(EntryKind::Error(format!(
+                        "Failed to copy selection: {error}"
+                    )));
+                }
+            }
             Action::LoadWidget(load) => {
                 spawn_widget_load(load, client, &widget_tx, Arc::clone(&model_catalog));
             }
@@ -4059,6 +4145,62 @@ mod tests {
 
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.selection.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn mouse_selection_copies_assistant_markdown_source() -> Result<()> {
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        let raw = "**bold** and `code`";
+        app.push_entry(EntryKind::Assistant(raw.into()));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+
+        let rendered = buffer_text(terminal.backend().buffer());
+        let row = rendered
+            .lines()
+            .position(|line| line.contains("bold and code"))
+            .ok_or_else(|| anyhow::anyhow!("assistant line missing"))?;
+        let line = rendered
+            .lines()
+            .nth(row)
+            .ok_or_else(|| anyhow::anyhow!("assistant line text missing"))?;
+        let pick = |needle: &str| -> Result<u16> {
+            let byte = line
+                .find(needle)
+                .ok_or_else(|| anyhow::anyhow!("missing rendered text: {needle}"))?;
+            Ok(u16::try_from(line[..byte].chars().count())?)
+        };
+        let select = |app: &mut App, start: u16, end: u16| -> Action {
+            let _ = app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: start,
+                row: u16::try_from(row).unwrap_or_default(),
+                modifiers: KeyModifiers::NONE,
+            });
+            let _ = app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: end,
+                row: u16::try_from(row).unwrap_or_default(),
+                modifiers: KeyModifiers::NONE,
+            });
+            app.handle_mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: end,
+                row: u16::try_from(row).unwrap_or_default(),
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        let bold = pick("bold")?;
+        let action = select(&mut app, bold, bold + 3);
+        assert!(matches!(action, Action::CopySelection(text) if text == "**bold**"));
+
+        let code = pick("code")?;
+        let action = select(&mut app, code, code + 3);
+        assert!(matches!(action, Action::CopySelection(text) if text == "`code`"));
+        assert_eq!(app.entries.len(), 1);
         Ok(())
     }
 
