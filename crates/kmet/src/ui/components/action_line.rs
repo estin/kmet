@@ -43,12 +43,29 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
     } else {
         format!("{queued} queued · ")
     };
-    let lead = format!("{symbol} {queue_label}{action}");
     let width = usize::from(area.width);
-    let lead_text = truncate_to_width(&lead, width);
-    let mut spans = vec![Span::styled(lead_text.clone(), styles.accent())];
+    let mut spans = Vec::new();
+    let mut remaining = width;
+    for (text, style) in [
+        (format!("{symbol} "), styles.accent()),
+        (queue_label, styles.info()),
+        (action.to_string(), styles.accent()),
+    ] {
+        if remaining == 0 {
+            break;
+        }
+        let text_width = text.width();
+        let rendered = truncate_to_width(&text, remaining);
+        let rendered_width = rendered.width();
+        if !rendered.is_empty() {
+            spans.push(Span::styled(rendered, style));
+            remaining -= rendered_width;
+        }
+        if rendered_width < text_width {
+            break;
+        }
+    }
 
-    let remaining = width.saturating_sub(lead_text.width());
     if remaining > 0 {
         let detail = format!(" (esc / ctrl-c to interrupt · {}s)", elapsed.as_secs());
         let detail_text = truncate_to_width(&detail, remaining);

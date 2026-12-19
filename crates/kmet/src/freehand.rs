@@ -2,12 +2,13 @@
 //! the system prompt and the single Bash tool stay outside the transcript.
 
 use std::{
+    collections::VecDeque,
     env,
     fmt::Write as _,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -179,6 +180,7 @@ async fn serve_session(
     let mut meter = Meter::default();
     'session: while let Some(msg) = ops.recv().await {
         let id = msg.id;
+        let is_steer = matches!(&msg.op, Op::Steer(_));
         match msg.op {
             Op::StartSession(_) => {
                 start_session(&mut info, &transcript, &events, id);
@@ -217,37 +219,25 @@ async fn serve_session(
                     session_persisted = false;
                 }
             }
-            Op::UserInput(text) => {
-                let Some(prefix) = ensure_session_prefix(
+            Op::UserInput(text) | Op::Steer(text) => {
+                let mut queued = VecDeque::from([(id, text, is_steer)]);
+                if !handle_queued_user_inputs(
+                    &mut queued,
+                    &backend,
+                    &mut info,
                     &mut session_prefix,
                     &mut is_new_session,
-                    &info,
                     &transcript,
                     &agent,
+                    &model_catalog,
                     &events,
-                    id,
-                ) else {
-                    continue;
-                };
-                prepare_user_turn(
+                    &mut ops,
+                    &mut meter,
                     store.as_deref(),
-                    &mut info,
                     &mut session_persisted,
-                    &text,
-                    &events,
-                    id,
-                );
-                let context = TurnContext {
-                    client: backend.as_ref(),
-                    info: &info,
-                    transcript: &transcript,
-                    prefix,
-                    model_catalog: Some(&model_catalog),
-                    settings: &agent,
-                    events: &events,
-                    store: session_persisted.then_some(store.as_deref()).flatten(),
-                };
-                if !handle_user_turn(&context, &mut meter, text, id, &mut ops).await {
+                )
+                .await
+                {
                     break 'session;
                 }
             }
@@ -263,15 +253,66 @@ async fn serve_session(
     let _ = events.send(event_msg(Evt::Goodbye, None));
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn handle_queued_user_inputs(
+    queued: &mut VecDeque<(Id, String, bool)>,
+    backend: &Arc<dyn ChatClient>,
+    info: &mut SessionInfo,
+    session_prefix: &mut Option<StablePrefix>,
+    is_new_session: &mut bool,
+    transcript: &Transcript,
+    agent: &AgentSettings,
+    model_catalog: &SharedCatalog,
+    events: &Events,
+    ops: &mut mpsc::Receiver<OpMsg>,
+    meter: &mut Meter,
+    store: Option<&SessionStore>,
+    session_persisted: &mut bool,
+) -> bool {
+    while let Some((turn_id, text, echo)) = queued.pop_front() {
+        let Some(prefix) = ensure_session_prefix(
+            session_prefix,
+            is_new_session,
+            info,
+            transcript,
+            agent,
+            events,
+            turn_id,
+        ) else {
+            continue;
+        };
+        if echo {
+            emit(events, turn_id, Evt::UserInput(text.clone()));
+        }
+        prepare_user_turn(store, info, session_persisted, &text, events, turn_id);
+        let context = TurnContext {
+            client: backend.as_ref(),
+            info,
+            transcript,
+            prefix,
+            model_catalog: Some(model_catalog),
+            settings: agent,
+            events,
+            store: session_persisted.then_some(store).flatten(),
+        };
+        let Some(leftover) = handle_user_turn(&context, meter, text, turn_id, ops).await else {
+            return false;
+        };
+        queued.extend(leftover.into_iter().map(|(id, text)| (id, text, true)));
+    }
+    true
+}
+
 async fn handle_user_turn(
     context: &TurnContext<'_>,
     meter: &mut Meter,
     text: String,
     id: Id,
     ops: &mut mpsc::Receiver<OpMsg>,
-) -> bool {
+) -> Option<VecDeque<(Id, String)>> {
     emit(context.events, id, Evt::TurnStart { turn_id: id });
-    let turn = run_turn(context, meter, text, id);
+    let pending = Arc::new(Mutex::new(VecDeque::new()));
+    let turn = run_turn(context, meter, text, id, &pending);
     tokio::pin!(turn);
     let (status, steps) = loop {
         tokio::select! {
@@ -279,8 +320,11 @@ async fn handle_user_turn(
                 Ok(steps) => (TurnEndStatus::Completed, steps),
                 Err(error) => (TurnEndStatus::Error(format!("{error:#}").into()), 0),
             },
-            msg = ops.recv() => match msg.map(|msg| msg.op) {
-                Some(Op::Interrupt) => {
+            msg = ops.recv() => match msg {
+                Some(OpMsg {
+                    op: Op::Interrupt,
+                    ..
+                }) => {
                     if let Err(error) = context.transcript.restore() {
                         emit(
                             context.events,
@@ -290,8 +334,21 @@ async fn handle_user_turn(
                     }
                     break (TurnEndStatus::Interrupted { reason: None }, 0);
                 }
-                Some(Op::Shutdown) | None => return false,
-                _ => emit(
+                Some(OpMsg {
+                    id: input_id,
+                    op: Op::Steer(text),
+                }) => {
+                    pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push_back((input_id, text));
+                }
+                Some(OpMsg {
+                    op: Op::Shutdown,
+                    ..
+                })
+                | None => return None,
+                Some(_) => emit(
                     context.events,
                     id,
                     Evt::Info("Wait for the running turn.".into()),
@@ -308,7 +365,12 @@ async fn handle_user_turn(
             steps,
         },
     );
-    true
+    let leftover = std::mem::take(
+        &mut *pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    Some(leftover)
 }
 
 fn prepare_user_turn(
@@ -817,11 +879,19 @@ async fn run_tool_calls(
     (results, ran_tool)
 }
 
+fn drain_pending(pending: &Arc<Mutex<VecDeque<(Id, String)>>>) -> Vec<(Id, String)> {
+    let mut queue = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    queue.drain(..).collect()
+}
+
 async fn run_turn(
     context: &TurnContext<'_>,
     meter: &mut Meter,
     text: String,
     id: Id,
+    pending: &Arc<Mutex<VecDeque<(Id, String)>>>,
 ) -> Result<usize> {
     let TurnContext {
         client,
@@ -889,12 +959,21 @@ async fn run_turn(
         } else {
             None
         };
-        let done = results.is_empty();
+        let queued_inputs = if ran_tool {
+            drain_pending(pending)
+        } else {
+            Vec::new()
+        };
+        let done = results.is_empty() && queued_inputs.is_empty();
         let mut added = vec![reply];
-        if !done {
+        if !results.is_empty() {
             added.push(Message::user(Content::Parts(results)));
         }
         added.push(meter.record_turn(usage, context_limit, model_cost.as_ref()));
+        for (input_id, input_text) in queued_inputs {
+            added.push(Message::user_text(input_text.clone()));
+            emit(events, input_id, Evt::UserInput(input_text));
+        }
         save_step(
             transcript,
             *store,
@@ -1108,6 +1187,10 @@ async fn bash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_pending() -> Arc<Mutex<VecDeque<(Id, String)>>> {
+        Arc::new(Mutex::new(VecDeque::new()))
+    }
     use ante_llm::{
         error::LlmError,
         types::{ChatRequest, ChatResponseStream},
@@ -1209,7 +1292,15 @@ mod tests {
             events: &events,
             store: None,
         };
-        run_turn(&context, &mut Meter::default(), "task".into(), Id::op()).await?;
+        let pending = empty_pending();
+        run_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &pending,
+        )
+        .await?;
         drop(events);
         let mut emitted = Vec::new();
         while let Some(msg) = rx.recv().await {
@@ -1301,6 +1392,88 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn queued_steer_is_sent_after_tool_call() -> Result<()> {
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let client = FakeModel {
+            command: "sleep 0.1 && echo tool output".into(),
+            requests: Mutex::default(),
+        };
+        let info = SessionInfo::default();
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (ops_tx, mut ops_rx) = mpsc::channel(4);
+        let steer_tx = ops_tx.clone();
+        let steer_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = steer_tx
+                .send(ante_protocol_shape::op_msg(Op::Steer(
+                    "queued guidance".into(),
+                )))
+                .await;
+        });
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: None,
+        };
+        let leftover = handle_user_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &mut ops_rx,
+        )
+        .await;
+        let leftover = leftover.ok_or_else(|| anyhow::anyhow!("turn should keep running"))?;
+        assert!(leftover.is_empty());
+        steer_task.await?;
+        drop(events);
+        let mut emitted = Vec::new();
+        while let Some(msg) = rx.recv().await {
+            emitted.push(msg);
+        }
+        assert!(emitted.iter().any(|msg| matches!(
+            &msg.event,
+            Evt::UserInput(text) if text == "queued guidance"
+        )));
+
+        let requests = client
+            .requests
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(requests.len(), 2);
+        let second = requests
+            .get(1)
+            .ok_or_else(|| anyhow::anyhow!("missing second request"))?;
+        let guidance = second
+            .messages
+            .iter()
+            .position(|message| {
+                message.role == Role::User && message.content.as_text() == "queued guidance"
+            })
+            .ok_or_else(|| anyhow::anyhow!("missing queued guidance in next request"))?;
+        let tool_result = second
+            .messages
+            .iter()
+            .position(|message| {
+                message
+                    .content
+                    .parts()
+                    .iter()
+                    .any(|part| matches!(part, ContentPart::ToolResult(_)))
+            })
+            .ok_or_else(|| anyhow::anyhow!("missing tool result in next request"))?;
+        assert!(guidance > tool_result);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn normal_steps_write_append_records() -> Result<()> {
         use crate::session_store::SessionStoreConfig;
 
@@ -1343,7 +1516,15 @@ mod tests {
             events: &events,
             store: Some(&store),
         };
-        run_turn(&context, &mut Meter::default(), "task".into(), Id::op()).await?;
+        let pending = empty_pending();
+        run_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &pending,
+        )
+        .await?;
 
         let saved = transcript.load()?;
         let loaded = store.load_transcript(&info.session_id)?;
@@ -1586,7 +1767,15 @@ mod tests {
             events: &events,
             store: Some(&store),
         };
-        run_turn(&context, &mut Meter::default(), "task".into(), Id::op()).await?;
+        let pending = empty_pending();
+        run_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &pending,
+        )
+        .await?;
 
         let saved = transcript.load()?;
         let loaded = store.load_transcript(&info.session_id)?;
@@ -1768,11 +1957,13 @@ mod tests {
             store: None,
         };
 
+        let pending = empty_pending();
         run_turn(
             &context,
             &mut Meter::default(),
             "latest task".into(),
             Id::op(),
+            &pending,
         )
         .await?;
         let requests = client

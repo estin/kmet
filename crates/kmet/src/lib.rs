@@ -889,30 +889,13 @@ impl App {
         self.follow_tail = true;
         if self.is_busy() {
             self.queued_messages.push_back(text.clone());
-            self.push_entry(EntryKind::QueuedUser(text));
-            Action::None
+            self.push_entry(EntryKind::QueuedUser(text.clone()));
+            Action::send(Op::Steer(text))
         } else {
             self.push_entry(EntryKind::User(text.clone()));
             self.begin_turn();
             Action::send(Op::UserInput(text))
         }
-    }
-
-    fn start_next_queued(&mut self) -> Action {
-        let Some(text) = self.queued_messages.pop_front() else {
-            return Action::None;
-        };
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| matches!(&entry.kind, EntryKind::QueuedUser(queued) if queued == &text))
-        {
-            entry.kind = EntryKind::User(text.clone());
-        }
-        self.scroll = 0;
-        self.follow_tail = true;
-        self.begin_turn();
-        Action::send(Op::UserInput(text))
     }
 
     fn handle_slash_command(&mut self, slash: &str) -> Action {
@@ -1453,9 +1436,34 @@ impl App {
         }
     }
 
+    fn accept_queued_user_input(&mut self, text: &str) {
+        let Some(position) = self
+            .queued_messages
+            .iter()
+            .position(|queued| queued == text)
+        else {
+            return;
+        };
+        self.queued_messages.remove(position);
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| matches!(&entry.kind, EntryKind::QueuedUser(queued) if queued == text))
+        {
+            entry.kind = EntryKind::User(text.to_string());
+        }
+        if self.is_busy() {
+            self.state = RunState::Thinking;
+            self.streaming = false;
+            self.thinking_index = None;
+            self.thinking_started = None;
+        }
+    }
+
     fn on_event(&mut self, event: Evt) {
         match event {
             Evt::SessionStart(info) | Evt::SessionUpdated(info) => self.apply_session_info(&info),
+            Evt::UserInput(text) => self.accept_queued_user_input(&text),
             Evt::TurnStart { .. } => {
                 self.turn_started.get_or_insert_with(Instant::now);
                 self.state = RunState::Thinking;
@@ -2015,9 +2023,8 @@ async fn run_ui(
         tokio::pin!(tick);
         let action = tokio::select! {
             Some(message) = client.next_event() => {
-                let turn_ended = matches!(message.event, Evt::TurnEnd { .. });
                 app.on_event(message.event);
-                if turn_ended { app.start_next_queued() } else { Action::None }
+                Action::None
             }
             Some(update) = widget_rx.recv() => {
                 app.apply_widget_update(update, model_catalog.get());
@@ -2485,7 +2492,7 @@ mod tests {
     }
 
     #[test]
-    fn prompts_submitted_during_a_turn_are_sent_in_order_after_turn_end() {
+    fn queued_prompts_are_steered_and_shown_until_consumed() {
         let mut app = test_app();
         app.set_input("first turn".into());
         assert!(
@@ -2493,9 +2500,13 @@ mod tests {
         );
 
         app.set_input("second turn".into());
-        assert!(matches!(app.submit_input(), Action::None));
+        assert!(
+            matches!(app.submit_input(), Action::Send(op) if matches!(&*op, Op::Steer(text) if text == "second turn"))
+        );
         app.set_input("third turn".into());
-        assert!(matches!(app.submit_input(), Action::None));
+        assert!(
+            matches!(app.submit_input(), Action::Send(op) if matches!(&*op, Op::Steer(text) if text == "third turn"))
+        );
         assert_eq!(app.queued_message_count(), 2);
         assert!(
             matches!(&app.entries[1].kind, EntryKind::QueuedUser(text) if text == "second turn")
@@ -2513,37 +2524,22 @@ mod tests {
         assert!(rendered.contains("second turn"));
         assert!(rendered.contains("third turn"));
 
+        app.on_event(Evt::UserInput("second turn".into()));
+        assert_eq!(app.queued_message_count(), 1);
+        assert!(matches!(&app.entries[1].kind, EntryKind::User(text) if text == "second turn"));
+        assert!(app.is_busy());
+        assert_eq!(app.state, RunState::Thinking);
+
         app.on_event(Evt::TurnEnd {
             turn_id: Id::op(),
             status: TurnEndStatus::Completed,
             steps: 1,
         });
-        assert!(
-            matches!(app.start_next_queued(), Action::Send(op) if matches!(&*op, Op::UserInput(text) if text == "second turn"))
-        );
         assert_eq!(app.queued_message_count(), 1);
-        assert!(matches!(&app.entries[1].kind, EntryKind::User(text) if text == "second turn"));
-        assert!(app.is_busy());
 
-        app.on_event(Evt::TurnEnd {
-            turn_id: Id::op(),
-            status: TurnEndStatus::Error("failed".into()),
-            steps: 0,
-        });
-        assert!(
-            matches!(app.start_next_queued(), Action::Send(op) if matches!(&*op, Op::UserInput(text) if text == "third turn"))
-        );
+        app.on_event(Evt::UserInput("third turn".into()));
         assert_eq!(app.queued_message_count(), 0);
         assert!(matches!(&app.entries[2].kind, EntryKind::User(text) if text == "third turn"));
-        assert!(app.is_busy());
-
-        app.on_event(Evt::TurnEnd {
-            turn_id: Id::op(),
-            status: TurnEndStatus::Interrupted { reason: None },
-            steps: 0,
-        });
-        assert!(matches!(app.start_next_queued(), Action::None));
-        assert!(!app.is_busy());
     }
 
     #[test]
@@ -2788,6 +2784,36 @@ mod tests {
         let hint_cell = &buffer[(u16::try_from(hint_x).unwrap_or(0), 7)];
         assert_eq!(hint_cell.symbol(), "(");
         assert_eq!(hint_cell.fg, Theme::dark().palette.muted);
+        Ok(())
+    }
+
+    #[test]
+    fn queued_action_line_uses_info_color() -> Result<()> {
+        let backend = TestBackend::new(120, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.set_input("first turn".into());
+        let _ = app.submit_input();
+        app.set_input("second turn".into());
+        let _ = app.submit_input();
+        app.turn_started = Instant::now().checked_sub(Duration::from_secs(3));
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let row: Vec<&str> = (0..120).map(|x| buffer[(x, 7)].symbol()).collect();
+        let text = row.join("");
+        let Some(queue_pos) = text.find("1 queued") else {
+            anyhow::bail!("queue label missing: {text}");
+        };
+        let queue_x = u16::try_from(text[..queue_pos].chars().count())?;
+        assert_eq!(buffer[(queue_x, 7)].fg, Theme::dark().palette.info);
+        assert_eq!(buffer[(queue_x, 7)].symbol(), "1");
+
+        let Some(action_pos) = text.find("Thinking") else {
+            anyhow::bail!("action label missing: {text}");
+        };
+        let action_x = u16::try_from(text[..action_pos].chars().count())?;
+        assert_eq!(buffer[(action_x, 7)].fg, Theme::dark().palette.accent);
         Ok(())
     }
 

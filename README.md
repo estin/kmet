@@ -4,8 +4,9 @@ Kmet is named for a historical Slavic term for a member of the warrior or
 noble-retainer class. Its meaning varied by region and period. This project
 uses the name for a loyal worker who executes difficult assignments.
 
-While a turn runs, submitted messages queue in order and start after each
-turn ends. The composer stays available for the next message.
+While a turn runs, submitted messages queue in order. Kmet sends queued
+messages into the turn after the current tool call, or as the next turn when
+no tool call follows. The composer stays available for the next message.
 
 Kmet runs a local [FreeHand](https://github.com/microsoft/FreeHand) coding agent in a terminal interface. The model has
 one tool, Bash, and manages its own conversation context. The conversation is
