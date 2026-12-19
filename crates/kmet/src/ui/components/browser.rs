@@ -102,12 +102,10 @@ pub(crate) fn draw(
             lines.push(Line::default());
         }
         let detail = if let Some(item) = browser.hovered_item() {
-            match (&item.hover_detail, &item.detail) {
-                (Some(hover), Some(detail)) => format!("{hover} · {detail}"),
-                (Some(hover), None) => hover.clone(),
-                (None, Some(detail)) => detail.clone(),
-                (None, None) => String::new(),
-            }
+            item.hover_detail
+                .clone()
+                .or_else(|| item.detail.clone())
+                .unwrap_or_default()
         } else {
             browser
                 .selected_item()

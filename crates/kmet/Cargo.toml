@@ -20,7 +20,6 @@ anyhow.workspace = true
 bonfig.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
-humantime.workspace = true
 ratatui.workspace = true
 regex.workspace = true
 reqwest.workspace = true

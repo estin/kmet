@@ -2301,9 +2301,9 @@ fn spawn_widget_load(
 fn session_browser_columns() -> Vec<BrowserColumn> {
     vec![
         BrowserColumn::fill("Name"),
-        BrowserColumn::fixed("Created", 20),
-        BrowserColumn::fixed("Last turn", 20),
-        BrowserColumn::fixed("Model", 18),
+        BrowserColumn::fixed("Created", 8),
+        BrowserColumn::fixed("Last turn", 10),
+        BrowserColumn::fixed("Model", 32),
     ]
 }
 
@@ -2315,18 +2315,41 @@ fn format_session_time(timestamp: DateTime<Utc>) -> String {
 }
 
 fn format_human_session_time(timestamp: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    if let Ok(age) = now.signed_duration_since(timestamp).to_std() {
-        format!(
-            "{} ago",
-            humantime::format_duration(Duration::from_secs(age.as_secs()))
-        )
-    } else if let Ok(ahead) = timestamp.signed_duration_since(now).to_std() {
-        format!(
-            "in {}",
-            humantime::format_duration(Duration::from_secs(ahead.as_secs()))
-        )
+    let duration = now
+        .signed_duration_since(timestamp)
+        .to_std()
+        .or_else(|_| timestamp.signed_duration_since(now).to_std())
+        .unwrap_or(Duration::ZERO);
+    format_rough_duration(duration)
+}
+
+fn format_rough_duration(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs < 60 {
+        let rounded =
+            u64::try_from((duration.as_millis().saturating_add(500)) / 1000).unwrap_or(u64::MAX);
+        if rounded >= 60 {
+            "1m".to_string()
+        } else {
+            format!("{rounded}s")
+        }
+    } else if secs < 3_600 {
+        let minutes = (secs + 30) / 60;
+        if minutes >= 60 {
+            "1h".to_string()
+        } else {
+            format!("{minutes}m")
+        }
+    } else if secs < 86_400 {
+        let hours = (secs + 1_800) / 3_600;
+        if hours >= 24 {
+            "1d".to_string()
+        } else {
+            format!("{hours}h")
+        }
     } else {
-        format_session_time(timestamp)
+        let days = (secs + 43_200) / 86_400;
+        format!("{days}d")
     }
 }
 
@@ -2344,15 +2367,7 @@ fn session_browser_item(
     let now = Utc::now();
     let created = format_human_session_time(summary.created_at, now);
     let last_turn = format_human_session_time(summary.last_turn_at, now);
-    let hover_detail = Some(format!(
-        "Created {} · Last turn {}",
-        format_session_time(summary.created_at),
-        format_session_time(summary.last_turn_at)
-    ));
-    let mut detail_parts = vec![
-        summary.id.to_string(),
-        format!("{}/{}", summary.provider, summary.model),
-    ];
+    let mut detail_parts = vec![format!("{}/{}", summary.provider, summary.model)];
     if let Some(branch) = summary
         .git_branch
         .as_deref()
@@ -2360,6 +2375,14 @@ fn session_browser_item(
     {
         detail_parts.push(branch.to_string());
     }
+    let detail_tail = detail_parts.join(" · ");
+    let created_abs = format_session_time(summary.created_at);
+    let last_turn_abs = format_session_time(summary.last_turn_at);
+    let detail = Some(format!("{} · {detail_tail}", summary.id));
+    let hover_detail = Some(format!(
+        "{} · Created {created_abs} · Last turn {last_turn_abs} · {detail_tail}",
+        summary.id
+    ));
     let search_text = format!(
         "{} {} {} {}",
         summary.id,
@@ -2371,7 +2394,7 @@ fn session_browser_item(
         value: summary.id.to_string(),
         cells: vec![title, created, last_turn, summary.model.clone()],
         subtitle,
-        detail: Some(detail_parts.join(" · ")),
+        detail,
         hover_detail,
         search_text,
         active: active_session == Some(summary.id),
@@ -4043,13 +4066,22 @@ mod tests {
     }
 
     #[test]
-    fn session_times_use_humantime_relative_format() -> Result<()> {
+    fn session_times_use_one_rounded_unit() -> Result<()> {
         let now = DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")?.with_timezone(&Utc);
         let past = DateTime::parse_from_rfc3339("2026-12-18T10:30:00Z")?.with_timezone(&Utc);
         let future = DateTime::parse_from_rfc3339("2026-12-19T12:05:00Z")?.with_timezone(&Utc);
-        assert_eq!(format_human_session_time(past, now), "1day 1h 30m ago");
-        assert_eq!(format_human_session_time(future, now), "in 5m");
-        assert_eq!(format_human_session_time(now, now), "0s ago");
+        assert_eq!(format_human_session_time(past, now), "1d");
+        assert_eq!(format_human_session_time(future, now), "5m");
+        assert_eq!(format_human_session_time(now, now), "0s");
+
+        let format_age = |secs: u64| format_rough_duration(Duration::from_secs(secs));
+        assert_eq!(format_age(45), "45s");
+        assert_eq!(format_age(12 * 60), "12m");
+        assert_eq!(format_age(3 * 3_600), "3h");
+        assert_eq!(format_age(2 * 86_400), "2d");
+        assert_eq!(format_age(59 * 60 + 40), "1h");
+        assert_eq!(format_age(23 * 3_600 + 50 * 60), "1d");
+        assert_eq!(format_age(2 * 86_400 + 13 * 3_600), "3d");
         Ok(())
     }
 
@@ -4059,7 +4091,7 @@ mod tests {
         first_id: Id,
         rendered: &str,
     ) -> Result<()> {
-        assert!(rendered.contains("ago"));
+        assert!(!rendered.contains("ago"));
         let created_abs = format_session_time(
             DateTime::parse_from_rfc3339("2026-12-17T09:00:00Z")?.with_timezone(&Utc),
         );
@@ -4100,8 +4132,23 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         let hovered = render_buffer_text(terminal, app)?;
-        assert!(hovered.contains(&format!("Created {created_abs}")));
-        assert!(hovered.contains("Last turn "));
+        let created_label = format!("Created {created_abs}");
+        let hovered_line = hovered
+            .lines()
+            .find(|line| line.contains(&created_label))
+            .ok_or_else(|| anyhow::anyhow!("missing absolute created time"))?;
+        let id_text = first_id.to_string();
+        let id_pos = hovered_line
+            .find(&id_text)
+            .ok_or_else(|| anyhow::anyhow!("missing session id in hover footer"))?;
+        let created_pos = hovered_line
+            .find(&created_label)
+            .ok_or_else(|| anyhow::anyhow!("missing absolute created time in hover footer"))?;
+        let last_pos = hovered_line
+            .find("Last turn ")
+            .ok_or_else(|| anyhow::anyhow!("missing absolute last-turn time in hover footer"))?;
+        assert!(id_pos < created_pos);
+        assert!(created_pos < last_pos);
         Ok(())
     }
 
@@ -4142,7 +4189,7 @@ mod tests {
             cwd: project.clone(),
             git_branch: Some("master".into()),
             provider: "openai".into(),
-            model: "claude-sonnet-4".into(),
+            model: "claude-sonnet-4-5-20250929".into(),
             effort: None,
             title: Some("UI polish".into()),
         })?;
@@ -4171,6 +4218,7 @@ mod tests {
         assert!(rendered.contains("Last turn"));
         assert!(rendered.contains("Auth refactor"));
         assert!(rendered.contains("UI polish"));
+        assert!(rendered.contains("claude-sonnet-4-5-20250929"));
         assert!(!rendered.contains("Unique conversation line"));
         assert_session_browser_style_and_hover(&mut app, &mut terminal, first_id, &rendered)?;
 
