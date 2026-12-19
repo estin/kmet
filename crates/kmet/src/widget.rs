@@ -3,6 +3,8 @@
 use ante_protocol_shape::{Effort, ModelSpec};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::session_store::{SearchHit, SearchQuery, SessionSummary};
+
 /// Identifies which command owns an interactive widget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WidgetTarget {
@@ -21,16 +23,25 @@ pub(crate) enum WidgetPlacement {
     Popup,
 }
 
-/// Async data request triggered when a widget opens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Async data request triggered when a widget opens or refreshes.
+#[derive(Clone, Debug)]
 pub(crate) enum WidgetLoad {
     Models,
+    Sessions,
+    SessionSearch(SearchQuery),
+    CommandSearch(SearchQuery),
 }
 
 /// Async result delivered back to an open widget.
 #[derive(Debug)]
 pub(crate) enum WidgetUpdate {
     Models(Result<Vec<ModelSpec>, String>),
+    Sessions(Result<Vec<SessionSummary>, String>),
+    SessionSearch {
+        query: String,
+        result: Result<Vec<SearchHit>, String>,
+    },
+    CommandSearch(Result<Vec<SearchHit>, String>),
 }
 
 /// One selectable entry in a [`Picker`].
@@ -611,6 +622,36 @@ impl Browser {
         };
         browser.set_items(items);
         browser
+    }
+
+    pub(crate) fn loading(
+        target: WidgetTarget,
+        title: impl Into<String>,
+        empty_message: impl Into<String>,
+        search_empty_message: impl Into<String>,
+        columns: Vec<BrowserColumn>,
+        supports_search: bool,
+        message: impl Into<String>,
+    ) -> Self {
+        let mut browser = Self::new(
+            target,
+            title,
+            empty_message,
+            search_empty_message,
+            columns,
+            supports_search,
+            Vec::new(),
+        );
+        browser.state = BrowserState::Loading(message.into());
+        browser
+    }
+
+    pub(crate) fn set_loading(&mut self, message: impl Into<String>) {
+        self.state = BrowserState::Loading(message.into());
+    }
+
+    pub(crate) fn set_error(&mut self, error: impl Into<String>) {
+        self.state = BrowserState::Error(error.into());
     }
 
     pub(crate) fn with_initial_query(mut self, query: impl Into<String>) -> Self {

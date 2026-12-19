@@ -12,8 +12,8 @@ use std::{
 
 use ante_llm::types::{ContentPart, Message, Role};
 use ante_protocol_shape::{
-    ContextWindow, Effort, Evt, Id, ModelSpec, Op, SessionInfo, SessionRequest, SessionUpdate,
-    ToolEnd, ToolUpdate, ToolUse, TurnEndStatus, Usage,
+    ContextWindow, Effort, EventMsg, Evt, Id, ModelSpec, Op, SessionInfo, SessionRequest,
+    SessionUpdate, ToolEnd, ToolUpdate, ToolUse, TurnEndStatus, Usage,
 };
 use anyhow::{Context as _, Result, bail};
 use crossterm::{
@@ -61,8 +61,8 @@ use skills::{Skill, SkillCatalog, skill_prompt};
 use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
 use widget::{
-    Browser, BrowserColumn, BrowserItem, InteractiveWidget, Picker, PickerItem, Popup, PopupRow,
-    WidgetEvent, WidgetLoad, WidgetTarget, WidgetUpdate,
+    Browser, BrowserColumn, BrowserItem, BrowserMode, InteractiveWidget, Picker, PickerItem, Popup,
+    PopupRow, WidgetEvent, WidgetLoad, WidgetTarget, WidgetUpdate,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -894,10 +894,7 @@ impl App {
                     self.begin_archive(target, &value);
                     Action::None
                 }
-                WidgetEvent::Search { target, query } => {
-                    self.apply_widget_search(target, &query);
-                    Action::None
-                }
+                WidgetEvent::Search { target, query } => self.start_widget_search(target, &query),
             };
         }
         if !self.is_busy()
@@ -1078,25 +1075,26 @@ impl App {
     }
 
     fn submit_input(&mut self) -> Action {
-        let text = self.input.trim().to_string();
-        if text.is_empty() {
+        let original = self.input.clone();
+        let trimmed = original.trim();
+        if trimmed.is_empty() {
             return Action::None;
         }
-        if self.is_busy() && text.starts_with('/') {
+        if self.is_busy() && trimmed.starts_with('/') {
             self.push_entry(EntryKind::Info(
                 "Commands are not available while a turn is running.".into(),
             ));
             return Action::None;
         }
-        self.history.push(&text);
-        if let Some(slash) = text.strip_prefix('/') {
+        self.history.push(&original);
+        if let Some(slash) = trimmed.strip_prefix('/') {
             self.input.clear();
             self.cursor = 0;
             self.suggest.reset();
             return self.handle_slash_command(slash);
         }
         if self.session_name.is_none() {
-            let first_line = text.lines().next().unwrap_or_default().trim();
+            let first_line = trimmed.lines().next().unwrap_or_default().trim();
             if !first_line.is_empty() {
                 self.session_name = Some(first_line.to_string());
             }
@@ -1106,13 +1104,13 @@ impl App {
         self.scroll = 0;
         self.follow_tail = true;
         if self.is_busy() {
-            self.queued_messages.push_back(text.clone());
-            self.push_entry(EntryKind::QueuedUser(text.clone()));
-            Action::send(Op::Steer(text))
+            self.queued_messages.push_back(original.clone());
+            self.push_entry(EntryKind::QueuedUser(original.clone()));
+            Action::send(Op::Steer(original))
         } else {
-            self.push_entry(EntryKind::User(text.clone()));
+            self.push_entry(EntryKind::User(original.clone()));
             self.begin_turn();
-            Action::send(Op::UserInput(text))
+            Action::send(Op::UserInput(original))
         }
     }
 
@@ -1145,16 +1143,10 @@ impl App {
             "editor" | "edit" => Action::OpenEditor,
             "copy" => self.command_copy(),
             "model" | "models" => self.command_model(rest),
-            "session" | "sessions" => {
-                self.command_sessions(rest);
-                Action::None
-            }
+            "session" | "sessions" => self.command_sessions(rest),
             "rename" => self.command_rename(rest),
             "resume" => self.command_resume(rest),
-            "search" => {
-                self.command_search(rest);
-                Action::None
-            }
+            "search" => self.command_search(rest),
             "delete" => {
                 self.command_delete(rest);
                 Action::None
@@ -1224,11 +1216,23 @@ impl App {
             self.model_id = model_id.to_string();
             self.context = None;
         }
-        if let Some(effort) = effort {
-            self.base_request.effort = Some(effort);
-        }
+        let unsupported_effort = self
+            .available_models
+            .iter()
+            .find(|model| model.id == model_id)
+            .and_then(|model| model.supported_efforts.as_deref())
+            .is_some_and(<[Effort]>::is_empty);
+        let effective_effort = if let Some(effort) = effort {
+            Some(effort)
+        } else if unsupported_effort {
+            None
+        } else {
+            self.base_request.effort
+        };
+        self.base_request.effort = effective_effort;
         self.base_request.model = Some(model_id.to_string());
-        let effort_note = effort.map_or_else(String::new, |effort| format!(" · effort {effort}"));
+        let effort_note =
+            effective_effort.map_or_else(String::new, |effort| format!(" · effort {effort}"));
         self.push_entry(EntryKind::Info(format!(
             "Model changed to {model_id}{effort_note}"
         )));
@@ -1236,7 +1240,7 @@ impl App {
             model: Some(ModelSpec {
                 id: model_id.to_string(),
                 context_limit,
-                effort,
+                effort: effective_effort,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1275,7 +1279,7 @@ impl App {
         match key.code {
             KeyCode::Char('y' | 'Y') | KeyCode::Enter if !control && !alt => {
                 if let Some(confirm) = self.archive_confirm.take() {
-                    self.archive_confirmed(&confirm);
+                    return self.archive_confirmed(&confirm);
                 }
             }
             KeyCode::Char('n' | 'N') | KeyCode::Esc => self.archive_confirm = None,
@@ -1327,16 +1331,16 @@ impl App {
         });
     }
 
-    fn archive_confirmed(&mut self, confirm: &ArchiveConfirm) {
+    fn archive_confirmed(&mut self, confirm: &ArchiveConfirm) -> Action {
         let Some(store) = self.store.clone() else {
             self.push_entry(EntryKind::Error("Session store is disabled.".into()));
-            return;
+            return Action::None;
         };
         if self.active_session == Some(confirm.id) {
             self.push_entry(EntryKind::Error(
                 "Cannot archive the active session. Use /clear first.".into(),
             ));
-            return;
+            return Action::None;
         }
         let label = if confirm.title == "(untitled)" {
             confirm.id.to_string()
@@ -1346,82 +1350,60 @@ impl App {
         match store.archive(&confirm.id) {
             Ok(()) => {
                 self.push_entry(EntryKind::Info(format!("Archived session {label}")));
-                self.refresh_session_browser();
+                self.refresh_session_browser()
             }
-            Err(error) => self.push_entry(EntryKind::Error(format!(
-                "Failed to archive session: {error}"
-            ))),
-        }
-    }
-
-    fn refresh_session_browser(&mut self) {
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        let sessions = match store.list_sessions(&ListFilter {
-            cwd: Some(self.project_path.clone()),
-        }) {
-            Ok(sessions) => sessions,
             Err(error) => {
-                self.push_entry(EntryKind::Error(error.to_string()));
-                return;
+                self.push_entry(EntryKind::Error(format!(
+                    "Failed to archive session: {error}"
+                )));
+                Action::None
             }
-        };
-        let active_session = self.active_session;
-        let items = sessions
-            .iter()
-            .map(|summary| session_browser_item(summary, active_session, None))
-            .collect();
-        let search_query = match self.widget.as_mut() {
-            Some(InteractiveWidget::Browser(browser))
-                if browser.target == WidgetTarget::Session =>
-            {
-                browser.set_items(items);
-                browser
-                    .is_showing_search_results()
-                    .then(|| browser.query.clone())
-            }
-            _ => None,
-        };
-        if let Some(query) = search_query {
-            self.apply_widget_search(WidgetTarget::Session, &query);
         }
     }
 
-    fn apply_widget_search(&mut self, target: WidgetTarget, query: &str) {
+    fn refresh_session_browser(&mut self) -> Action {
+        if self.store.is_none() {
+            return Action::None;
+        }
+        if let Some(InteractiveWidget::Browser(browser)) = self.widget.as_mut()
+            && browser.target == WidgetTarget::Session
+        {
+            browser.set_loading("Refreshing sessions...");
+            return Action::LoadWidget(WidgetLoad::Sessions);
+        }
+        Action::None
+    }
+
+    fn session_search_query(&self, query: &str) -> SearchQuery {
+        SearchQuery {
+            pattern: query.to_string(),
+            cwd: Some(self.project_path.clone()),
+            limit: 100,
+            ..SearchQuery::default()
+        }
+    }
+
+    fn start_widget_search(&mut self, target: WidgetTarget, query: &str) -> Action {
         match target {
-            WidgetTarget::Model => {}
+            WidgetTarget::Model => Action::None,
             WidgetTarget::Session => {
-                let Some(store) = &self.store else {
+                if self.store.is_none() {
                     if let Some(InteractiveWidget::Browser(browser)) = self.widget.as_mut() {
                         browser.set_search_error("Session store is disabled.");
                     }
-                    return;
-                };
-                let search_query = SearchQuery {
-                    pattern: query.to_string(),
-                    cwd: Some(self.project_path.clone()),
-                    limit: 100,
-                    ..SearchQuery::default()
-                };
-                let result = store.search(&search_query);
-                let active_session = self.active_session;
-                if let Some(InteractiveWidget::Browser(browser)) = self.widget.as_mut()
-                    && browser.target == WidgetTarget::Session
-                {
-                    match result {
-                        Ok(hits) => {
-                            let items = session_search_browser_items(&hits, active_session);
-                            browser.set_search_results(items);
-                        }
-                        Err(error) => browser.set_search_error(error.to_string()),
-                    }
+                    return Action::None;
                 }
+                Action::LoadWidget(WidgetLoad::SessionSearch(self.session_search_query(query)))
             }
         }
     }
 
-    fn apply_widget_update(&mut self, update: WidgetUpdate, catalog: Option<&models_dev::Catalog>) {
+    #[allow(clippy::too_many_lines)]
+    fn apply_widget_update(
+        &mut self,
+        update: WidgetUpdate,
+        catalog: Option<&models_dev::Catalog>,
+    ) -> Action {
         match update {
             WidgetUpdate::Models(Ok(mut models)) => {
                 let prices = catalog.map_or_else(HashMap::new, |catalog| {
@@ -1453,6 +1435,7 @@ impl App {
                     }
                     picker.set_items(items);
                 }
+                Action::None
             }
             WidgetUpdate::Models(Err(error)) => {
                 if let Some(InteractiveWidget::Picker(picker)) = self.widget.as_mut()
@@ -1460,37 +1443,95 @@ impl App {
                 {
                     picker.set_error(format!("{error} (use /model <id> to set manually)"));
                 }
+                Action::None
+            }
+            WidgetUpdate::Sessions(Ok(sessions)) => {
+                let active_session = self.active_session;
+                let items = sessions
+                    .iter()
+                    .map(|summary| session_browser_item(summary, active_session, None))
+                    .collect();
+                let search_query = match self.widget.as_mut() {
+                    Some(InteractiveWidget::Browser(browser))
+                        if browser.target == WidgetTarget::Session =>
+                    {
+                        browser.set_items(items);
+                        browser
+                            .is_showing_search_results()
+                            .then(|| browser.query.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(query) = search_query {
+                    Action::LoadWidget(WidgetLoad::SessionSearch(self.session_search_query(&query)))
+                } else {
+                    Action::None
+                }
+            }
+            WidgetUpdate::Sessions(Err(error)) => {
+                if let Some(InteractiveWidget::Browser(browser)) = self.widget.as_mut()
+                    && browser.target == WidgetTarget::Session
+                {
+                    browser.set_error(format!("Failed to load sessions: {error}"));
+                }
+                Action::None
+            }
+            WidgetUpdate::SessionSearch { query, result } => {
+                let active_session = self.active_session;
+                if let Some(InteractiveWidget::Browser(browser)) = self.widget.as_mut()
+                    && browser.target == WidgetTarget::Session
+                    && browser.mode == BrowserMode::Search
+                    && browser.query == query
+                {
+                    match result {
+                        Ok(hits) => {
+                            let items = session_search_browser_items(&hits, active_session);
+                            browser.set_search_results(items);
+                        }
+                        Err(error) => browser.set_search_error(error),
+                    }
+                }
+                Action::None
+            }
+            WidgetUpdate::CommandSearch(result) => {
+                match result {
+                    Ok(hits) if hits.is_empty() => {
+                        self.push_entry(EntryKind::Info("No sessions matched.".into()));
+                    }
+                    Ok(hits) => {
+                        let lines: Vec<String> = hits
+                            .iter()
+                            .map(|hit| {
+                                let title = hit.summary.title.as_deref().unwrap_or("(untitled)");
+                                format!("{} · {title} · {}", hit.summary.id, hit.snippet)
+                            })
+                            .collect();
+                        self.push_entry(EntryKind::Info(lines.join("\n")));
+                    }
+                    Err(error) => self.push_entry(EntryKind::Error(error)),
+                }
+                Action::None
             }
         }
     }
 
-    fn command_sessions(&mut self, rest: &str) {
-        let Some(store) = &self.store else {
+    fn command_sessions(&mut self, rest: &str) -> Action {
+        if self.store.is_none() {
             self.push_entry(EntryKind::Error("Session store is disabled.".into()));
-            return;
-        };
-        match store.list_sessions(&ListFilter {
-            cwd: Some(self.project_path.clone()),
-        }) {
-            Ok(sessions) => {
-                let items: Vec<BrowserItem> = sessions
-                    .iter()
-                    .map(|summary| session_browser_item(summary, self.active_session, None))
-                    .collect();
-                let browser = Browser::new(
-                    WidgetTarget::Session,
-                    "Sessions",
-                    "No sessions for this directory.",
-                    "No sessions matched that content.",
-                    session_browser_columns(),
-                    true,
-                    items,
-                )
-                .with_initial_query(rest.trim());
-                self.widget = Some(InteractiveWidget::Browser(browser));
-            }
-            Err(error) => self.push_entry(EntryKind::Error(error.to_string())),
+            return Action::None;
         }
+        let browser = Browser::loading(
+            WidgetTarget::Session,
+            "Sessions",
+            "No sessions for this directory.",
+            "No sessions matched that content.",
+            session_browser_columns(),
+            true,
+            "Loading sessions...",
+        )
+        .with_initial_query(rest.trim());
+        self.widget = Some(InteractiveWidget::Browser(browser));
+        Action::LoadWidget(WidgetLoad::Sessions)
     }
 
     fn last_assistant_output(&self) -> Option<&str> {
@@ -1673,32 +1714,17 @@ impl App {
         }
     }
 
-    fn command_search(&mut self, rest: &str) {
-        let Some(store) = &self.store else {
+    fn command_search(&mut self, rest: &str) -> Action {
+        if self.store.is_none() {
             self.push_entry(EntryKind::Error("Session store is disabled.".into()));
-            return;
-        };
+            return Action::None;
+        }
         let query = SearchQuery {
             pattern: rest.to_string(),
             cwd: Some(self.project_path.clone()),
             ..SearchQuery::default()
         };
-        match store.search(&query) {
-            Ok(hits) if hits.is_empty() => {
-                self.push_entry(EntryKind::Info("No sessions matched.".into()));
-            }
-            Ok(hits) => {
-                let lines: Vec<String> = hits
-                    .iter()
-                    .map(|hit| {
-                        let title = hit.summary.title.as_deref().unwrap_or("(untitled)");
-                        format!("{} · {title} · {}", hit.summary.id, hit.snippet)
-                    })
-                    .collect();
-                self.push_entry(EntryKind::Info(lines.join("\n")));
-            }
-            Err(error) => self.push_entry(EntryKind::Error(error.to_string())),
-        }
+        Action::LoadWidget(WidgetLoad::CommandSearch(query))
     }
 
     fn command_delete(&mut self, rest: &str) {
@@ -2161,15 +2187,13 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
 }
 
 fn combine_prompt(argument: Option<&str>, stdin: &str) -> String {
-    let argument = argument
-        .map(str::trim)
-        .filter(|argument| !argument.is_empty());
-    let stdin = stdin.trim();
-    match (argument, stdin.is_empty()) {
-        (Some(argument), false) => format!("{argument}\n\n{stdin}"),
-        (Some(argument), true) => argument.to_string(),
-        (None, false) => stdin.to_string(),
-        (None, true) => String::new(),
+    let has_argument = argument.is_some_and(|argument| !argument.trim().is_empty());
+    let has_stdin = !stdin.trim().is_empty();
+    match (argument, has_argument, has_stdin) {
+        (Some(argument), true, true) => format!("{argument}\n\n{stdin}"),
+        (Some(argument), true, false) => argument.to_string(),
+        (_, _, true) => stdin.to_string(),
+        _ => String::new(),
     }
 }
 
@@ -2183,7 +2207,7 @@ fn read_noninteractive_prompt(argument: Option<&str>) -> Result<String> {
             .context("read prompt from stdin")?;
     }
     let prompt = combine_prompt(argument, &piped);
-    if prompt.is_empty() {
+    if prompt.trim().is_empty() {
         bail!("No prompt provided for non-interactive mode; pass a prompt or pipe text to stdin");
     }
     Ok(prompt)
@@ -2397,16 +2421,16 @@ pub async fn run() -> Result<()> {
         None
     };
     let model_catalog = models_dev::shared_catalog();
-    let catalog_target = Arc::clone(&model_catalog);
+    let catalog_target = model_catalog.clone();
     tokio::spawn(async move {
-        models_dev::load_shared(&catalog_target).await;
+        let _ = models_dev::load_shared(&catalog_target).await;
     });
     let mut client = freehand::start(
         &request,
         &settings,
         store.clone(),
         Arc::clone(&skills),
-        Arc::clone(&model_catalog),
+        model_catalog.clone(),
     )?;
     let initial_session = match async {
         if let Some(id) = resume_id {
@@ -2503,6 +2527,18 @@ async fn open_external_editor(
     Ok(keys)
 }
 
+fn handle_agent_event(app: &mut App, message: Option<EventMsg>) -> Action {
+    if let Some(message) = message {
+        app.on_event(message.event);
+        Action::None
+    } else {
+        app.push_entry(EntryKind::Error(
+            "Agent event channel closed unexpectedly.".into(),
+        ));
+        Action::Quit
+    }
+}
+
 async fn run_ui(
     terminal: &mut DefaultTerminal,
     client: &mut Client,
@@ -2532,13 +2568,10 @@ async fn run_ui(
         let tick = tokio::time::sleep(Duration::from_millis(100));
         tokio::pin!(tick);
         let action = tokio::select! {
-            Some(message) = client.next_event() => {
-                app.on_event(message.event);
-                Action::None
-            }
+            message = client.next_event() => handle_agent_event(&mut app, message),
             Some(update) = widget_rx.recv() => {
-                app.apply_widget_update(update, model_catalog.get());
-                Action::None
+                let catalog = model_catalog.cached();
+                app.apply_widget_update(update, catalog.as_deref())
             }
             Some(event) = keys.receiver.recv() => match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
@@ -2578,7 +2611,14 @@ async fn run_ui(
                 }
             }
             Action::LoadWidget(load) => {
-                spawn_widget_load(load, client, &widget_tx, Arc::clone(&model_catalog));
+                spawn_widget_load(
+                    load,
+                    client,
+                    &widget_tx,
+                    model_catalog.clone(),
+                    app.store.clone(),
+                    app.project_path.clone(),
+                );
             }
         }
 
@@ -2608,6 +2648,8 @@ fn spawn_widget_load(
     client: &Client,
     tx: &tokio::sync::mpsc::UnboundedSender<WidgetUpdate>,
     catalog: models_dev::SharedCatalog,
+    store: Option<Arc<SessionStore>>,
+    project_path: PathBuf,
 ) {
     match load {
         WidgetLoad::Models => {
@@ -2629,6 +2671,75 @@ fn spawn_widget_load(
                     Err(_) => Err("Timed out while loading models.".into()),
                 };
                 let _ = tx.send(WidgetUpdate::Models(result));
+            });
+        }
+        WidgetLoad::Sessions => {
+            let Some(store) = store else {
+                let _ = tx.send(WidgetUpdate::Sessions(Err(
+                    "Session store is disabled.".into()
+                )));
+                return;
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = match tokio::task::spawn_blocking(move || {
+                    store
+                        .list_sessions(&ListFilter {
+                            cwd: Some(project_path),
+                        })
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("Session listing failed: {error}")),
+                };
+                let _ = tx.send(WidgetUpdate::Sessions(result));
+            });
+        }
+        WidgetLoad::SessionSearch(query) => {
+            let query_text = query.pattern.clone();
+            let Some(store) = store else {
+                let _ = tx.send(WidgetUpdate::SessionSearch {
+                    query: query_text,
+                    result: Err("Session store is disabled.".into()),
+                });
+                return;
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = match tokio::task::spawn_blocking(move || {
+                    store.search(&query).map_err(|error| error.to_string())
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("Session search failed: {error}")),
+                };
+                let _ = tx.send(WidgetUpdate::SessionSearch {
+                    query: query_text,
+                    result,
+                });
+            });
+        }
+        WidgetLoad::CommandSearch(query) => {
+            let Some(store) = store else {
+                let _ = tx.send(WidgetUpdate::CommandSearch(Err(
+                    "Session store is disabled.".into(),
+                )));
+                return;
+            };
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = match tokio::task::spawn_blocking(move || {
+                    store.search(&query).map_err(|error| error.to_string())
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) => Err(format!("Session search failed: {error}")),
+                };
+                let _ = tx.send(WidgetUpdate::CommandSearch(result));
             });
         }
     }
@@ -3013,10 +3124,11 @@ mod tests {
 
         assert_eq!(
             combine_prompt(Some("question"), "\n context \n"),
-            "question\n\ncontext"
+            "question\n\n\n context \n"
         );
-        assert_eq!(combine_prompt(None, " context "), "context");
-        assert_eq!(combine_prompt(Some("question"), "  "), "question");
+        assert_eq!(combine_prompt(None, " context "), " context ");
+        assert_eq!(combine_prompt(Some("  question  "), "  "), "  question  ");
+        assert_eq!(combine_prompt(Some("  "), " context "), " context ");
         assert_eq!(combine_prompt(None, "  "), "");
         assert!(HELP.contains("-p, --print"));
         assert!(HELP.contains("--output-format"));
@@ -3194,6 +3306,22 @@ mod tests {
             app.handle_slash_command(&format!("export {missing} md {}", missing_target.display()));
         assert!(!missing_target.exists());
         Ok(())
+    }
+
+    #[test]
+    fn prompt_submission_preserves_original_whitespace() {
+        let mut app = test_app();
+        let input = "  indented first line\n\tsecond line  \n";
+        app.set_input(input.into());
+        let action = app.submit_input();
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(&*op, Op::UserInput(text) if text == input)
+        ));
+        assert!(matches!(
+            &app.entries[0].kind,
+            EntryKind::User(text) if text == input
+        ));
     }
 
     #[test]
@@ -4345,6 +4473,62 @@ mod tests {
     }
 
     #[test]
+    fn search_command_runs_through_widget_worker() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(dir.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1_048_576,
+        })?);
+        let project = PathBuf::from("/tmp/project");
+        let id = Id::new("session-search-1");
+        store.create_session(session_store::SessionMeta {
+            id,
+            created_at: Utc::now(),
+            cwd: project.clone(),
+            git_branch: None,
+            provider: "openai".into(),
+            model: "gpt-4.1".into(),
+            effort: None,
+            title: Some("Search target".into()),
+        })?;
+        store.append_messages(&id, &[Message::user_text("needle content".into())])?;
+        let mut app = test_app().with_store(Some(Arc::clone(&store)));
+        app.project_path = project;
+        app.set_input("/search needle".into());
+        let action = app.submit_input();
+        let Action::LoadWidget(WidgetLoad::CommandSearch(query)) = action else {
+            bail!("expected CommandSearch widget load");
+        };
+        assert_eq!(query.pattern, "needle");
+        let hits = store.search(&query)?;
+        assert!(matches!(
+            app.apply_widget_update(WidgetUpdate::CommandSearch(Ok(hits)), None),
+            Action::None
+        ));
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry {
+                kind: EntryKind::Info(text)
+            }) if text.contains(&id.to_string()) && text.contains("needle content")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn closed_agent_event_channel_quits_and_reports_error() {
+        let mut app = test_app();
+        let action = handle_agent_event(&mut app, None);
+        assert!(matches!(action, Action::Quit));
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry {
+                kind: EntryKind::Error(text)
+            }) if text.contains("closed unexpectedly")
+        ));
+    }
+
+    #[test]
     fn first_prompt_sets_the_session_name_once() {
         let mut app = test_app();
         app.input = "first task".into();
@@ -4581,7 +4765,11 @@ mod tests {
         ));
 
         let mut app = test_app();
-        app.model_id = "plain".into();
+        app.model_id = "bold".into();
+        app.base_request.effort = Some(Effort::High);
+        app.input = "/model".into();
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
         app.input = "/model".into();
         app.cursor = app.input.len();
         let _ = app.submit_input();
@@ -4607,6 +4795,7 @@ mod tests {
                 })
             )
         ));
+        assert_eq!(app.base_request.effort, None);
         Ok(())
     }
 
@@ -4755,6 +4944,7 @@ mod tests {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn slash_session_opens_main_section_browser_filters_searches_and_switches() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -4809,8 +4999,15 @@ mod tests {
         app.input = "/session".into();
         app.cursor = app.input.len();
         let action = app.submit_input();
-        assert!(matches!(action, Action::None));
+        assert!(matches!(action, Action::LoadWidget(WidgetLoad::Sessions)));
         assert!(matches!(app.widget, Some(InteractiveWidget::Browser(_))));
+        let sessions = store.list_sessions(&ListFilter {
+            cwd: Some(app.project_path.clone()),
+        })?;
+        assert!(matches!(
+            app.apply_widget_update(WidgetUpdate::Sessions(Ok(sessions)), None),
+            Action::None
+        ));
 
         let mut terminal = Terminal::new(TestBackend::new(100, 18))?;
         let rendered = render_buffer_text(&mut terminal, &mut app)?;
@@ -4842,9 +5039,30 @@ mod tests {
         // Clear query, switch to Content search mode with Tab, and search message content.
         let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         let _ = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let mut search_action = Action::None;
         for ch in "OAuth".chars() {
-            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            search_action = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
+        assert!(matches!(
+            search_action,
+            Action::LoadWidget(WidgetLoad::SessionSearch(ref query)) if query.pattern == "OAuth"
+        ));
+        let hits = store.search(&SearchQuery {
+            pattern: "OAuth".into(),
+            cwd: Some(app.project_path.clone()),
+            limit: 100,
+            ..SearchQuery::default()
+        })?;
+        assert!(matches!(
+            app.apply_widget_update(
+                WidgetUpdate::SessionSearch {
+                    query: "OAuth".into(),
+                    result: Ok(hits),
+                },
+                None,
+            ),
+            Action::None
+        ));
         let search_rendered = render_buffer_text(&mut terminal, &mut app)?;
         assert!(search_rendered.contains("[Content]"));
         assert!(search_rendered.contains("1 match"));
@@ -4864,7 +5082,8 @@ mod tests {
         // Alias /sessions also opens the session browser.
         app.input = "/sessions".into();
         app.cursor = app.input.len();
-        let _ = app.submit_input();
+        let action = app.submit_input();
+        assert!(matches!(action, Action::LoadWidget(WidgetLoad::Sessions)));
         assert!(matches!(app.widget, Some(InteractiveWidget::Browser(_))));
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.widget.is_none());
@@ -4903,8 +5122,13 @@ mod tests {
         app.project_path = project;
         app.input = "/session".into();
         app.cursor = app.input.len();
-        let _ = app.submit_input();
+        let action = app.submit_input();
+        assert!(matches!(action, Action::LoadWidget(WidgetLoad::Sessions)));
         assert!(matches!(app.widget, Some(InteractiveWidget::Browser(_))));
+        let sessions = store.list_sessions(&ListFilter {
+            cwd: Some(app.project_path.clone()),
+        })?;
+        let _ = app.apply_widget_update(WidgetUpdate::Sessions(Ok(sessions)), None);
 
         let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
         let rendered = render_buffer_text(&mut terminal, &mut app)?;
@@ -4957,11 +5181,13 @@ mod tests {
         assert!(matches!(action, Action::None));
         assert!(app.archive_confirm.is_some());
         let action = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
-        assert!(matches!(action, Action::None));
+        assert!(matches!(action, Action::LoadWidget(WidgetLoad::Sessions)));
         assert!(app.archive_confirm.is_none());
         assert!(!path.exists());
         assert!(archived.is_file());
-        assert!(store.list_sessions(&ListFilter::default())?.is_empty());
+        let sessions = store.list_sessions(&ListFilter::default())?;
+        assert!(sessions.is_empty());
+        let _ = app.apply_widget_update(WidgetUpdate::Sessions(Ok(sessions)), None);
         if let Some(InteractiveWidget::Browser(browser)) = &app.widget {
             assert_eq!(browser.visible_len(), 0);
         } else {

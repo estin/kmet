@@ -555,6 +555,11 @@ fn parse_inline_tool(entry: &ToolDefinitionSettings) -> Result<ToolDefinition> {
 
 fn upsert_tool(tools: &mut Vec<ToolDefinition>, tool: ToolDefinition) -> Result<()> {
     ensure!(!tool.name.trim().is_empty(), "tool name must not be empty");
+    ensure!(
+        tool.name == BASH_TOOL_NAME,
+        "Unsupported tool definition '{}': Kmet supports only the Bash tool",
+        tool.name
+    );
     if let Some(existing) = tools.iter_mut().find(|item| item.name == tool.name) {
         *existing = tool;
     } else {
@@ -652,7 +657,7 @@ mod tests {
         let tool_file = root.join("tools.json");
         fs::write(
             &tool_file,
-            r#"[{"name":"Read","description":"Read file","input_schema":{"type":"object"}}]"#,
+            r#"[{"name":"Bash","description":"File Bash","input_schema":{"type":"object"}}]"#,
         )?;
 
         let context = ContextSettings::builder()
@@ -668,8 +673,8 @@ mod tests {
                     .files(vec![tool_file])
                     .definitions(vec![
                         ToolDefinitionSettings::builder()
-                            .name("Write")
-                            .description("Write file")
+                            .name("Bash")
+                            .description("Inline Bash")
                             .input_schema(
                                 r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
                             )
@@ -698,8 +703,65 @@ mod tests {
         assert!(prefix.system_blocks[3].contains("Subdir project rule"));
 
         let tool_names: Vec<&str> = prefix.tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(tool_names, vec!["Bash", "Read", "Write"]);
-        assert_eq!(prefix.tools[0].description.as_deref(), Some("Custom Bash"));
+        assert_eq!(tool_names, vec!["Bash"]);
+        assert_eq!(prefix.tools[0].description.as_deref(), Some("Inline Bash"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_bash_tool_definitions() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        let tool_file = root.join("tools.json");
+        fs::write(
+            &tool_file,
+            r#"[{"name":"Read","description":"Read file","input_schema":{"type":"object"}}]"#,
+        )?;
+        let context = ContextSettings::builder()
+            .global_agents(GlobalAgentsSettings::builder().enabled(false).build())
+            .project_agents(ProjectAgentsSettings::builder().enabled(false).build())
+            .tools(ToolsSettings::builder().files(vec![tool_file]).build())
+            .build();
+        let error = StablePrefix::build(&PrefixInputs {
+            cwd: root,
+            transcript_path: Path::new("/tmp/transcript.json"),
+            fallback_system_prompt: "Base",
+            context: &context,
+            skills: &SkillCatalog::default(),
+        })
+        .err()
+        .context("unsupported tool file should fail")?;
+        assert!(
+            error
+                .to_string()
+                .contains("Unsupported tool definition 'Read'")
+        );
+
+        let context = ContextSettings::builder()
+            .global_agents(GlobalAgentsSettings::builder().enabled(false).build())
+            .project_agents(ProjectAgentsSettings::builder().enabled(false).build())
+            .tools(
+                ToolsSettings::builder()
+                    .definitions(vec![
+                        ToolDefinitionSettings::builder().name("Write").build(),
+                    ])
+                    .build(),
+            )
+            .build();
+        let error = StablePrefix::build(&PrefixInputs {
+            cwd: root,
+            transcript_path: Path::new("/tmp/transcript.json"),
+            fallback_system_prompt: "Base",
+            context: &context,
+            skills: &SkillCatalog::default(),
+        })
+        .err()
+        .context("unsupported inline tool should fail")?;
+        assert!(
+            error
+                .to_string()
+                .contains("Unsupported tool definition 'Write'")
+        );
         Ok(())
     }
 

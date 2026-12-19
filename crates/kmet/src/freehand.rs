@@ -290,7 +290,19 @@ async fn handle_queued_user_inputs(
         if echo {
             emit(events, turn_id, Evt::UserInput(text.clone()));
         }
-        prepare_user_turn(store, info, session_persisted, &text, events, turn_id);
+        if let Err(error) = prepare_user_turn(store, info, session_persisted, &text) {
+            emit(events, turn_id, Evt::TurnStart { turn_id });
+            emit(
+                events,
+                turn_id,
+                Evt::TurnEnd {
+                    turn_id,
+                    status: TurnEndStatus::Error(error.into()),
+                    steps: 0,
+                },
+            );
+            continue;
+        }
         let context = TurnContext {
             client: backend.as_ref(),
             info,
@@ -399,9 +411,7 @@ fn prepare_user_turn(
     info: &mut SessionInfo,
     persisted: &mut bool,
     text: &str,
-    events: &Events,
-    id: Id,
-) {
+) -> std::result::Result<(), String> {
     if !*persisted && let Some(store) = store {
         let meta = SessionMeta {
             id: info.session_id,
@@ -413,23 +423,23 @@ fn prepare_user_turn(
             effort: info.model.effort,
             title: info.title.clone(),
         };
-        match store.create_session(meta) {
-            Ok(_) => *persisted = true,
-            Err(error) => emit(events, id, Evt::Error(error.to_string().into())),
-        }
+        store
+            .create_session(meta)
+            .map_err(|error| error.to_string())?;
+        *persisted = true;
     }
     if info.title.is_none() {
         let title = title_from_prompt(text);
         if !title.is_empty() {
-            if *persisted
-                && let Some(store) = store
-                && let Err(error) = store.set_title(&info.session_id, &title)
-            {
-                emit(events, id, Evt::Error(error.to_string().into()));
+            if *persisted && let Some(store) = store {
+                store
+                    .set_title(&info.session_id, &title)
+                    .map_err(|error| error.to_string())?;
             }
             info.title = Some(title);
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -451,9 +461,7 @@ async fn update_session(
             return;
         }
         info.model.id = new_id.to_string();
-        if model.effort.is_some() {
-            info.model.effort = model.effort;
-        }
+        info.model.effort = model.effort;
         info.model.context_limit = match model.context_limit.filter(|limit| *limit > 0) {
             Some(limit) => Some(limit),
             None => resolve_context_limit(backend, &info.model.id, default_context_limit).await,
@@ -845,25 +853,38 @@ fn save_step(
     edited: Option<Vec<Message>>,
 ) -> Result<()> {
     let replaced = edited.is_some();
+    if let Some(store) = store {
+        let mut next_messages = match edited {
+            Some(edited) => edited,
+            None => messages.clone(),
+        };
+        let start = next_messages.len();
+        next_messages.extend(added);
+        transcript.save(&next_messages)?;
+        let persisted = if replaced {
+            store.record_replace(&session_id, &next_messages, ReplaceReason::ModelEdit)
+        } else {
+            store.append_messages(&session_id, &next_messages[start..])
+        };
+        if let Err(error) = persisted {
+            let _ = transcript.save(messages);
+            return Err(error);
+        }
+        *messages = next_messages;
+        return Ok(());
+    }
     if let Some(edited) = edited {
         *messages = edited;
     }
-    let start = messages.len();
     messages.extend(added);
     transcript.save(messages)?;
-    if let Some(store) = store {
-        if replaced {
-            store.record_replace(&session_id, messages, ReplaceReason::ModelEdit)?;
-        } else {
-            store.append_messages(&session_id, &messages[start..])?;
-        }
-    }
     Ok(())
 }
 
 async fn run_tool_calls(
     reply: &Message,
     transcript: &Transcript,
+    cwd: &Path,
     id: Id,
     events: &Events,
     settings: &AgentSettings,
@@ -872,7 +893,7 @@ async fn run_tool_calls(
     let mut ran_tool = false;
     for call in reply.content.tool_uses() {
         ran_tool = true;
-        let outcome = bash(call, transcript, id, events, settings).await;
+        let outcome = bash(call, transcript, cwd, id, events, settings).await;
         let (output, is_error) = match outcome {
             Ok(text) => (text, false),
             Err(error) => (error.to_string(), true),
@@ -917,17 +938,20 @@ async fn stream_chat_with_retry(
     let max_retries = if retry.enabled { retry.max_retries } else { 0 };
     let mut attempt = 1u32;
     loop {
+        let mut pending = Vec::new();
         let result = async {
             let stream = client.stream_chat(request.clone()).await?;
             streaming::collect(stream, |event| match event {
-                StreamEvent::TextDelta(text) => emit(events, id, Evt::MessageDelta(text.clone())),
+                StreamEvent::TextDelta(text) => {
+                    pending.push(Evt::MessageDelta(text.clone()));
+                }
                 StreamEvent::ThinkingDelta { thinking, .. } if !thinking.is_empty() => {
-                    emit(events, id, Evt::ThinkingDelta(thinking.clone()));
+                    pending.push(Evt::ThinkingDelta(thinking.clone()));
                 }
                 StreamEvent::ContentPart(ContentPart::Thinking { text, .. })
                     if !text.is_empty() =>
                 {
-                    emit(events, id, Evt::ThinkingDelta(text.clone()));
+                    pending.push(Evt::ThinkingDelta(text.clone()));
                 }
                 _ => {}
             })
@@ -936,7 +960,12 @@ async fn stream_chat_with_retry(
         }
         .await;
         match result {
-            Ok(response) => return Ok(response),
+            Ok(response) => {
+                for event in pending {
+                    emit(events, id, event);
+                }
+                return Ok(response);
+            }
             Err(error) => {
                 let Some(delay) = error
                     .retry_delay(attempt)
@@ -976,11 +1005,14 @@ async fn run_turn(
         store,
     } = context;
     let model_info = if let Some(catalog) = model_catalog {
-        crate::models_dev::load_shared(catalog).await.find_model(
-            &info.provider.id,
-            settings.base_url.as_deref(),
-            &info.model.id,
-        )
+        match crate::models_dev::load_shared(catalog).await {
+            Ok(catalog) => catalog.find_model(
+                &info.provider.id,
+                settings.base_url.as_deref(),
+                &info.model.id,
+            ),
+            Err(_) => None,
+        }
     } else {
         None
     };
@@ -993,10 +1025,18 @@ async fn run_turn(
     let model_cost = model_info.and_then(|model| model.cost);
     let mut messages = transcript.load()?;
     let user_message = Message::user_text(text);
-    messages.push(user_message.clone());
-    transcript.save(&messages)?;
     if let Some(store) = store {
-        store.append_messages(&info.session_id, &[user_message])?;
+        let mut next_messages = messages.clone();
+        next_messages.push(user_message.clone());
+        transcript.save(&next_messages)?;
+        if let Err(error) = store.append_messages(&info.session_id, &[user_message]) {
+            let _ = transcript.save(&messages);
+            return Err(error);
+        }
+        messages = next_messages;
+    } else {
+        messages.push(user_message);
+        transcript.save(&messages)?;
     }
     for step in 1..=settings.max_steps {
         let (editable, recent) =
@@ -1011,7 +1051,7 @@ async fn run_turn(
         let text = reply.content.as_text();
         emit(events, id, Evt::AgentMessage(text));
         let (mut results, ran_tool) =
-            run_tool_calls(&reply, transcript, id, events, settings).await;
+            run_tool_calls(&reply, transcript, &info.cwd, id, events, settings).await;
         // Accept only complete editable history. Keep recent context and the current step intact.
         let edited = if ran_tool {
             apply_edited_transcript(transcript, id, events, editable, recent, &mut results)
@@ -1205,9 +1245,41 @@ fn message_preview(message: &Message) -> String {
     }
 }
 
+fn stream_output(bytes: &[u8], head_bytes: usize, omitted_bytes: usize) -> String {
+    let head = head_bytes.min(bytes.len());
+    if omitted_bytes == 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    format!(
+        "{}\n...[truncated {omitted_bytes} bytes]...\n{}",
+        String::from_utf8_lossy(&bytes[..head]),
+        String::from_utf8_lossy(&bytes[head..])
+    )
+}
+
+fn format_bash_output(output: &ante_exec::RunOutput) -> String {
+    let stdout = stream_output(
+        &output.stdout,
+        output.stdout_head_bytes,
+        output.stdout_omitted_bytes,
+    );
+    let stderr = stream_output(
+        &output.stderr,
+        output.stderr_head_bytes,
+        output.stderr_omitted_bytes,
+    );
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("stdout:\n{stdout}"),
+        (true, false) => format!("stderr:\n{stderr}"),
+        (false, false) => format!("stdout:\n{stdout}\nstderr:\n{stderr}"),
+    }
+}
+
 async fn bash(
     call: &ToolUse,
     transcript: &Transcript,
+    cwd: &Path,
     id: Id,
     events: &Events,
     settings: &AgentSettings,
@@ -1220,8 +1292,13 @@ async fn bash(
         .as_str()
         .context("Bash needs a command string")?;
     emit(events, id, Evt::ToolStart(call.clone()));
+    let cwd = if cwd.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        cwd
+    };
     let output = run_with_timeout(
-        CommandOptions::new("bash", ".")
+        CommandOptions::new("bash", cwd)
             .args(["-c", command])
             .env("FREEHAND_TRANSCRIPT", transcript.path().to_string_lossy())
             .no_stdin(),
@@ -1229,11 +1306,7 @@ async fn bash(
         settings.bash_output_bytes,
     )
     .await?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let text = format_bash_output(&output);
     ensure!(!output.timed_out, "Bash timed out: {text}");
     ensure!(
         output.exit_code == Some(0),
@@ -1713,14 +1786,8 @@ mod tests {
         assert!(store.list_sessions(&ListFilter::default())?.is_empty());
 
         let mut persisted = false;
-        prepare_user_turn(
-            Some(&store),
-            &mut info,
-            &mut persisted,
-            "first prompt",
-            &events,
-            Id::op(),
-        );
+        prepare_user_turn(Some(&store), &mut info, &mut persisted, "first prompt")
+            .map_err(anyhow::Error::msg)?;
         assert!(persisted);
         assert!(store.list_sessions(&ListFilter::default())?.is_empty());
         store.append_messages(
@@ -1869,6 +1936,7 @@ mod tests {
         };
         let mut info = SessionInfo::default();
         info.model.id = "old-model".into();
+        info.model.effort = Some(ante_protocol_shape::Effort::High);
         info.model.context_limit = Some(128_000);
         let (events, mut rx) = mpsc::unbounded_channel();
 
@@ -1892,6 +1960,7 @@ mod tests {
         .await;
 
         assert_eq!(info.model.id, "new-model");
+        assert_eq!(info.model.effort, None);
         assert_eq!(info.model.context_limit, Some(256_000));
         let received = rx.try_recv();
         assert!(matches!(
@@ -1952,14 +2021,8 @@ mod tests {
         ));
 
         // First prompt persists the session and keeps the custom title.
-        prepare_user_turn(
-            Some(&store),
-            &mut info,
-            &mut persisted,
-            "first prompt text",
-            &events,
-            Id::op(),
-        );
+        prepare_user_turn(Some(&store), &mut info, &mut persisted, "first prompt text")
+            .map_err(anyhow::Error::msg)?;
         assert!(persisted);
         assert_eq!(info.title.as_deref(), Some("its very useful conversation"));
         assert_eq!(
@@ -2382,10 +2445,121 @@ mod tests {
             &msg.event,
             Evt::AgentMessage(text) if text == "done"
         )));
-        assert!(emitted.iter().any(|msg| matches!(
+        assert!(!emitted.iter().any(|msg| matches!(
             &msg.event,
             Evt::MessageDelta(text) if text == "partial"
         )));
+        assert!(emitted.iter().any(|msg| matches!(
+            &msg.event,
+            Evt::MessageDelta(text) if text == "done"
+        )));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bash_uses_session_cwd_and_labels_truncated_streams() -> Result<()> {
+        let dir = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (mut settings, _prefix) = test_agent_settings(&transcript, 0)?;
+        settings.bash_output_bytes = 32;
+
+        let call = ToolUse::new(
+            "c1",
+            "Bash",
+            json!({"command": "pwd; printf out; printf err >&2"}),
+        );
+        let output = bash(&call, &transcript, dir.path(), Id::op(), &events, &settings).await?;
+        assert!(output.contains(&dir.path().display().to_string()));
+        assert!(output.starts_with("stdout:\n"));
+        assert!(output.contains("stderr:\nerr"));
+
+        let call = ToolUse::new(
+            "c2",
+            "Bash",
+            json!({"command": "head -c 100 /dev/zero | tr '\\0' a; head -c 100 /dev/zero | tr '\\0' b >&2"}),
+        );
+        let output = bash(&call, &transcript, dir.path(), Id::op(), &events, &settings).await?;
+        assert!(output.contains("stdout:\n"));
+        assert!(output.contains("stderr:\n"));
+        assert!(output.contains("truncated"));
+        assert!(output.contains("bytes]"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_failure_rolls_back_temporary_transcript() -> Result<()> {
+        use crate::session_store::SessionStoreConfig;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let info = SessionInfo {
+            session_id: Id::ses(),
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let session_path = store.create_session(SessionMeta {
+            id: info.session_id,
+            created_at: Utc::now(),
+            cwd: info.cwd.clone(),
+            git_branch: None,
+            provider: "p".into(),
+            model: "m".into(),
+            effort: None,
+            title: None,
+        })?;
+        fs::remove_file(&session_path)?;
+
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let client = FakeModel {
+            command: "true".into(),
+            requests: Mutex::default(),
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: Some(&store),
+        };
+        let pending = empty_pending();
+        let result = run_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &pending,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(transcript.load()?.is_empty());
+
+        let mut messages = vec![Message::user_text("kept".into())];
+        transcript.save(&messages)?;
+        let result = save_step(
+            &transcript,
+            Some(&store),
+            info.session_id,
+            &mut messages,
+            vec![Message::model("lost".into())],
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(messages.len(), 1);
+        let loaded = transcript.load()?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].content.as_text(), "kept");
         Ok(())
     }
 }

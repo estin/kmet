@@ -1,10 +1,12 @@
 //! Local in-process op/event channel between the TUI and the `FreeHand` loop.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Duration};
 
 use ante_llm::client::ChatClient;
 use ante_protocol_shape::{EventMsg, Evt, Id, Op, OpMsg, op_msg};
 use tokio::sync::mpsc;
+
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The local agent loop is gone and no longer accepts ops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,11 +85,31 @@ impl Client {
             return;
         }
         self.closed = true;
-        let _ = self.send(Op::Shutdown).await;
-        while let Some(msg) = self.receiver.recv().await {
-            if matches!(msg.event, Evt::Goodbye) {
-                break;
+        let sender = &self.sender;
+        let receiver = &mut self.receiver;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            let _ = sender.send(op_msg(Op::Shutdown)).await;
+            while let Some(msg) = receiver.recv().await {
+                if matches!(msg.event, Evt::Goodbye) {
+                    break;
+                }
             }
-        }
+        })
+        .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc;
+
+    #[tokio::test(start_paused = true)]
+    async fn close_times_out_when_goodbye_never_arrives() {
+        let (op_tx, _op_rx) = mpsc::channel(1);
+        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+        let mut client = Client::from_parts(OpSender::new(op_tx), event_rx);
+        client.close().await;
+        assert!(client.closed);
     }
 }

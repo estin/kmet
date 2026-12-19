@@ -160,7 +160,19 @@ fn append_line(path: &Path, text: &str) {
     let Ok(encoded) = serde_json::to_string(text) else {
         return;
     };
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         let _ = writeln!(file, "{encoded}");
     }
 }
@@ -212,6 +224,20 @@ mod tests {
         let mut reader = PromptHistory::load(path);
         assert_eq!(reader.prev("").as_deref(), Some("second"));
         assert_eq!(reader.prev("").as_deref(), Some("line one\nline two"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_file_is_private() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new()?;
+        let path = dir.path().join("history.jsonl");
+        let mut history = PromptHistory::load(path.clone());
+        history.push("secret prompt");
+        let mode = fs::metadata(&path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         Ok(())
     }
 }

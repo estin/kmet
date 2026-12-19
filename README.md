@@ -177,13 +177,10 @@ walk_ancestors = true
 include_bash = true
 # bash_description = "Run a Bash command in the working directory."
 # bash_schema = '{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}'
-# files = ["tools.json"]
-
-# [[context.tools.definitions]]
-# name = "CustomTool"
-# description = "Tool description"
-# input_schema = '{"type":"object","properties":{}}'
 ```
+
+Kmet supports only the Bash tool. Tool files and inline definitions may override
+the Bash description or schema, but any other tool name is rejected.
 
 When `global_agents.paths` is empty, Kmet checks `$XDG_CONFIG_HOME/kmet/AGENTS.md` (or `~/.config/kmet/AGENTS.md`), `~/.agents/AGENTS.md`, and `~/AGENTS.md`. When `project_agents.paths` is empty, Kmet searches from the Git root down to the current directory for each name in `project_agents.filenames`.
 

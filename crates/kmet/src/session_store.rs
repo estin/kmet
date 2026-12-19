@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
+use tempfile::NamedTempFile;
 
 use crate::settings::Settings;
 
@@ -255,14 +256,30 @@ impl SessionStore {
         reason: ReplaceReason,
     ) -> Result<()> {
         let path = self.find_session_path(id)?;
-        append_record(
-            &path,
-            &SessionRecord::Replace {
-                timestamp: Utc::now(),
-                reason,
-                messages: messages.to_vec(),
-            },
-        )
+        let records = read_records(&path)?;
+        let Some((meta, title)) = summarize_records(&records) else {
+            bail!("Session file has no metadata: {}", path.display());
+        };
+        let last_error = records.iter().rev().find_map(|record| {
+            matches!(record, SessionRecord::Error { .. }).then(|| record.clone())
+        });
+        let now = Utc::now();
+        let mut compacted = vec![SessionRecord::Meta(meta)];
+        if let Some(title) = title {
+            compacted.push(SessionRecord::Title {
+                timestamp: now,
+                title,
+            });
+        }
+        compacted.push(SessionRecord::Replace {
+            timestamp: now,
+            reason,
+            messages: messages.to_vec(),
+        });
+        if let Some(error) = last_error {
+            compacted.push(error);
+        }
+        write_records_atomic(&path, &compacted)
     }
 
     /// Append a title update record.
@@ -293,7 +310,9 @@ impl SessionStore {
     pub fn list_sessions(&self, filter: &ListFilter) -> Result<Vec<SessionSummary>> {
         let mut sessions = Vec::new();
         for path in self.session_files()? {
-            let Ok(Some(index)) = read_index(&path) else {
+            let Some(index) = read_index(&path)
+                .with_context(|| format!("Read session metadata from {}", path.display()))?
+            else {
                 continue;
             };
             if !index.has_messages {
@@ -314,8 +333,9 @@ impl SessionStore {
         }
         sessions.sort_by(|left, right| {
             right
-                .created_at
-                .cmp(&left.created_at)
+                .last_turn_at
+                .cmp(&left.last_turn_at)
+                .then_with(|| right.created_at.cmp(&left.created_at))
                 .then_with(|| right.path.cmp(&left.path))
         });
         Ok(sessions)
@@ -668,10 +688,45 @@ fn open_append(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 
+fn encode_records(records: &[SessionRecord]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for record in records {
+        serde_json::to_writer(&mut bytes, record)?;
+        bytes.push(b'\n');
+    }
+    ensure!(
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= MAX_SESSION_FILE_BYTES,
+        "Session file size limit reached"
+    );
+    Ok(bytes)
+}
+
+fn write_records_atomic(path: &Path, records: &[SessionRecord]) -> Result<()> {
+    let bytes = encode_records(records)?;
+    let parent = path.parent().context("Session path has no parent")?;
+    let mut file = NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(&bytes)?;
+    file.flush()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 fn append_record(path: &Path, record: &SessionRecord) -> Result<()> {
+    let line = encode_records(std::slice::from_ref(record))?;
+    let current = fs::metadata(path).map_or(0, |metadata| metadata.len());
+    let next = current.saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
+    ensure!(
+        next <= MAX_SESSION_FILE_BYTES,
+        "Session file size limit reached: {next} bytes"
+    );
     let mut file = open_append(path)?;
-    serde_json::to_writer(&mut file, record)?;
-    file.write_all(b"\n")?;
+    file.write_all(&line)?;
     file.flush()?;
     Ok(())
 }
@@ -727,7 +782,6 @@ fn read_records(path: &Path) -> Result<Vec<SessionRecord>> {
     let mut line = Vec::new();
     let mut total = 0u64;
     let mut records = Vec::new();
-    let mut pending_error = None;
     loop {
         line.clear();
         let read = reader.read_until(b'\n', &mut line)?;
@@ -743,15 +797,15 @@ fn read_records(path: &Path) -> Result<Vec<SessionRecord>> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        if pending_error.is_some()
-            && let Some(error) = pending_error.take()
-        {
-            return Err(anyhow::Error::new(error))
-                .with_context(|| format!("Invalid session record in {}", path.display()));
-        }
         match serde_json::from_slice::<SessionRecord>(&line) {
             Ok(record) => records.push(record),
-            Err(error) => pending_error = Some(error),
+            Err(_) if !line.ends_with(b"\n") => {
+                // A missing trailing newline identifies a truncated final write.
+            }
+            Err(error) => {
+                return Err(anyhow::Error::new(error))
+                    .with_context(|| format!("Invalid session record in {}", path.display()));
+            }
         }
     }
     Ok(records)
@@ -806,7 +860,6 @@ fn read_index(path: &Path) -> Result<Option<SessionIndex>> {
     let mut title = None;
     let mut has_messages = false;
     let mut last_turn_at: Option<DateTime<Utc>> = None;
-    let mut pending_error = None;
     loop {
         line.clear();
         let read = reader.read_until(b'\n', &mut line)?;
@@ -821,12 +874,6 @@ fn read_index(path: &Path) -> Result<Option<SessionIndex>> {
         );
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
-        }
-        if pending_error.is_some()
-            && let Some(error) = pending_error.take()
-        {
-            return Err(anyhow::Error::new(error))
-                .with_context(|| format!("Invalid session record in {}", path.display()));
         }
         match serde_json::from_slice::<RecordHeader>(&line) {
             Ok(header) if header.kind == "meta" => {
@@ -850,7 +897,11 @@ fn read_index(path: &Path) -> Result<Option<SessionIndex>> {
                     }
                 }
             }
-            Err(error) => pending_error = Some(error),
+            Err(_) if !line.ends_with(b"\n") => {}
+            Err(error) => {
+                return Err(anyhow::Error::new(error))
+                    .with_context(|| format!("Invalid session record in {}", path.display()));
+            }
         }
     }
     Ok(meta.map(|meta| SessionIndex {
@@ -1312,6 +1363,101 @@ mod tests {
         assert!(store.list_sessions(&ListFilter::default())?.is_empty());
         assert!(store.load_transcript(&id).is_err());
         assert!(store.delete(&id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn record_replace_compacts_file_and_preserves_metadata() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        let path = store.create_session(meta)?;
+        store.append_messages(&id, &[Message::user_text("start".into())])?;
+        store.set_title(&id, "Saved title")?;
+        store.record_error(&id, "old error")?;
+        let snapshot = vec![Message::user_text("x".repeat(10_000))];
+        for _ in 0..10 {
+            store.record_replace(&id, &snapshot, ReplaceReason::ModelEdit)?;
+        }
+        let raw = String::from_utf8(fs::read(&path)?)?;
+        assert_eq!(raw.matches("\"type\":\"replace\"").count(), 1);
+        assert!(raw.len() < 20_000);
+        let loaded = store.load_transcript(&id)?;
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.title.as_deref(), Some("Saved title"));
+        assert_eq!(loaded.last_error.as_deref(), Some("old error"));
+        Ok(())
+    }
+
+    #[test]
+    fn append_rejects_session_files_over_the_size_limit() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        let path = store.create_session(meta)?;
+        let file = OpenOptions::new().write(true).open(&path)?;
+        file.set_len(MAX_SESSION_FILE_BYTES)?;
+        drop(file);
+        let error = store.append_messages(&id, &[Message::user_text("too big".into())]);
+        let message = match error {
+            Ok(()) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains("size limit"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_complete_final_jsonl_record() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        let path = store.create_session(meta)?;
+        store.append_messages(&id, &[Message::user_text("valid".into())])?;
+        let mut file = OpenOptions::new().append(true).open(&path)?;
+        file.write_all(b"{not valid json}\n")?;
+        file.flush()?;
+        let error = store.load_transcript(&id);
+        let message = match error {
+            Ok(_) => String::new(),
+            Err(error) => error.to_string(),
+        };
+        assert!(message.contains("Invalid session record"), "{message}");
+        assert!(store.list_sessions(&ListFilter::default()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn list_sessions_orders_by_last_turn_time() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let old = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 17)?);
+        let old_id = old.id;
+        let old_path = store.create_session(old)?;
+        let newer = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let newer_id = newer.id;
+        let newer_path = store.create_session(newer)?;
+        append_record(
+            &old_path,
+            &SessionRecord::Append {
+                timestamp: timestamp(2026, 12, 19)?,
+                messages: vec![Message::user_text("old session updated".into())],
+            },
+        )?;
+        append_record(
+            &newer_path,
+            &SessionRecord::Append {
+                timestamp: timestamp(2026, 12, 18)?,
+                messages: vec![Message::user_text("newer session untouched".into())],
+            },
+        )?;
+        let sessions = store.list_sessions(&ListFilter::default())?;
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].id, old_id);
+        assert_eq!(sessions[1].id, newer_id);
         Ok(())
     }
 

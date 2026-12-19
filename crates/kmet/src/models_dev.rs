@@ -23,19 +23,65 @@ pub(crate) struct Catalog {
     providers: HashMap<String, Provider>,
 }
 
-pub(crate) type SharedCatalog = Arc<tokio::sync::OnceCell<Catalog>>;
-
-pub(crate) fn shared_catalog() -> SharedCatalog {
-    Arc::new(tokio::sync::OnceCell::new())
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedCatalog {
+    state: Arc<tokio::sync::Mutex<SharedCatalogState>>,
 }
 
-pub(crate) async fn load_shared(catalog: &SharedCatalog) -> &Catalog {
-    catalog
-        .get_or_init(|| async {
-            match CatalogClient::new() {
-                Ok(client) => client.load().await.unwrap_or_default(),
-                Err(_) => Catalog::default(),
+#[derive(Debug, Default)]
+struct SharedCatalogState {
+    catalog: Option<Arc<Catalog>>,
+    error: Option<String>,
+}
+
+impl SharedCatalog {
+    async fn load_with<F, Fut>(&self, load: F) -> std::result::Result<Arc<Catalog>, String>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<Catalog, String>> + Send,
+    {
+        let mut state = self.state.lock().await;
+        if let Some(catalog) = &state.catalog {
+            return Ok(Arc::clone(catalog));
+        }
+        match load().await {
+            Ok(catalog) => {
+                let catalog = Arc::new(catalog);
+                state.catalog = Some(Arc::clone(&catalog));
+                state.error = None;
+                Ok(catalog)
             }
+            Err(error) => {
+                state.error = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn cached(&self) -> Option<Arc<Catalog>> {
+        self.state
+            .try_lock()
+            .ok()
+            .and_then(|state| state.catalog.clone())
+    }
+
+    #[cfg(test)]
+    async fn error(&self) -> Option<String> {
+        self.state.lock().await.error.clone()
+    }
+}
+
+pub(crate) fn shared_catalog() -> SharedCatalog {
+    SharedCatalog::default()
+}
+
+pub(crate) async fn load_shared(
+    catalog: &SharedCatalog,
+) -> std::result::Result<Arc<Catalog>, String> {
+    catalog
+        .load_with(|| async {
+            let client = CatalogClient::new().map_err(|error| format!("{error:#}"))?;
+            client.load().await.map_err(|error| format!("{error:#}"))
         })
         .await
 }
@@ -634,6 +680,30 @@ mod tests {
             })
             .await?;
         assert!(catalog.find_model("openai", None, "gpt-test").is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_catalog_retries_after_initial_failure() -> Result<()> {
+        let shared = SharedCatalog::default();
+        let failed = shared
+            .load_with(|| async { Err("temporary outage".to_string()) })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(shared.error().await.as_deref(), Some("temporary outage"));
+        assert!(shared.cached().is_none());
+
+        let catalog: Catalog = serde_json::from_str(CATALOG)?;
+        let loaded = shared
+            .load_with(move || {
+                let catalog = catalog.clone();
+                async move { Ok(catalog) }
+            })
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert!(loaded.find_model("openai", None, "gpt-test").is_some());
+        assert!(shared.cached().is_some());
+        assert_eq!(shared.error().await, None);
         Ok(())
     }
 }
