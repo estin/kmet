@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs,
+    io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -34,6 +35,7 @@ mod commands;
 mod context;
 mod editor;
 mod freehand;
+mod headless;
 mod herdr;
 mod history;
 mod keybindings;
@@ -47,6 +49,7 @@ mod widget;
 use chrono::{DateTime, Local, Utc};
 use client::Client;
 use commands::SlashSuggest;
+use headless::OutputFormat;
 use history::PromptHistory;
 use keybindings::{KeyBindings, KeyCommand};
 use session_store::{
@@ -54,7 +57,7 @@ use session_store::{
     SessionStoreConfig, SessionSummary,
 };
 use settings::Settings;
-use skills::{Skill, SkillCatalog};
+use skills::{Skill, SkillCatalog, skill_prompt};
 use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
 use widget::{
@@ -1549,23 +1552,7 @@ impl App {
     }
 
     fn invoke_skill(&mut self, skill: &Skill, args: &str) -> Action {
-        let directory = skill
-            .path
-            .parent()
-            .map_or_else(String::new, |parent| parent.display().to_string());
-        let arguments = if args.trim().is_empty() {
-            "(none)"
-        } else {
-            args.trim()
-        };
-        let prompt = format!(
-            "Use the following skill.\n\nSkill: {}\nFile: {}\nDirectory: {}\n\n<skill>\n{}\n</skill>\n\nUser arguments:\n{}",
-            skill.name,
-            skill.path.display(),
-            directory,
-            skill.body,
-            arguments
-        );
+        let prompt = skill_prompt(skill, args);
         self.push_entry(EntryKind::User(prompt.clone()));
         self.input.clear();
         self.cursor = 0;
@@ -1606,7 +1593,7 @@ impl App {
         match store.load_transcript(&id) {
             Ok(session) => {
                 self.restore_session(&session);
-                Action::send(resume_op(&self.base_request, id))
+                Action::send(resume_op(&self.base_request, id, true))
             }
             Err(error) => {
                 self.push_entry(EntryKind::Error(error.to_string()));
@@ -2020,17 +2007,55 @@ impl KeyReader {
     }
 }
 
+const HELP: &str = "\
+Kmet - terminal coding agent
+
+Usage:
+  kmet [options] [prompt]
+  kmet -p [options] [prompt]
+
+Options:
+  -p, --print                  Run one prompt without the TUI
+  --output-format <text|json>  Output format for --print (default: text)
+  --resume <id>                Resume a saved session
+  --continue                   Resume the latest session for this directory
+  --no-sessions                Disable session persistence
+  -h, --help                   Show this help
+";
+
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Cli {
     resume: Option<String>,
     continue_latest: bool,
     no_sessions: bool,
+    print: bool,
+    prompt: Option<String>,
+    output_format: OutputFormat,
+    help: bool,
+}
+
+fn set_prompt(cli: &mut Cli, value: String) -> Result<()> {
+    if cli.prompt.is_some() {
+        bail!("Unexpected argument: {value}");
+    }
+    cli.prompt = Some(value);
+    Ok(())
 }
 
 fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
     let mut cli = Cli::default();
     let mut args = args.into_iter();
+    let mut positional_only = false;
     while let Some(arg) = args.next() {
+        if positional_only {
+            set_prompt(&mut cli, arg)?;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--output-format=") {
+            cli.output_format = OutputFormat::parse(value)?;
+            continue;
+        }
         match arg.as_str() {
             "--no-sessions" => cli.no_sessions = true,
             "--continue" => cli.continue_latest = true,
@@ -2040,7 +2065,19 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
                 };
                 cli.resume = Some(id);
             }
-            other => bail!("Unknown argument: {other}"),
+            "-p" | "--print" => cli.print = true,
+            "--output-format" => {
+                let Some(value) = args.next() else {
+                    bail!("--output-format needs text or json");
+                };
+                cli.output_format = OutputFormat::parse(&value)?;
+            }
+            "-h" | "--help" => cli.help = true,
+            "--" => positional_only = true,
+            other if other.starts_with('-') && other != "-" => {
+                bail!("Unknown argument: {other}");
+            }
+            other => set_prompt(&mut cli, other.to_string())?,
         }
     }
     if cli.resume.is_some() && cli.continue_latest {
@@ -2049,11 +2086,40 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
     Ok(cli)
 }
 
-fn resume_op(base: &SessionRequest, session_id: Id) -> Op {
+fn combine_prompt(argument: Option<&str>, stdin: &str) -> String {
+    let argument = argument
+        .map(str::trim)
+        .filter(|argument| !argument.is_empty());
+    let stdin = stdin.trim();
+    match (argument, stdin.is_empty()) {
+        (Some(argument), false) => format!("{argument}\n\n{stdin}"),
+        (Some(argument), true) => argument.to_string(),
+        (None, false) => stdin.to_string(),
+        (None, true) => String::new(),
+    }
+}
+
+fn read_noninteractive_prompt(argument: Option<&str>) -> Result<String> {
+    let stdin = std::io::stdin();
+    let mut piped = String::new();
+    if !stdin.is_terminal() {
+        stdin
+            .lock()
+            .read_to_string(&mut piped)
+            .context("read prompt from stdin")?;
+    }
+    let prompt = combine_prompt(argument, &piped);
+    if prompt.is_empty() {
+        bail!("No prompt provided for non-interactive mode; pass a prompt or pipe text to stdin");
+    }
+    Ok(prompt)
+}
+
+fn resume_op(base: &SessionRequest, session_id: Id, interactive: bool) -> Op {
     Op::ResumeSession {
         session_id,
-        unattended: false,
-        terminal: true,
+        unattended: !interactive,
+        terminal: interactive,
         tools: base.tools.clone(),
         include_tools: None,
         exclude_tools: None,
@@ -2163,6 +2229,7 @@ fn session_request(
     cwd: &Path,
     model: String,
     effort: Option<Effort>,
+    interactive: bool,
 ) -> SessionRequest {
     SessionRequest {
         provider: Some(settings.provider.clone()),
@@ -2172,20 +2239,41 @@ fn session_request(
         tools: Some(vec!["Bash".to_string()]),
         cwd: Some(cwd.to_path_buf()),
         max_steps_per_turn: Some(settings.max_steps),
-        terminal: Some(true),
+        terminal: Some(interactive),
         ..Default::default()
     }
 }
 
-/// Run the Kmet TUI with the `FreeHand` agent loop.
+/// Run Kmet, using the TUI by default or one-shot mode with `-p`/`--print`.
+#[allow(clippy::too_many_lines)]
 pub async fn run() -> Result<()> {
     let cli = parse_cli(std::env::args().skip(1))?;
+    if cli.help {
+        let mut stdout = std::io::stdout();
+        stdout.write_all(HELP.as_bytes())?;
+        stdout.flush()?;
+        return Ok(());
+    }
+    let noninteractive = cli.print || cli.prompt.is_some();
+    let raw_prompt = if noninteractive {
+        Some(read_noninteractive_prompt(cli.prompt.as_deref())?)
+    } else {
+        None
+    };
     let settings = Settings::load().context("load settings")?;
     let project_path = std::env::current_dir().context("read current directory")?;
     let skills = Arc::new(SkillCatalog::load(&settings.skills, &project_path));
+    let prompt = match raw_prompt {
+        Some(prompt) => Some(
+            skills::expand_skill_invocation(skills.as_ref(), &prompt)
+                .map_err(anyhow::Error::msg)?
+                .unwrap_or(prompt),
+        ),
+        None => None,
+    };
     let model = settings.model_id()?;
     let effort = settings.effort_level()?;
-    let request = session_request(&settings, &project_path, model, effort);
+    let request = session_request(&settings, &project_path, model, effort, !noninteractive);
     let store = if settings.sessions.enabled && !cli.no_sessions {
         Some(Arc::new(SessionStore::open(
             SessionStoreConfig::from_settings(&settings),
@@ -2193,18 +2281,6 @@ pub async fn run() -> Result<()> {
     } else {
         None
     };
-    let model_catalog = models_dev::shared_catalog();
-    let catalog_target = Arc::clone(&model_catalog);
-    tokio::spawn(async move {
-        models_dev::load_shared(&catalog_target).await;
-    });
-    let mut client = freehand::start(
-        &request,
-        &settings,
-        store.clone(),
-        Arc::clone(&skills),
-        Arc::clone(&model_catalog),
-    )?;
     let resume_id = if let Some(raw) = &cli.resume {
         if store.is_none() {
             bail!("--resume needs the session store; remove --no-sessions");
@@ -2223,17 +2299,47 @@ pub async fn run() -> Result<()> {
     } else {
         None
     };
-    let initial_session = if let Some(id) = resume_id {
-        let loaded = store
-            .as_ref()
-            .context("Session store is disabled")?
-            .load_transcript(&id)?;
-        client.send(resume_op(&request, id)).await?;
-        Some(loaded)
-    } else {
-        client.send(Op::StartSession(request.clone())).await?;
-        None
+    let model_catalog = models_dev::shared_catalog();
+    let catalog_target = Arc::clone(&model_catalog);
+    tokio::spawn(async move {
+        models_dev::load_shared(&catalog_target).await;
+    });
+    let mut client = freehand::start(
+        &request,
+        &settings,
+        store.clone(),
+        Arc::clone(&skills),
+        Arc::clone(&model_catalog),
+    )?;
+    let initial_session = match async {
+        if let Some(id) = resume_id {
+            let loaded = store
+                .as_ref()
+                .context("Session store is disabled")?
+                .load_transcript(&id)?;
+            client
+                .send(resume_op(&request, id, !noninteractive))
+                .await?;
+            Ok(Some(loaded))
+        } else {
+            client.send(Op::StartSession(request.clone())).await?;
+            Ok(None)
+        }
+    }
+    .await
+    {
+        Ok(initial_session) => initial_session,
+        Err(error) => {
+            client.close().await;
+            return Err(error);
+        }
     };
+
+    if let Some(prompt) = prompt {
+        let result = headless::run(&mut client, &prompt, cli.output_format).await;
+        client.close().await;
+        return result;
+    }
 
     let mut terminal = ratatui::init();
     execute!(std::io::stdout(), EnableMouseCapture)?;
@@ -2672,14 +2778,14 @@ fn git_branch(path: &Path) -> Option<String> {
     }
 }
 
-fn tool_command(tool: &ToolUse) -> String {
+pub(crate) fn tool_command(tool: &ToolUse) -> String {
     tool.args
         .get("command")
         .and_then(serde_json::Value::as_str)
         .map_or_else(|| tool.args.to_string(), str::to_string)
 }
 
-fn result_text(result_json: &serde_json::Value) -> String {
+pub(crate) fn result_text(result_json: &serde_json::Value) -> String {
     match result_json {
         serde_json::Value::Null => String::new(),
         serde_json::Value::String(text) => text.clone(),
@@ -2756,7 +2862,131 @@ mod tests {
         );
         assert!(!cli.continue_latest);
         assert!(cli.no_sessions);
+        assert!(!cli.print);
+        assert_eq!(cli.prompt, None);
+        assert_eq!(cli.output_format, OutputFormat::Text);
+        assert!(!cli.help);
         assert!(parse_cli(["--continue".to_string(), "--resume".to_string()]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parses_noninteractive_options_and_prompt_combinations() -> Result<()> {
+        let cli = parse_cli(
+            ["-p", "do it", "--output-format", "json", "--no-sessions"].map(str::to_string),
+        )?;
+        assert!(cli.print);
+        assert_eq!(cli.prompt.as_deref(), Some("do it"));
+        assert_eq!(cli.output_format, OutputFormat::Json);
+        assert!(cli.no_sessions);
+
+        let cli = parse_cli(
+            [
+                "--print",
+                "--resume",
+                "ses_01MA474C14M5BYSZ9VY0D6EWRR",
+                "resume it",
+            ]
+            .map(str::to_string),
+        )?;
+        assert!(cli.print);
+        assert_eq!(
+            cli.resume.as_deref(),
+            Some("ses_01MA474C14M5BYSZ9VY0D6EWRR")
+        );
+        assert_eq!(cli.prompt.as_deref(), Some("resume it"));
+
+        let cli = parse_cli(["--continue", "-p", "--output-format=text"].map(str::to_string))?;
+        assert!(cli.print);
+        assert!(cli.continue_latest);
+        assert_eq!(cli.output_format, OutputFormat::Text);
+        assert_eq!(cli.prompt, None);
+
+        let cli = parse_cli(["--help"].map(str::to_string))?;
+        assert!(cli.help);
+        let cli = parse_cli(["positional prompt"].map(str::to_string))?;
+        assert_eq!(cli.prompt.as_deref(), Some("positional prompt"));
+        assert!(!cli.print);
+        let cli = parse_cli(["--", "-starts-with-dash"].map(str::to_string))?;
+        assert_eq!(cli.prompt.as_deref(), Some("-starts-with-dash"));
+
+        assert!(parse_cli(["--output-format", "yaml"].map(str::to_string)).is_err());
+        assert!(parse_cli(["-p", "one", "two"].map(str::to_string)).is_err());
+
+        assert_eq!(
+            combine_prompt(Some("question"), "\n context \n"),
+            "question\n\ncontext"
+        );
+        assert_eq!(combine_prompt(None, " context "), "context");
+        assert_eq!(combine_prompt(Some("question"), "  "), "question");
+        assert_eq!(combine_prompt(None, "  "), "");
+        assert!(HELP.contains("-p, --print"));
+        assert!(HELP.contains("--output-format"));
+        Ok(())
+    }
+
+    #[test]
+    fn noninteractive_request_flags_and_resume_mode() -> Result<()> {
+        let settings = Settings::default();
+        let request = session_request(
+            &settings,
+            Path::new("/tmp/project"),
+            "model".into(),
+            None,
+            false,
+        );
+        assert_eq!(request.terminal, Some(false));
+        match resume_op(&request, Id::ses(), false) {
+            Op::ResumeSession {
+                unattended,
+                terminal,
+                ..
+            } => {
+                assert!(unattended);
+                assert!(!terminal);
+            }
+            other => bail!("unexpected resume op: {other:?}"),
+        }
+
+        let request = session_request(
+            &settings,
+            Path::new("/tmp/project"),
+            "model".into(),
+            None,
+            true,
+        );
+        assert_eq!(request.terminal, Some(true));
+        match resume_op(&request, Id::ses(), true) {
+            Op::ResumeSession {
+                unattended,
+                terminal,
+                ..
+            } => {
+                assert!(!unattended);
+                assert!(terminal);
+            }
+            other => bail!("unexpected resume op: {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn noninteractive_skill_prompts_expand_from_catalog() -> Result<()> {
+        let skills = test_skill_catalog();
+        let skill = skills
+            .get("demo")
+            .ok_or_else(|| anyhow::anyhow!("missing demo skill"))?;
+        let expected = skill_prompt(skill, "do thing");
+        let slash_skill = crate::skills::expand_skill_invocation(&skills, "/skill demo do thing")
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(slash_skill.as_deref(), Some(expected.as_str()));
+        let direct = crate::skills::expand_skill_invocation(&skills, "/demo do thing")
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(direct.as_deref(), Some(expected.as_str()));
+        let plain = crate::skills::expand_skill_invocation(&skills, "plain prompt")
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(plain, None);
+        assert!(crate::skills::expand_skill_invocation(&skills, "/skill missing").is_err());
         Ok(())
     }
 

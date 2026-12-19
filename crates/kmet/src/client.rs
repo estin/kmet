@@ -39,6 +39,7 @@ pub(crate) struct Client {
     sender: OpSender,
     receiver: mpsc::UnboundedReceiver<EventMsg>,
     backend: Option<Arc<dyn ChatClient>>,
+    closed: bool,
 }
 
 impl Client {
@@ -50,6 +51,7 @@ impl Client {
             sender,
             receiver,
             backend: None,
+            closed: false,
         }
     }
 
@@ -76,7 +78,11 @@ impl Client {
     }
 
     /// Stop the agent loop and wait for its final `Goodbye`.
-    pub(crate) async fn close(mut self) {
+    pub(crate) async fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
         let _ = self.send(Op::Shutdown).await;
         while let Some(msg) = self.receiver.recv().await {
             if matches!(msg.event, Evt::Goodbye) {

@@ -152,6 +152,62 @@ impl SkillCatalog {
     }
 }
 
+/// Format the user prompt that invokes a loaded skill.
+#[must_use]
+pub(crate) fn skill_prompt(skill: &Skill, args: &str) -> String {
+    let directory = skill
+        .path
+        .parent()
+        .map_or_else(String::new, |parent| parent.display().to_string());
+    let arguments = if args.trim().is_empty() {
+        "(none)"
+    } else {
+        args.trim()
+    };
+    format!(
+        "Use the following skill.\n\nSkill: {}\nFile: {}\nDirectory: {}\n\n<skill>\n{}\n</skill>\n\nUser arguments:\n{}",
+        skill.name,
+        skill.path.display(),
+        directory,
+        skill.body,
+        arguments
+    )
+}
+
+/// Expand a leading `/skill <name> [args]` or `/<skill> [args]` prompt.
+///
+/// Returns `Ok(None)` when the prompt is not a loaded skill invocation.
+pub(crate) fn expand_skill_invocation(
+    catalog: &SkillCatalog,
+    prompt: &str,
+) -> Result<Option<String>, String> {
+    let trimmed = prompt.trim();
+    let Some(slash) = trimmed.strip_prefix('/') else {
+        return Ok(None);
+    };
+    let (command, rest) = slash
+        .split_once(char::is_whitespace)
+        .map_or((slash, ""), |(command, rest)| (command, rest.trim()));
+    if command == "skill" {
+        if rest.is_empty() {
+            return Err("Usage: /skill <name> [arguments]".into());
+        }
+        let (name, args) = rest
+            .split_once(char::is_whitespace)
+            .map_or((rest, ""), |(name, args)| (name, args.trim()));
+        let Some(skill) = catalog.get(name) else {
+            return Err(format!(
+                "Unknown skill: {name}. Use /skills to list loaded skills."
+            ));
+        };
+        return Ok(Some(skill_prompt(skill, args)));
+    }
+    let Some(skill) = catalog.get(command) else {
+        return Ok(None);
+    };
+    Ok(Some(skill_prompt(skill, rest)))
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct SkillFrontmatter {
     #[serde(default)]

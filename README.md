@@ -21,6 +21,31 @@ Kmet was developed to test a minimal coding agent built around two ideas:
 - **[FreeHand](https://github.com/microsoft/FreeHand) harness logic**: Most coding agents hide context management inside the harness (the host program that runs the agent loop) and expose many specialized tools. Kmet gives the model one tool, Bash, and exposes the older conversation history as a JSON file (`$FREEHAND_TRANSCRIPT`). The model controls its own context by editing, shortening, or compacting that file directly through Bash, while the harness protects the stable prefix and recent messages
 - **[Ante](https://github.com/AntigmaLabs/ante) as inspiration**: Kmet is inspired by Ante's minimal terminal experience and agent architecture, and reuses its core building blocks (`ante-llm`, `ante-exec`, and `ante-protocol-shape`) to keep the codebase small and focused
 
+## Non-interactive mode
+
+Run one prompt without the TUI with `-p` or `--print`:
+
+```sh
+kmet -p "Explain the failing test"
+cat src/lib.rs | kmet -p "Review this code"
+kmet -p "Summarize the changes" --output-format json
+```
+
+The prompt can be positional or piped on `stdin`. When both are present, Kmet
+joins the argument and piped text with a blank line. A prompt can start with
+`/skill <name> [args]` or `/<skill> [args]` to expand a loaded skill. Use
+`--resume <id>` or `--continue` to continue a saved session, and
+`--no-sessions` to disable persistence. `-h` or `--help` prints the CLI help.
+
+`--output-format text` (the default) streams assistant text to `stdout` and
+writes tool activity, info notices, and errors to `stderr`.
+`--output-format json` writes one JSON object to `stdout` with `session_id`,
+`text`, `usage`,
+`status`, and optional `error` or `reason`. Completed turns exit with code 0.
+Failed or interrupted turns exit non-zero after writing the diagnostic to
+`stderr`. `Ctrl+C` interrupts the turn, closes the `FreeHand` session, and
+exits non-zero.
+
 ## Settings
 
 Settings use the `bonfig` layers: defaults, the kmet config file, then `KMET__*`
