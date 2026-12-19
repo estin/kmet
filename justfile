@@ -12,34 +12,45 @@ ci:
     # nextest does not run doctests.
     cargo test --workspace --doc --locked
 
-# Build and verify the static optimized Linux binary.
-[doc("Build and verify the static optimized Linux binary")]
-static target="x86_64-unknown-linux-musl":
+# Build and verify the glibc 2.28 release binary with cargo-zigbuild.
+[doc("Build and verify the glibc 2.28 release binary")]
+release-binary target="x86_64-unknown-linux-gnu.2.28" target_dir="x86_64-unknown-linux-gnu":
     #!/usr/bin/env bash
     set -euo pipefail
-    target="{{target}}"
-    cargo build --release --locked --target "$target" -p kmet
-    binary="target/$target/release/kmet"
-    file_output="$(file "$binary")"
-    printf '%s\n' "$file_output"
-    if ! printf '%s\n' "$file_output" | grep -qE 'statically linked|static-pie linked'; then
-      echo "error: $binary is not statically linked" >&2
+    target_rustflags_env="CARGO_TARGET_$(printf '%s' "{{target_dir}}" | tr '[:lower:]-' '[:upper:]_')_RUSTFLAGS"
+    export RUSTFLAGS=""
+    export "${target_rustflags_env}="
+    cargo zigbuild --release --locked --target "{{target}}" -p kmet \
+      --config "target.{{target_dir}}.rustflags=[]"
+    binary="target/{{target_dir}}/release/kmet"
+    ldd_output="$(ldd "$binary")"
+    printf '%s\n' "$ldd_output"
+    while read -r dep; do
+      [ -n "$dep" ] || continue
+      case "$dep" in
+        linux-vdso.so.1|ld-linux-x86-64.so.2|ld-linux-aarch64.so.1|libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|libgcc_s.so.1)
+          ;;
+        *)
+          echo "error: unexpected dynamic dependency: $dep" >&2
+          exit 1
+          ;;
+      esac
+    done < <(printf '%s\n' "$ldd_output" | awk 'NF { print $1 }' | sed 's#.*/##' | sort -u)
+    glibc_versions="$(objdump -T "$binary" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -Vu)"
+    if [ -z "$glibc_versions" ]; then
+      echo "error: no GLIBC symbol versions found in $binary" >&2
       exit 1
     fi
-    if command -v ldd >/dev/null 2>&1; then
-      ldd_output="$(ldd "$binary" 2>&1 || true)"
-      printf '%s\n' "$ldd_output"
-      if printf '%s\n' "$ldd_output" | grep -q '=>'; then
-        echo "error: $binary has dynamic library dependencies" >&2
-        exit 1
-      fi
-    else
-      echo "ldd not available; static linkage verified with file" >&2
+    max_glibc="$(printf '%s\n' "$glibc_versions" | tail -n1)"
+    if [ "$(printf '%s\n2.28\n' "$max_glibc" | sort -V | tail -n1)" != "2.28" ]; then
+      echo "error: $binary requires GLIBC_$max_glibc, newer than 2.28" >&2
+      exit 1
     fi
+    echo "Maximum GLIBC symbol version: $max_glibc"
     "$binary" --help >/dev/null
-    echo "Verified static binary: $binary"
+    echo "Verified glibc release binary: $binary"
 
-# Cut a release: bump the workspace version, run `ci` and the static build,
+# Cut a release: bump the workspace version, run `ci` and the release binary build,
 # regenerate CHANGELOG.md with git-cliff (see cliff.toml), commit, and tag
 # `v<version>`. Usage: `just release` picks the next version from conventional
 # commits since the last tag (`git cliff --bumped-version`);
@@ -63,7 +74,7 @@ release VERSION="":
     # Bumps [workspace.package] and Cargo.lock.
     cargo set-version --workspace "$VER"
     just ci
-    just static
+    just release-binary
     git cliff --tag "v$VER" -o CHANGELOG.md
     git add Cargo.toml Cargo.lock CHANGELOG.md
     if ! git diff --cached --quiet; then
@@ -88,17 +99,17 @@ publish:
         echo "no 'origin' remote: push the commit and tag v$VER yourself" >&2
     fi
 
-# Build the static binary and package it with a checksum for a GitHub release.
-[doc("Build static binary and create dist tarball plus SHA256SUMS")]
-release-assets target="x86_64-unknown-linux-musl":
+# Build the glibc release binary and package it with a checksum for GitHub.
+[doc("Build glibc release binary and create dist tarball plus SHA256SUMS")]
+release-assets target="x86_64-unknown-linux-gnu.2.28" target_dir="x86_64-unknown-linux-gnu":
     #!/usr/bin/env bash
     set -euo pipefail
-    just static "{{target}}"
+    just release-binary "{{target}}" "{{target_dir}}"
     version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kmet") | .version')"
-    name="kmet-v${version}-{{target}}"
+    name="kmet-v${version}-{{target_dir}}"
     rm -rf "dist/${name}" "dist/${name}.tar.gz" "dist/SHA256SUMS"
     mkdir -p "dist/${name}"
-    cp "target/{{target}}/release/kmet" "dist/${name}/kmet"
+    cp "target/{{target_dir}}/release/kmet" "dist/${name}/kmet"
     tar -C dist -czf "dist/${name}.tar.gz" "${name}"
     (cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS)
     echo "Created dist/${name}.tar.gz and dist/SHA256SUMS"

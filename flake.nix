@@ -33,24 +33,16 @@
             }
           ) system
         );
-      muslTargets = {
-        x86_64-linux = "x86_64-unknown-linux-musl";
-        aarch64-linux = "aarch64-unknown-linux-musl";
-      };
-      # Rust toolchain from rust-toolchain.toml, plus optional cross targets.
+      # Rust toolchain from rust-toolchain.toml.
       mkToolchain =
-        pkgs: targets:
+        pkgs:
         let
           toolchain = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
-          allTargets = pkgs.lib.unique ((toolchain.targets or [ ]) ++ targets);
         in
         pkgs.rust-bin.fromRustupToolchain (
           toolchain
           // {
             components = pkgs.lib.unique ((toolchain.components or [ ]) ++ [ "rust-src" ]);
-          }
-          // pkgs.lib.optionalAttrs (allTargets != [ ]) {
-            targets = allTargets;
           }
         );
       packageVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
@@ -59,7 +51,7 @@
       packages = forAllSystems (
         pkgs: _system:
         let
-          rustToolchain = mkToolchain pkgs [ ];
+          rustToolchain = mkToolchain pkgs;
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
             rustc = rustToolchain;
@@ -89,35 +81,26 @@
 
       # Rust toolchain from rust-toolchain.toml plus dev/CI tools.
       devShells = forAllSystems (
-        pkgs: system:
+        pkgs: _system:
         let
-          muslTarget = muslTargets.${system} or null;
-          rustToolchain = mkToolchain pkgs (
-            if muslTarget == null then [ ] else [ muslTarget ]
-          );
-          muslTools =
-            if muslTarget == null
-            then [ ]
-            else [
-              (pkgs.writeShellScriptBin "musl-gcc" ''
-                exec ${pkgs.pkgsStatic.stdenv.cc}/bin/${muslTarget}-gcc "$@"
-              '')
-              pkgs.file
-            ];
+          rustToolchain = mkToolchain pkgs;
         in
         {
           default = pkgs.mkShell {
             packages = [
               rustToolchain
+              pkgs.binutils
               pkgs.cargo-edit
               pkgs.cargo-nextest
+              # Zig 0.16 miscompiles zstd/aws-lc C relocation sections; use 0.15.
+              (pkgs.cargo-zigbuild.override { zig = pkgs.zig_0_15; })
               pkgs.git
               pkgs.git-cliff
               pkgs.gnused
               pkgs.jq
               pkgs.just
-            ]
-            ++ muslTools;
+              pkgs.zig_0_15
+            ];
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
           };
         }

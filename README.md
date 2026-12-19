@@ -47,31 +47,32 @@ Failed or interrupted turns exit non-zero after writing the diagnostic to
 `stderr`. `Ctrl+C` interrupts the turn, closes the `FreeHand` session, and
 exits non-zero.
 
-## Static binary
+## Release binary
 
-Linux builds can produce a statically linked, release-optimized binary with
-the musl target:
+Linux release builds use `cargo-zigbuild` with a glibc 2.28 baseline:
 
 ```sh
-just static
+just release-binary
 ```
 
-The recipe builds `target/x86_64-unknown-linux-musl/release/kmet`, verifies
-with `file` and `ldd` that it is static, and runs `--help` to confirm it starts.
-The release profile enables LTO, one codegen unit, symbol stripping, and abort
-on panic. The release workflow builds this binary only for release tags.
+The recipe builds `target/x86_64-unknown-linux-gnu/release/kmet`, checks with
+`ldd` that it depends only on base glibc/system libraries, checks with
+`objdump` that the maximum `GLIBC_*` symbol version is at most 2.28, and runs
+`--help` to confirm it starts. The release profile enables LTO, one codegen
+unit, symbol stripping, and abort on panic. The release workflow builds this
+binary only for release tags.
 
 ## Releases
 
-Releases are tagged `vX.Y.Z` and published as GitHub Releases with a static
-Linux binary tarball and `SHA256SUMS`. The release workflow builds the same
-verified binary as `just static` and attaches
-`kmet-v<version>-x86_64-unknown-linux-musl.tar.gz`.
+Releases are tagged `vX.Y.Z` and published as GitHub Releases with a Linux
+binary tarball and `SHA256SUMS`. The release workflow builds the same verified
+binary as `just release-binary` and attaches
+`kmet-v<version>-x86_64-unknown-linux-gnu.tar.gz`.
 
 Cut and publish a release from a clean `master` checkout inside `nix develop`:
 
 ```sh
-just release 0.1.0  # bump version, run ci + static, update changelog, commit, tag
+just release 0.1.0  # bump version, run ci + release binary, update changelog, commit, tag
 just publish        # push the commit and tag; GitHub Releases builds and uploads
 ```
 
