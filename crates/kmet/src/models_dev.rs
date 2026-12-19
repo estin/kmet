@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use ante_protocol_shape::Usage;
+use ante_protocol_shape::{Effort, Usage};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use tempfile::NamedTempFile;
@@ -60,6 +60,16 @@ struct Model {
     limit: Option<Limit>,
     #[serde(default)]
     cost: Option<Cost>,
+    #[serde(default)]
+    reasoning_options: Option<Vec<ReasoningOption>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ReasoningOption {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    values: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -149,6 +159,7 @@ pub(crate) struct ModelInfo {
     pub(crate) name: Option<String>,
     pub(crate) context_limit: Option<u32>,
     pub(crate) cost: Option<Cost>,
+    pub(crate) supported_efforts: Option<Vec<Effort>>,
 }
 
 impl Catalog {
@@ -218,6 +229,9 @@ impl Catalog {
                 .filter(|limit| *limit > 0)
                 .or(info.context_limit);
             model.display_name = model.display_name.take().or(info.name);
+            if model.supported_efforts.is_none() {
+                model.supported_efforts.clone_from(&info.supported_efforts);
+            }
             if let Some(price) = info.cost.and_then(|cost| cost.display()) {
                 details.insert(model.id.clone(), price);
             }
@@ -237,7 +251,39 @@ impl Model {
                 .and_then(|limit| u32::try_from(limit).ok())
                 .filter(|limit| *limit > 0),
             cost: self.cost.clone(),
+            supported_efforts: Some(self.supported_efforts()),
         }
+    }
+
+    fn supported_efforts(&self) -> Vec<Effort> {
+        let mut levels = Vec::new();
+        for option in self.reasoning_options.iter().flatten() {
+            if option.kind != "effort" {
+                continue;
+            }
+            for value in option.values.iter().flatten() {
+                if let Some(level) = catalog_effort(value)
+                    && !levels.contains(&level)
+                {
+                    levels.push(level);
+                }
+            }
+        }
+        levels.sort();
+        levels.dedup();
+        levels
+    }
+}
+
+fn catalog_effort(value: &str) -> Option<Effort> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" | "min" | "minimal" => Some(Effort::Min),
+        "low" => Some(Effort::Low),
+        "medium" => Some(Effort::Medium),
+        "high" => Some(Effort::High),
+        "xhigh" => Some(Effort::XHigh),
+        "max" => Some(Effort::Max),
+        _ => None,
     }
 }
 
@@ -369,6 +415,11 @@ mod tests {
                     "gpt-test": {
                         "id": "gpt-test",
                         "name": "Test GPT",
+                        "reasoning": true,
+                        "reasoning_options": [
+                            {"type": "toggle"},
+                            {"type": "effort", "values": ["none", "low", "medium", "high", "xhigh", "max"]}
+                        ],
                         "limit": {"context": 128000},
                         "cost": {"input": 1.0, "output": 2.0, "cache_read": 0.2}
                     }
@@ -381,6 +432,10 @@ mod tests {
                         "id": "vendor/gpt-test",
                         "canonical_model_id": "vendor/gpt-test",
                         "name": "Hosted GPT",
+                        "reasoning": true,
+                        "reasoning_options": [
+                            {"type": "effort", "values": ["low", "high"]}
+                        ],
                         "limit": {"context": 64000},
                         "cost": {"input": 0.5, "output": 1.5}
                     }
@@ -408,6 +463,17 @@ mod tests {
             .context("OpenAI model")?;
         assert_eq!(native.name.as_deref(), Some("Test GPT"));
         assert_eq!(native.context_limit, Some(128_000));
+        assert_eq!(
+            native.supported_efforts,
+            Some(vec![
+                Effort::Min,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::XHigh,
+                Effort::Max,
+            ])
+        );
 
         let compatible = catalog
             .find_model(
@@ -418,11 +484,54 @@ mod tests {
             .context("OpenRouter model")?;
         assert_eq!(compatible.name.as_deref(), Some("Hosted GPT"));
         assert_eq!(compatible.context_limit, Some(64_000));
+        assert_eq!(
+            compatible.supported_efforts,
+            Some(vec![Effort::Low, Effort::High])
+        );
 
         let gemini = catalog
             .find_model("gemini", None, "gemini-test")
             .context("Gemini model")?;
         assert_eq!(gemini.context_limit, Some(100_000));
+        assert_eq!(gemini.supported_efforts, Some(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn enrich_models_applies_catalog_effort_ladders() -> Result<()> {
+        let catalog: Catalog = serde_json::from_str(CATALOG)?;
+        let mut models = vec![
+            ante_protocol_shape::ModelSpec {
+                id: "gpt-test".into(),
+                ..Default::default()
+            },
+            ante_protocol_shape::ModelSpec {
+                id: "explicit".into(),
+                supported_efforts: Some(vec![Effort::High]),
+                ..Default::default()
+            },
+            ante_protocol_shape::ModelSpec {
+                id: "unknown".into(),
+                ..Default::default()
+            },
+        ];
+        let mut explicit = models.remove(1);
+        explicit.id = "gpt-test".into();
+        models.push(explicit);
+        catalog.enrich_models("openai", None, &mut models);
+        assert_eq!(
+            models[0].supported_efforts,
+            Some(vec![
+                Effort::Min,
+                Effort::Low,
+                Effort::Medium,
+                Effort::High,
+                Effort::XHigh,
+                Effort::Max,
+            ])
+        );
+        assert_eq!(models[1].supported_efforts, None);
+        assert_eq!(models[2].supported_efforts, Some(vec![Effort::High]));
         Ok(())
     }
 

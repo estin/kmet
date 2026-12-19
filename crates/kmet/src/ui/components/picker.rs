@@ -3,6 +3,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Padding, Paragraph},
 };
@@ -12,7 +13,7 @@ use crate::ui::layout::HORIZONTAL_INSET;
 use crate::ui::styles::Styles;
 use crate::ui::symbols::Symbols;
 use crate::ui::{to_u16, truncate_to_width};
-use crate::widget::{Picker, PickerItem, PickerState};
+use crate::widget::{EffortSlider, Picker, PickerItem, PickerState};
 
 const FILTER_PREFIX: &str = "Filter: ";
 
@@ -63,7 +64,8 @@ pub(crate) fn draw(
 
     lines.push(filter_line(&picker.filter, width, styles));
 
-    let list_rows = usize::from(inner.height).saturating_sub(2);
+    let slider_rows = usize::from(picker.effort.is_some());
+    let list_rows = usize::from(inner.height).saturating_sub(2 + slider_rows);
     if list_rows > 0 {
         if picker.filtered.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -80,6 +82,14 @@ pub(crate) fn draw(
                 }
             }
         }
+        while lines.len() < 2 + list_rows {
+            lines.push(Line::default());
+        }
+    }
+    if let Some(slider) = &picker.effort
+        && lines.len() < usize::from(inner.height)
+    {
+        lines.push(effort_line(slider, width, styles));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -102,7 +112,11 @@ fn header_line(picker: &Picker, width: usize, styles: Styles) -> Line<'static> {
         String::new()
     };
     let header_title = format!("{}{count}", picker.title);
-    let hint = "↑↓ move · Enter select · Esc close";
+    let hint = if picker.effort.is_some() {
+        "↑↓ choose · ←→ effort · Enter select · Esc close"
+    } else {
+        "↑↓ move · Enter select · Esc close"
+    };
     let mut spans = vec![Span::styled(
         truncate_to_width(&header_title, width),
         styles.prompt_prefix(),
@@ -112,6 +126,40 @@ fn header_line(picker: &Picker, width: usize, styles: Styles) -> Line<'static> {
         let gap = width - title_width - hint.width();
         spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(hint.to_string(), styles.muted()));
+    }
+    Line::from(spans)
+}
+
+fn effort_line(slider: &EffortSlider, width: usize, styles: Styles) -> Line<'static> {
+    let mut segments: Vec<(String, Style)> = vec![("Effort: ".to_string(), styles.muted())];
+    for (index, level) in slider.levels.iter().enumerate() {
+        if index > 0 {
+            segments.push((" ─ ".to_string(), styles.muted()));
+        }
+        if index == slider.selected {
+            segments.push((format!("[{}]", level.as_str()), styles.accent()));
+        } else {
+            segments.push((level.as_str().to_string(), styles.muted()));
+        }
+    }
+    segments.push(("  ←/→".to_string(), styles.muted()));
+
+    let mut spans = Vec::new();
+    let mut remaining = width;
+    for (text, style) in segments {
+        if remaining == 0 {
+            break;
+        }
+        let text_width = text.width();
+        let rendered = truncate_to_width(&text, remaining);
+        let rendered_width = rendered.width();
+        if !rendered.is_empty() {
+            spans.push(Span::styled(rendered, style));
+            remaining -= rendered_width;
+        }
+        if rendered_width < text_width {
+            break;
+        }
     }
     Line::from(spans)
 }
@@ -185,7 +233,7 @@ fn item_line(
                 styles.muted()
             },
         ),
-        Span::styled(label, styles.primary()),
+        Span::styled(label, styles.status_text()),
     ];
     if let Some(detail) = detail {
         spans.push(Span::styled(detail, styles.muted()));

@@ -273,6 +273,11 @@ impl App {
             })
         });
         self.entries = entries_from_messages(&session.messages);
+        if let Some(error) = &session.last_error {
+            self.entries.push(Entry {
+                kind: EntryKind::Error(error.clone()),
+            });
+        }
         self.queued_messages.clear();
         self.context = None;
         self.usage = None;
@@ -313,6 +318,10 @@ impl App {
                 .checked_div(context.limit_tokens)
                 .unwrap_or(0)
         })
+    }
+
+    pub(crate) fn effort(&self) -> Option<Effort> {
+        self.base_request.effort
     }
 
     pub(crate) fn queued_message_count(&self) -> usize {
@@ -672,9 +681,13 @@ impl App {
                     self.widget = None;
                     Action::None
                 }
-                WidgetEvent::Select { target, value } => {
+                WidgetEvent::Select {
+                    target,
+                    value,
+                    effort,
+                } => {
                     self.widget = None;
-                    self.apply_widget_selection(target, &value)
+                    self.apply_widget_selection(target, &value, effort)
                 }
                 WidgetEvent::Search { target, query } => {
                     self.apply_widget_search(target, &query);
@@ -974,18 +987,26 @@ impl App {
                 .iter()
                 .find(|model| model.id == model_id)
                 .and_then(|model| model.context_limit);
-            return self.select_model(model_id, context_limit);
+            return self.select_model(model_id, context_limit, None);
         }
-        self.widget = Some(InteractiveWidget::Picker(Picker::loading(
-            WidgetTarget::Model,
-            format!("Select model ({})", self.provider_id),
-            "No models matched. Use /model <id> to set one.",
-            "Loading models...",
-        )));
+        self.widget = Some(InteractiveWidget::Picker(
+            Picker::loading(
+                WidgetTarget::Model,
+                format!("Select model ({})", self.provider_id),
+                "No models matched. Use /model <id> to set one.",
+                "Loading models...",
+            )
+            .with_effort_slider(self.base_request.effort),
+        ));
         Action::LoadWidget(WidgetLoad::Models)
     }
 
-    fn select_model(&mut self, model_id: &str, context_limit: Option<u32>) -> Action {
+    fn select_model(
+        &mut self,
+        model_id: &str,
+        context_limit: Option<u32>,
+        effort: Option<Effort>,
+    ) -> Action {
         let model_id = model_id.trim();
         if model_id.is_empty() {
             self.push_entry(EntryKind::Error("Model id must not be empty.".into()));
@@ -995,19 +1016,31 @@ impl App {
             self.model_id = model_id.to_string();
             self.context = None;
         }
+        if let Some(effort) = effort {
+            self.base_request.effort = Some(effort);
+        }
         self.base_request.model = Some(model_id.to_string());
-        self.push_entry(EntryKind::Info(format!("Model changed to {model_id}")));
+        let effort_note = effort.map_or_else(String::new, |effort| format!(" · effort {effort}"));
+        self.push_entry(EntryKind::Info(format!(
+            "Model changed to {model_id}{effort_note}"
+        )));
         Action::send(Op::UpdateSession(SessionUpdate {
             model: Some(ModelSpec {
                 id: model_id.to_string(),
                 context_limit,
+                effort,
                 ..Default::default()
             }),
             ..Default::default()
         }))
     }
 
-    fn apply_widget_selection(&mut self, target: WidgetTarget, value: &str) -> Action {
+    fn apply_widget_selection(
+        &mut self,
+        target: WidgetTarget,
+        value: &str,
+        effort: Option<Effort>,
+    ) -> Action {
         match target {
             WidgetTarget::Model => {
                 let context_limit = self
@@ -1015,7 +1048,7 @@ impl App {
                     .iter()
                     .find(|model| model.id == value)
                     .and_then(|model| model.context_limit);
-                self.select_model(value, context_limit)
+                self.select_model(value, context_limit, effort)
             }
             WidgetTarget::Session => {
                 if let Ok(id) = value.parse::<Id>()
@@ -1080,6 +1113,8 @@ impl App {
                         label: model.id.clone(),
                         detail: model_detail(model, prices.get(&model.id).map(String::as_str)),
                         active: model.id == self.model_id,
+                        supported_efforts: model.supported_efforts.clone(),
+                        effort: model.effort,
                     })
                     .collect();
                 if let Some(InteractiveWidget::Picker(picker)) = self.widget.as_mut()
@@ -1598,6 +1633,9 @@ impl App {
             }
             self.model_id.clone_from(&info.model.id);
             self.base_request.model = Some(info.model.id.clone());
+        }
+        if let Some(effort) = info.model.effort {
+            self.base_request.effort = Some(effort);
         }
     }
 
@@ -2438,6 +2476,41 @@ mod tests {
     }
 
     #[test]
+    fn resuming_session_shows_last_recorded_error() -> Result<()> {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let id = Id::ses();
+        store.create_session(session_store::SessionMeta {
+            id,
+            created_at: Utc::now(),
+            cwd: PathBuf::from("/tmp/project"),
+            git_branch: None,
+            provider: "p".into(),
+            model: "m".into(),
+            effort: None,
+            title: None,
+        })?;
+        store.append_messages(&id, &[Message::user_text("hello".into())])?;
+        store.record_error(&id, "provider unavailable")?;
+        let loaded = store.load_transcript(&id)?;
+        let mut app = test_app().with_store(Some(Arc::clone(&store)));
+        app.restore_session(&loaded);
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry {
+                kind: EntryKind::Error(text)
+            }) if text == "provider unavailable"
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn export_preserves_path_spaces_and_does_not_create_on_error() -> Result<()> {
         use tempfile::TempDir;
 
@@ -2745,6 +2818,27 @@ mod tests {
         assert_eq!(status.fg, Theme::dark().palette.secondary);
         assert!(!status.modifier.contains(ratatui::style::Modifier::DIM));
         assert_ne!(status.fg, Theme::dark().palette.accent);
+        Ok(())
+    }
+
+    #[test]
+    fn status_line_shows_effort_after_model_name() -> Result<()> {
+        let backend = TestBackend::new(120, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.model_id = "test-model".into();
+        app.provider_id = "openai-compatible".into();
+        app.project_name = "kmet".into();
+        app.branch = "master".into();
+        app.base_request.effort = Some(Effort::High);
+        app.state = RunState::Idle;
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let text = buffer_text(terminal.backend().buffer());
+        let model_pos = text
+            .find("test-model (high) · openai-compatible")
+            .unwrap_or(usize::MAX);
+        assert_ne!(model_pos, usize::MAX);
         Ok(())
     }
 
@@ -3420,6 +3514,171 @@ mod tests {
                     }),
                     ..
                 }) if id == "claude-sonnet-4"
+            )
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn model_picker_names_use_secondary_color() -> Result<()> {
+        let mut app = test_app();
+        app.model_id = "gpt-4.1".into();
+        app.input = "/model".into();
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        app.apply_widget_update(
+            WidgetUpdate::Models(Ok(vec![
+                ModelSpec {
+                    id: "gpt-4.1".into(),
+                    ..Default::default()
+                },
+                ModelSpec {
+                    id: "claude-sonnet-4".into(),
+                    ..Default::default()
+                },
+            ])),
+            None,
+        );
+        let backend = ratatui::backend::TestBackend::new(90, 20);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let rendered = buffer_text(buffer);
+        let row_index = rendered
+            .lines()
+            .position(|line| line.contains("claude-sonnet-4"))
+            .ok_or_else(|| anyhow::anyhow!("claude row missing"))?;
+        let row = rendered
+            .lines()
+            .nth(row_index)
+            .ok_or_else(|| anyhow::anyhow!("row missing"))?;
+        let byte_pos = row
+            .find("claude-sonnet-4")
+            .ok_or_else(|| anyhow::anyhow!("claude label missing"))?;
+        let x = u16::try_from(row[..byte_pos].chars().count())?;
+        let y = u16::try_from(row_index)?;
+        assert_eq!(buffer[(x, y)].fg, Theme::dark().palette.secondary);
+        assert_ne!(buffer[(x, y)].fg, Theme::dark().palette.text);
+        Ok(())
+    }
+
+    #[test]
+    fn slash_model_effort_slider_adjusts_and_applies_selection() -> Result<()> {
+        let mut app = test_app();
+        app.model_id = "gpt-4.1".into();
+        app.base_request.effort = Some(Effort::Low);
+        app.input = "/model".into();
+        app.cursor = app.input.len();
+        let action = app.submit_input();
+        assert!(matches!(action, Action::LoadWidget(WidgetLoad::Models)));
+
+        app.apply_widget_update(
+            WidgetUpdate::Models(Ok(vec![ModelSpec {
+                id: "gpt-4.1".into(),
+                supported_efforts: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
+                effort: Some(Effort::High),
+                ..Default::default()
+            }])),
+            None,
+        );
+
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("Effort:"));
+        assert!(rendered.contains("[low]"));
+        assert!(rendered.contains("medium"));
+        assert!(rendered.contains("high"));
+        assert!(!rendered.contains("min"));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("[medium]"));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.widget.is_none());
+        assert_eq!(app.base_request.effort, Some(Effort::Medium));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    model: Some(ModelSpec {
+                        ref id,
+                        effort: Some(Effort::Medium),
+                        ..
+                    }),
+                    ..
+                }) if id == "gpt-4.1"
+            )
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn slash_model_effort_slider_uses_model_default_and_hides_when_unsupported() -> Result<()> {
+        let mut app = test_app();
+        app.model_id = "gpt-4.1".into();
+        app.input = "/model".into();
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        app.apply_widget_update(
+            WidgetUpdate::Models(Ok(vec![ModelSpec {
+                id: "gpt-4.1".into(),
+                supported_efforts: Some(vec![Effort::Low, Effort::High, Effort::Max]),
+                effort: Some(Effort::High),
+                ..Default::default()
+            }])),
+            None,
+        );
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("[high]"));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    model: Some(ModelSpec {
+                        effort: Some(Effort::High),
+                        ..
+                    }),
+                    ..
+                })
+            )
+        ));
+
+        let mut app = test_app();
+        app.model_id = "plain".into();
+        app.input = "/model".into();
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        app.apply_widget_update(
+            WidgetUpdate::Models(Ok(vec![ModelSpec {
+                id: "plain".into(),
+                supported_efforts: Some(Vec::new()),
+                ..Default::default()
+            }])),
+            None,
+        );
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(!rendered.contains("Effort:"));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    model: Some(ModelSpec { effort: None, .. }),
+                    ..
+                })
             )
         ));
         Ok(())

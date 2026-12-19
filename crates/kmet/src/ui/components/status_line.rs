@@ -18,8 +18,12 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
     if area.width == 0 {
         return;
     }
+    let model_label = app.effort().map_or_else(
+        || app.model_id.clone(),
+        |effort| format!("{} ({effort})", app.model_id),
+    );
     let mut spans = vec![
-        Span::styled(app.model_id.clone(), styles.status_text()),
+        Span::styled(model_label, styles.status_text()),
         Span::styled(" · ", styles.status_text()),
         Span::styled(app.provider_id.clone(), styles.status_text()),
         Span::styled(" · ", styles.status_text()),

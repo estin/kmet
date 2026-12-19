@@ -60,8 +60,9 @@ provider's `list_models` endpoint for the model's context limit when available. 
 shown before input and user messages, defaulting to `❯`. It uses the active
 theme accent color.
 
-Kmet uses [models.dev](https://models.dev/) to fill in model names and context
-limits and to show standard input and output prices in `/model`. It uses
+Kmet uses [models.dev](https://models.dev/) to fill in model names, context
+limits, available effort levels, and standard input and output prices in
+`/model`. It uses
 reported token counts and catalog prices to estimate cost in `[harness]` notes.
 For a proxy model such as `opencodego-fx:deepseek-v4.1-flash`, Kmet looks up
 prices from the named upstream provider. The proxy can charge a different rate.
@@ -191,7 +192,8 @@ max_retries = 3
 Kmet saves conversations as JSONL files under `~/.local/share/kmet/sessions`
 (or `$XDG_DATA_HOME/kmet/sessions`), in UTC date directories. FreeHand keeps
 its editable temporary transcript, and each step is persisted as an append or
-a full replacement after a model edit.
+a full replacement after a model edit. Provider errors are recorded in the
+session file, and resuming a session shows the last recorded error.
 
 ```toml
 [sessions]
@@ -249,7 +251,9 @@ access and environment, not in a sandbox.
 - `/editor`: edit the draft prompt
 - `/copy`: copy the last model output to the clipboard
 - `/clear`: start a fresh conversation
-- `/model` (or `/models`): choose a model interactively, or `/model <id>` to set it directly
+- `/model` (or `/models`): choose a model interactively, adjust its effort
+  slider with Left/Right, and press Enter to apply both; `/model <id>` sets the
+  model directly
 - `/session` (or `/sessions`): open the session browser to filter, search content, and switch sessions
 - `/rename <name>`: rename the current session
 - `/resume <id>`: resume a saved session

@@ -1,6 +1,6 @@
 //! Generalized interactive widgets for slash commands.
 
-use ante_protocol_shape::ModelSpec;
+use ante_protocol_shape::{Effort, ModelSpec};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Identifies which command owns an interactive widget.
@@ -40,6 +40,8 @@ pub(crate) struct PickerItem {
     pub(crate) label: String,
     pub(crate) detail: Option<String>,
     pub(crate) active: bool,
+    pub(crate) supported_efforts: Option<Vec<Effort>>,
+    pub(crate) effort: Option<Effort>,
 }
 
 /// Lifecycle state of a [`Picker`].
@@ -115,8 +117,15 @@ pub(crate) enum BrowserState {
 pub(crate) enum WidgetEvent {
     None,
     Cancel,
-    Select { target: WidgetTarget, value: String },
-    Search { target: WidgetTarget, query: String },
+    Select {
+        target: WidgetTarget,
+        value: String,
+        effort: Option<Effort>,
+    },
+    Search {
+        target: WidgetTarget,
+        query: String,
+    },
 }
 
 /// Active interactive UI widget.
@@ -278,6 +287,23 @@ pub(crate) struct Picker {
     pub(crate) selected: usize,
     pub(crate) scroll: usize,
     pub(crate) state: PickerState,
+    pub(crate) effort_slider_enabled: bool,
+    pub(crate) effort_preferred: Option<Effort>,
+    pub(crate) effort: Option<EffortSlider>,
+}
+
+/// Horizontal effort slider shown in the model picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EffortSlider {
+    pub(crate) levels: Vec<Effort>,
+    pub(crate) selected: usize,
+}
+
+impl EffortSlider {
+    #[must_use]
+    pub(crate) fn selected_effort(&self) -> Option<Effort> {
+        self.levels.get(self.selected).copied()
+    }
 }
 
 impl Picker {
@@ -299,7 +325,17 @@ impl Picker {
             selected: 0,
             scroll: 0,
             state: PickerState::Loading(loading_message.into()),
+            effort_slider_enabled: false,
+            effort_preferred: None,
+            effort: None,
         }
+    }
+
+    pub(crate) fn with_effort_slider(mut self, current: Option<Effort>) -> Self {
+        self.effort_slider_enabled = true;
+        self.effort_preferred = current;
+        self.sync_effort();
+        self
     }
 
     #[cfg(test)]
@@ -330,7 +366,8 @@ impl Picker {
             PickerState::Ready => {
                 // Top border + header + filter line + list rows (at least 1 for empty message).
                 let list_rows = self.filtered.len().clamp(1, Self::MAX_VISIBLE_ROWS);
-                u16::try_from(list_rows + 3).unwrap_or(u16::MAX)
+                let slider = usize::from(self.effort.is_some());
+                u16::try_from(list_rows + 3 + slider).unwrap_or(u16::MAX)
             }
         };
         rows.min(max_height)
@@ -382,12 +419,16 @@ impl Picker {
             KeyCode::Home => {
                 self.selected = 0;
                 self.scroll = 0;
+                self.sync_effort();
             }
             KeyCode::End => {
                 if !self.filtered.is_empty() {
                     self.selected = self.filtered.len() - 1;
+                    self.sync_effort();
                 }
             }
+            KeyCode::Left => self.move_effort(-1),
+            KeyCode::Right => self.move_effort(1),
             KeyCode::Enter => {
                 if let Some(&item_index) = self.filtered.get(self.selected)
                     && let Some(item) = self.items.get(item_index)
@@ -395,6 +436,7 @@ impl Picker {
                     return WidgetEvent::Select {
                         target: self.target,
                         value: item.value.clone(),
+                        effort: self.effort.as_ref().and_then(EffortSlider::selected_effort),
                     };
                 }
             }
@@ -426,6 +468,61 @@ impl Picker {
                 .saturating_add(delta.unsigned_abs())
                 .min(max_index);
         }
+        self.sync_effort();
+    }
+
+    fn move_effort(&mut self, delta: isize) {
+        let Some(slider) = self.effort.as_mut() else {
+            return;
+        };
+        let max_index = slider.levels.len().saturating_sub(1);
+        if delta < 0 {
+            slider.selected = slider.selected.saturating_sub(delta.unsigned_abs());
+        } else {
+            slider.selected = slider
+                .selected
+                .saturating_add(delta.unsigned_abs())
+                .min(max_index);
+        }
+        self.effort_preferred = slider.selected_effort();
+    }
+
+    fn sync_effort(&mut self) {
+        if !self.effort_slider_enabled {
+            self.effort = None;
+            return;
+        }
+        let Some(item) = self
+            .filtered
+            .get(self.selected)
+            .and_then(|&index| self.items.get(index))
+        else {
+            self.effort = None;
+            return;
+        };
+        let levels = match &item.supported_efforts {
+            Some(levels) if levels.is_empty() => Vec::new(),
+            Some(levels) => {
+                let mut levels = levels.clone();
+                levels.sort();
+                levels.dedup();
+                levels
+            }
+            None => Effort::ALL.to_vec(),
+        };
+        if levels.is_empty() {
+            self.effort = None;
+            return;
+        }
+        let desired = self
+            .effort_preferred
+            .or(item.effort)
+            .unwrap_or(Effort::Medium);
+        let selected = levels
+            .iter()
+            .rposition(|&level| level <= desired)
+            .unwrap_or(0);
+        self.effort = Some(EffortSlider { levels, selected });
     }
 
     fn apply_filter(&mut self, prefer_active: bool) {
@@ -452,6 +549,7 @@ impl Picker {
             self.selected = self.selected.min(self.filtered.len() - 1);
         }
         self.sync_scroll(Self::MAX_VISIBLE_ROWS);
+        self.sync_effort();
     }
 }
 
@@ -621,6 +719,7 @@ impl Browser {
                     return WidgetEvent::Select {
                         target: self.target,
                         value: item.value.clone(),
+                        effort: None,
                     };
                 }
             }
@@ -787,18 +886,24 @@ mod tests {
                 label: "gpt-4.1".into(),
                 detail: Some("128k ctx".into()),
                 active: false,
+                supported_efforts: None,
+                effort: None,
             },
             PickerItem {
                 value: "claude-sonnet-4".into(),
                 label: "claude-sonnet-4".into(),
                 detail: Some("Claude Sonnet 4 · 200k ctx".into()),
                 active: true,
+                supported_efforts: None,
+                effort: None,
             },
             PickerItem {
                 value: "gemini-2.5-pro".into(),
                 label: "gemini-2.5-pro".into(),
                 detail: Some("1000k ctx".into()),
                 active: false,
+                supported_efforts: None,
+                effort: None,
             },
         ]
     }
@@ -843,7 +948,127 @@ mod tests {
             WidgetEvent::Select {
                 target: WidgetTarget::Model,
                 value: "gemini-2.5-pro".into(),
+                effort: None,
             }
+        );
+    }
+
+    #[test]
+    fn picker_effort_slider_clamps_adjusts_and_hides_without_levels() {
+        let mut picker = Picker::loading(
+            WidgetTarget::Model,
+            "Select model",
+            "No models",
+            "Loading...",
+        )
+        .with_effort_slider(None);
+        picker.set_items(vec![
+            PickerItem {
+                value: "a".into(),
+                label: "a".into(),
+                detail: None,
+                active: true,
+                supported_efforts: Some(vec![Effort::Low, Effort::High]),
+                effort: Some(Effort::Medium),
+            },
+            PickerItem {
+                value: "b".into(),
+                label: "b".into(),
+                detail: None,
+                active: false,
+                supported_efforts: Some(Vec::new()),
+                effort: None,
+            },
+            PickerItem {
+                value: "c".into(),
+                label: "c".into(),
+                detail: None,
+                active: false,
+                supported_efforts: Some(vec![Effort::Medium, Effort::High]),
+                effort: None,
+            },
+        ]);
+        assert_eq!(
+            picker.effort.as_ref().map(|slider| slider.levels.clone()),
+            Some(vec![Effort::Low, Effort::High])
+        );
+        assert_eq!(
+            picker
+                .effort
+                .as_ref()
+                .and_then(EffortSlider::selected_effort),
+            Some(Effort::Low)
+        );
+
+        picker.handle_key(key(KeyCode::Right));
+        assert_eq!(
+            picker
+                .effort
+                .as_ref()
+                .and_then(EffortSlider::selected_effort),
+            Some(Effort::High)
+        );
+        picker.handle_key(key(KeyCode::Right));
+        assert_eq!(
+            picker
+                .effort
+                .as_ref()
+                .and_then(EffortSlider::selected_effort),
+            Some(Effort::High)
+        );
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Enter)),
+            WidgetEvent::Select {
+                target: WidgetTarget::Model,
+                value: "a".into(),
+                effort: Some(Effort::High),
+            }
+        );
+
+        picker.handle_key(key(KeyCode::Down));
+        assert!(picker.effort.is_none());
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Enter)),
+            WidgetEvent::Select {
+                target: WidgetTarget::Model,
+                value: "b".into(),
+                effort: None,
+            }
+        );
+
+        picker.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            picker
+                .effort
+                .as_ref()
+                .and_then(EffortSlider::selected_effort),
+            Some(Effort::High)
+        );
+    }
+
+    #[test]
+    fn picker_effort_slider_defaults_to_middle_supported_level() {
+        let mut picker = Picker::loading(
+            WidgetTarget::Model,
+            "Select model",
+            "No models",
+            "Loading...",
+        )
+        .with_effort_slider(None);
+        picker.set_items(vec![PickerItem {
+            value: "d".into(),
+            label: "d".into(),
+            detail: None,
+            active: true,
+            supported_efforts: Some(vec![Effort::Medium, Effort::High]),
+            effort: None,
+        }]);
+        assert_eq!(
+            picker
+                .effort
+                .as_ref()
+                .and_then(EffortSlider::selected_effort),
+            Some(Effort::Medium)
         );
     }
 
@@ -931,6 +1156,7 @@ mod tests {
             WidgetEvent::Select {
                 target: WidgetTarget::Session,
                 value: "s2".into(),
+                effort: None,
             }
         );
     }

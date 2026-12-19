@@ -90,6 +90,10 @@ pub enum SessionRecord {
         reason: ReplaceReason,
         messages: Vec<Message>,
     },
+    Error {
+        timestamp: DateTime<Utc>,
+        message: String,
+    },
 }
 
 /// Compact session information returned by listing and search.
@@ -166,6 +170,7 @@ pub struct LoadedSession {
     pub last_turn_at: DateTime<Utc>,
     pub title: Option<String>,
     pub messages: Vec<Message>,
+    pub last_error: Option<String>,
     pub path: PathBuf,
 }
 
@@ -260,6 +265,18 @@ impl SessionStore {
             &SessionRecord::Title {
                 timestamp: Utc::now(),
                 title: title.to_string(),
+            },
+        )
+    }
+
+    /// Append a session error record.
+    pub fn record_error(&self, id: &Id, message: &str) -> Result<()> {
+        let path = self.find_session_path(id)?;
+        append_record(
+            &path,
+            &SessionRecord::Error {
+                timestamp: Utc::now(),
+                message: message.to_string(),
             },
         )
     }
@@ -417,11 +434,16 @@ impl SessionStore {
             "Transcript size limit reached"
         );
         let last_turn_at = last_turn_timestamp(&records, meta.created_at);
+        let last_error = records.iter().rev().find_map(|record| match record {
+            SessionRecord::Error { message, .. } => Some(message.clone()),
+            _ => None,
+        });
         Ok(LoadedSession {
             meta,
             last_turn_at,
             title,
             messages,
+            last_error,
             path: path.to_path_buf(),
         })
     }
@@ -864,7 +886,9 @@ fn last_turn_timestamp(records: &[SessionRecord], fallback: DateTime<Utc>) -> Da
             SessionRecord::Append { timestamp, .. } | SessionRecord::Replace { timestamp, .. } => {
                 Some(*timestamp)
             }
-            SessionRecord::Meta(_) | SessionRecord::Title { .. } => None,
+            SessionRecord::Meta(_) | SessionRecord::Title { .. } | SessionRecord::Error { .. } => {
+                None
+            }
         })
         .max()
         .unwrap_or(fallback)
@@ -1198,6 +1222,25 @@ mod tests {
         let loaded = store.load_transcript(&id)?;
         assert_eq!(loaded.messages.len(), 1);
         assert_eq!(loaded.messages[0].content.as_text(), "kept");
+        Ok(())
+    }
+
+    #[test]
+    fn records_errors_and_loads_last_error() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        store.create_session(meta)?;
+        store.append_messages(&id, &[Message::user_text("hello".into())])?;
+        store.record_error(&id, "first failure")?;
+        store.record_error(&id, "provider timeout")?;
+
+        let loaded = store.load_transcript(&id)?;
+        assert_eq!(loaded.last_error.as_deref(), Some("provider timeout"));
+        let raw = String::from_utf8(fs::read(&loaded.path)?)?;
+        assert_eq!(raw.matches("\"type\":\"error\"").count(), 2);
+        assert!(raw.contains("first failure"));
         Ok(())
     }
 

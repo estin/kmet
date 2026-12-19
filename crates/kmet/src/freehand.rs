@@ -324,7 +324,22 @@ async fn handle_user_turn(
         tokio::select! {
             result = &mut turn => break match result {
                 Ok(steps) => (TurnEndStatus::Completed, steps),
-                Err(error) => (TurnEndStatus::Error(format!("{error:#}").into()), 0),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    if let Some(store) = context.store
+                        && let Err(store_error) =
+                            store.record_error(&context.info.session_id, &message)
+                    {
+                        emit(
+                            context.events,
+                            id,
+                            Evt::Error(
+                                format!("Failed to record session error: {store_error}").into(),
+                            ),
+                        );
+                    }
+                    (TurnEndStatus::Error(message.into()), 0)
+                }
             },
             msg = ops.recv() => match msg {
                 Some(OpMsg {
@@ -2143,6 +2158,65 @@ mod tests {
         );
         assert!(disabled_prefix.is_some());
         assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_error_is_recorded_in_session() -> Result<()> {
+        use crate::session_store::SessionStoreConfig;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let session_id = Id::ses();
+        store.create_session(SessionMeta {
+            id: session_id,
+            created_at: Utc::now(),
+            cwd: PathBuf::from("."),
+            git_branch: None,
+            provider: "p".into(),
+            model: "m".into(),
+            effort: None,
+            title: None,
+        })?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let info = SessionInfo {
+            session_id,
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let client = RetryModel::new(10, LlmErrorKind::Auth, false);
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: Some(&store),
+        };
+        let (_ops_tx, mut ops_rx) = mpsc::channel(1);
+        let leftover = handle_user_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &mut ops_rx,
+        )
+        .await;
+        assert!(leftover.is_some());
+        let loaded = store.load_transcript(&session_id)?;
+        let last_error = loaded
+            .last_error
+            .context("missing recorded provider error")?;
+        assert!(last_error.contains("authentication error"));
         Ok(())
     }
 
