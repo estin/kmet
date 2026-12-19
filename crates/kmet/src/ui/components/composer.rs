@@ -61,7 +61,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
                     if active {
                         styles.prompt_active_prefix()
                     } else {
-                        styles.prompt_prefix()
+                        styles.user_prefix()
                     },
                 ));
             }
@@ -88,10 +88,8 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
                 } else {
                     spans.push(Span::styled(" ".to_string(), styles.prompt_cursor()));
                 }
-            } else if active {
-                spans.push(Span::styled(line.to_string(), styles.prompt_active_text()));
             } else {
-                spans.push(Span::styled(line.to_string(), styles.prompt_text()));
+                spans.push(Span::styled(line.to_string(), styles.prompt_active_text()));
             }
             lines.push(Line::from(spans));
         }

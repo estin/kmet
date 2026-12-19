@@ -19,11 +19,13 @@ pub(crate) mod thinking;
 pub(crate) mod tool_execution;
 pub(crate) mod tool_output;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn entry_paragraph(
     entry: &Entry,
     width: u16,
     expanded: bool,
     live_thinking: Option<std::time::Duration>,
+    is_last: bool,
     streaming: bool,
     styles: Styles,
     symbols: &Symbols,
@@ -42,7 +44,7 @@ pub(crate) fn entry_paragraph(
             thinking::text(text, effective, expanded, styles, symbols)
         }
         EntryKind::Tool(tool) => {
-            tool_execution::text(tool, tool.is_expanded(expanded), styles, symbols)
+            tool_execution::text(tool, tool.is_expanded(expanded), is_last, styles, symbols)
         }
         EntryKind::ContextEdit { summary, details } => {
             context_edit::text(summary, details, expanded, styles, symbols)

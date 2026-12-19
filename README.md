@@ -249,6 +249,7 @@ access and environment, not in a sandbox.
 - `Ctrl+C`: interrupt a running turn, or exit when idle
 - `Ctrl+T`: cycle Dark, Midnight, and Light themes
 - `PgUp` / `PgDn`: scroll the conversation
+- `Drag in the conversation`: select text with the mouse and copy it on release
 - `/editor`: edit the draft prompt
 - `/copy`: copy the last model output to the clipboard
 - `/clear`: start a fresh conversation

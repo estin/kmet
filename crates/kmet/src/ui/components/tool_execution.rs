@@ -13,12 +13,17 @@ use crate::ui::{format_duration, truncate_to_width};
 pub(crate) fn text(
     tool: &ToolEntry,
     expanded: bool,
+    is_last: bool,
     styles: Styles,
     symbols: &Symbols,
 ) -> Text<'static> {
     let duration = tool.duration.unwrap_or_else(|| {
-        tool.started
-            .map_or(Duration::ZERO, |started| started.elapsed())
+        if is_last {
+            tool.started
+                .map_or(Duration::ZERO, |started| started.elapsed())
+        } else {
+            Duration::ZERO
+        }
     });
     let command_lines: Vec<&str> = if tool.command.is_empty() {
         vec![""]

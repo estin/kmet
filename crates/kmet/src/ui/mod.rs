@@ -6,7 +6,7 @@ use ratatui::{Frame, widgets::Block};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::widget::{InteractiveWidget, WidgetPlacement};
-use crate::{App, EntryKind};
+use crate::{App, CellPos, EntryKind};
 
 pub(crate) mod components;
 mod layout;
@@ -84,6 +84,7 @@ fn draw_conversation(
     let inner = content_area(area);
     app.conversation_area = inner;
     app.entry_bounds.clear();
+    app.conversation_cells.clear();
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -102,11 +103,13 @@ fn draw_conversation(
             }
             let live_thinking = app.live_thinking_elapsed(index);
             let streaming = app.streaming && Some(index) == last_assistant;
+            let is_last = index + 1 == app.entries.len();
             let (paragraph, height) = components::entry_paragraph(
                 entry,
                 inner.width,
                 expanded,
                 live_thinking,
+                is_last,
                 streaming,
                 styles,
                 symbols,
@@ -153,6 +156,48 @@ fn draw_conversation(
             frame.render_widget(paragraph.scroll((skipped, 0)), visible);
         }
         y = bottom + 1;
+    }
+
+    capture_conversation_cells(frame, inner, app, styles);
+}
+
+fn capture_conversation_cells(
+    frame: &mut Frame,
+    inner: ratatui::layout::Rect,
+    app: &mut App,
+    styles: Styles,
+) {
+    let buffer = frame.buffer_mut();
+    for y in inner.y..inner.bottom() {
+        let mut row = Vec::with_capacity(usize::from(inner.width));
+        for x in inner.x..inner.right() {
+            row.push(buffer[(x, y)].symbol().to_string());
+        }
+        app.conversation_cells.push(row);
+    }
+    if let Some(selection) = app.selection {
+        let start = selection.anchor.min(selection.focus);
+        let end = selection.anchor.max(selection.focus);
+        let max_col = inner.right().saturating_sub(1);
+        let max_row = inner.bottom().saturating_sub(1);
+        let start = CellPos {
+            row: start.row.clamp(inner.y, max_row),
+            col: start.col.clamp(inner.x, max_col),
+        };
+        let end = CellPos {
+            row: end.row.clamp(inner.y, max_row),
+            col: end.col.clamp(inner.x, max_col),
+        };
+        for row in start.row..=end.row {
+            let x_start = if row == start.row { start.col } else { inner.x };
+            let x_end = if row == end.row { end.col } else { max_col };
+            if x_end >= x_start {
+                buffer.set_style(
+                    ratatui::layout::Rect::new(x_start, row, x_end - x_start + 1, 1),
+                    styles.selection(),
+                );
+            }
+        }
     }
 }
 

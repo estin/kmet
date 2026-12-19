@@ -36,10 +36,6 @@ impl Styles {
         Style::new().fg(self.palette.accent)
     }
 
-    pub(crate) fn prompt_text(self) -> Style {
-        Style::new().fg(self.palette.text)
-    }
-
     pub(crate) fn prompt_placeholder(self) -> Style {
         Style::new().fg(self.palette.muted)
     }
@@ -77,6 +73,18 @@ impl Styles {
         Style::new()
             .fg(self.palette.text)
             .bg(self.palette.prompt_background)
+    }
+
+    pub(crate) fn queued_user_prefix(self) -> Style {
+        Style::new()
+            .fg(self.palette.muted)
+            .bg(self.palette.prompt_background)
+    }
+
+    pub(crate) fn selection(self) -> Style {
+        Style::new()
+            .fg(self.palette.background)
+            .bg(self.palette.accent)
     }
 
     pub(crate) fn assistant_prefix(self) -> Style {

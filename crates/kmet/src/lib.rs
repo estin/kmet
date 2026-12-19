@@ -19,7 +19,8 @@ use crossterm::{
     cursor::{MoveTo, SetCursorStyle},
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     style::Print,
@@ -126,6 +127,7 @@ enum Action {
     Send(Box<Op>),
     OpenEditor,
     Copy(String),
+    CopySelection(String),
     LoadWidget(WidgetLoad),
 }
 
@@ -133,6 +135,19 @@ impl Action {
     fn send(op: Op) -> Self {
         Self::Send(Box::new(op))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct CellPos {
+    pub(crate) row: u16,
+    pub(crate) col: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextSelection {
+    pub(crate) anchor: CellPos,
+    pub(crate) focus: CellPos,
+    pub(crate) dragging: bool,
 }
 
 pub(crate) struct App {
@@ -158,6 +173,8 @@ pub(crate) struct App {
     pub(crate) max_scroll: usize,
     pub(crate) conversation_area: Rect,
     pub(crate) entry_bounds: Vec<(usize, u16, u16)>,
+    pub(crate) selection: Option<TextSelection>,
+    pub(crate) conversation_cells: Vec<Vec<String>>,
     pub(crate) symbols: Symbols,
     themes: Vec<Theme>,
     theme_index: usize,
@@ -216,6 +233,8 @@ impl App {
             max_scroll: 0,
             conversation_area: Rect::default(),
             entry_bounds: Vec::new(),
+            selection: None,
+            conversation_cells: Vec::new(),
             symbols: Symbols::from_settings(settings),
             themes,
             theme_index: 0,
@@ -288,6 +307,8 @@ impl App {
         self.max_scroll = 0;
         self.conversation_area = Rect::default();
         self.entry_bounds.clear();
+        self.selection = None;
+        self.conversation_cells.clear();
         self.thinking_index = None;
         self.thinking_started = None;
         self.turn_started = None;
@@ -374,7 +395,7 @@ impl App {
     }
 
     pub(crate) fn live_thinking_elapsed(&self, index: usize) -> Option<Duration> {
-        if self.thinking_index != Some(index) {
+        if self.thinking_index != Some(index) || index + 1 != self.entries.len() {
             return None;
         }
         self.thinking_started.map(|started| started.elapsed())
@@ -602,7 +623,7 @@ impl App {
         }
     }
 
-    fn handle_mouse(&mut self, mouse: MouseEvent) {
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> Action {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if let Some(
@@ -613,6 +634,7 @@ impl App {
                 } else {
                     self.scroll_up(Self::MOUSE_SCROLL_LINES);
                 }
+                Action::None
             }
             MouseEventKind::ScrollDown => {
                 if let Some(
@@ -623,37 +645,125 @@ impl App {
                 } else {
                     self.scroll_down(Self::MOUSE_SCROLL_LINES);
                 }
+                Action::None
             }
             MouseEventKind::Moved => {
                 if let Some(InteractiveWidget::Browser(browser)) = self.widget.as_mut() {
                     browser.update_hover(mouse.column, mouse.row);
                 }
+                Action::None
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if matches!(
                     self.widget,
                     Some(InteractiveWidget::Popup(_) | InteractiveWidget::Browser(_))
                 ) {
-                    return;
+                    return Action::None;
                 }
-                let area = self.conversation_area;
-                let inside = mouse.column >= area.x
-                    && mouse.column < area.right()
-                    && mouse.row >= area.y
-                    && mouse.row < area.bottom();
-                if !inside {
-                    return;
+                if let Some(pos) = self.conversation_point(mouse.column, mouse.row) {
+                    self.selection = Some(TextSelection {
+                        anchor: pos,
+                        focus: pos,
+                        dragging: true,
+                    });
+                } else {
+                    self.selection = None;
                 }
-                if let Some(&(index, _, _)) = self
-                    .entry_bounds
-                    .iter()
-                    .find(|&&(_, top, bottom)| mouse.row >= top && mouse.row < bottom)
+                Action::None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.dragging)
                 {
-                    self.toggle_tool_entry(index);
+                    let focus = self.clamped_conversation_point(mouse.column, mouse.row);
+                    if let Some(selection) = self.selection.as_mut() {
+                        selection.focus = focus;
+                    }
+                }
+                Action::None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(mut selection) = self.selection.take() else {
+                    return Action::None;
+                };
+                if !selection.dragging {
+                    self.selection = Some(selection);
+                    return Action::None;
+                }
+                selection.dragging = false;
+                if selection.anchor == selection.focus {
+                    if let Some(&(index, _, _)) = self
+                        .entry_bounds
+                        .iter()
+                        .find(|&&(_, top, bottom)| mouse.row >= top && mouse.row < bottom)
+                    {
+                        self.toggle_tool_entry(index);
+                    }
+                    return Action::None;
+                }
+                let text = self.selected_conversation_text(&selection);
+                if text.is_empty() {
+                    return Action::None;
+                }
+                self.selection = Some(selection);
+                Action::CopySelection(text)
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn conversation_point(&self, column: u16, row: u16) -> Option<CellPos> {
+        let area = self.conversation_area;
+        if area.width == 0 || area.height == 0 {
+            return None;
+        }
+        (column >= area.x && column < area.right() && row >= area.y && row < area.bottom())
+            .then_some(CellPos { row, col: column })
+    }
+
+    fn clamped_conversation_point(&self, column: u16, row: u16) -> CellPos {
+        let area = self.conversation_area;
+        let max_col = area.right().saturating_sub(1);
+        let max_row = area.bottom().saturating_sub(1);
+        CellPos {
+            row: row.clamp(area.y, max_row),
+            col: column.clamp(area.x, max_col),
+        }
+    }
+
+    fn selected_conversation_text(&self, selection: &TextSelection) -> String {
+        let area = self.conversation_area;
+        let start = selection.anchor.min(selection.focus);
+        let end = selection.anchor.max(selection.focus);
+        let mut rows = Vec::new();
+        for row in start.row..=end.row {
+            let Some(cells) = self
+                .conversation_cells
+                .get(usize::from(row.saturating_sub(area.y)))
+            else {
+                continue;
+            };
+            let start_col = if row == start.row {
+                start.col.saturating_sub(area.x)
+            } else {
+                0
+            };
+            let end_col = if row == end.row {
+                end.col.saturating_sub(area.x)
+            } else {
+                area.width.saturating_sub(1)
+            };
+            let mut line = String::new();
+            for col in start_col..=end_col {
+                if let Some(cell) = cells.get(usize::from(col)) {
+                    line.push_str(cell);
                 }
             }
-            _ => {}
+            rows.push(line.trim_end().to_string());
         }
+        rows.join("\n").trim_end().to_string()
     }
 
     fn scroll_up(&mut self, lines: usize) {
@@ -679,6 +789,7 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Action {
+        self.selection = None;
         if let Some(widget) = self.widget.as_mut() {
             return match widget.handle_key(key) {
                 WidgetEvent::None => Action::None,
@@ -933,6 +1044,8 @@ impl App {
                 self.scroll = 0;
                 self.follow_tail = true;
                 self.max_scroll = 0;
+                self.selection = None;
+                self.conversation_cells.clear();
                 self.thinking_index = None;
                 self.thinking_started = None;
                 self.turn_started = None;
@@ -1989,6 +2102,10 @@ pub async fn run() -> Result<()> {
 
     let mut terminal = ratatui::init();
     execute!(std::io::stdout(), EnableMouseCapture)?;
+    let _ = execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
     let result = run_ui(
         &mut terminal,
         &mut client,
@@ -2000,7 +2117,11 @@ pub async fn run() -> Result<()> {
         model_catalog,
     )
     .await;
-    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = execute!(
+        std::io::stdout(),
+        PopKeyboardEnhancementFlags,
+        DisableMouseCapture
+    );
     ratatui::restore();
     reset_cursor_theme();
     client.close().await;
@@ -2015,7 +2136,11 @@ async fn open_external_editor(
 ) -> Result<KeyReader> {
     keys.shutdown().await;
     reset_cursor_theme();
-    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = execute!(
+        std::io::stdout(),
+        PopKeyboardEnhancementFlags,
+        DisableMouseCapture
+    );
     ratatui::restore();
     let edited = editor::edit_in_external_editor(&app.input);
     *terminal = ratatui::init();
@@ -2025,6 +2150,10 @@ async fn open_external_editor(
         TerminalClear(ClearType::All),
         MoveTo(0, 0)
     )?;
+    let _ = execute!(
+        std::io::stdout(),
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
     let keys = KeyReader::spawn();
     apply_cursor_theme(app.theme())?;
     cursor_theme.clone_from(&app.theme().name);
@@ -2075,10 +2204,7 @@ async fn run_ui(
             }
             Some(event) = keys.receiver.recv() => match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
-                Event::Mouse(mouse) => {
-                    app.handle_mouse(mouse);
-                    Action::None
-                }
+                Event::Mouse(mouse) => app.handle_mouse(mouse),
                 _ => Action::None,
             },
             () = &mut tick, if busy => Action::None,
@@ -2104,6 +2230,15 @@ async fn run_ui(
                 ))),
                 Err(error) => app.push_entry(EntryKind::Error(format!(
                     "Failed to copy model output: {error}"
+                ))),
+            },
+            Action::CopySelection(text) => match clipboard::copy_text(&text) {
+                Ok(method) => app.push_entry(EntryKind::Info(format!(
+                    "Copied selection ({} chars) via {method}.",
+                    text.chars().count()
+                ))),
+                Err(error) => app.push_entry(EntryKind::Error(format!(
+                    "Failed to copy selection: {error}"
                 ))),
             },
             Action::LoadWidget(load) => {
@@ -2705,7 +2840,8 @@ mod tests {
         assert_eq!(buffer[(6, 9)].fg, Theme::dark().palette.cursor);
         assert_eq!(buffer[(6, 9)].bg, Theme::dark().palette.background);
         assert_ne!(buffer[(7, 9)].bg, Theme::dark().palette.prompt_background);
-        assert_ne!(buffer[(3, 8)].bg, Theme::dark().palette.prompt_background);
+        assert_eq!(buffer[(3, 8)].bg, Theme::dark().palette.prompt_background);
+        assert_eq!(buffer[(5, 8)].bg, Theme::dark().palette.prompt_background);
         Ok(())
     }
 
@@ -3297,6 +3433,12 @@ mod tests {
             row: first_top,
             modifiers: KeyModifiers::NONE,
         });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: app.conversation_area.x,
+            row: first_top,
+            modifiers: KeyModifiers::NONE,
+        });
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let one_expanded = buffer_text(terminal.backend().buffer());
         assert!(one_expanded.contains("line 9"));
@@ -3361,6 +3503,109 @@ mod tests {
     }
 
     #[test]
+    fn main_area_supports_mouse_selection_and_copy() -> Result<()> {
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.push_entry(EntryKind::User("hello world".into()));
+        app.push_entry(EntryKind::Assistant("second line".into()));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+
+        let rendered = buffer_text(terminal.backend().buffer());
+        let row_index = rendered
+            .lines()
+            .position(|line| line.contains("hello world"))
+            .ok_or_else(|| anyhow::anyhow!("user line missing"))?;
+        let line = rendered
+            .lines()
+            .nth(row_index)
+            .ok_or_else(|| anyhow::anyhow!("user line text missing"))?;
+        let byte = line
+            .find("hello")
+            .ok_or_else(|| anyhow::anyhow!("hello text missing"))?;
+        let x = u16::try_from(line[..byte].chars().count())?;
+        let y = u16::try_from(row_index)?;
+
+        let _ = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let _ = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: x + 4,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let action = app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: x + 4,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(action, Action::CopySelection(text) if text == "hello"));
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(x, y)].bg, Theme::dark().palette.accent);
+        assert_eq!(buffer[(x, y)].fg, Theme::dark().palette.background);
+        assert_eq!(buffer[(x + 4, y)].bg, Theme::dark().palette.accent);
+        assert_ne!(buffer[(x + 5, y)].bg, Theme::dark().palette.accent);
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.selection.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn item_timers_only_tick_on_the_last_entry() -> Result<()> {
+        let started = Instant::now().checked_sub(Duration::from_secs(2));
+        let mut app = test_app();
+        app.push_entry(EntryKind::Thinking {
+            text: "first thought".into(),
+            duration: None,
+        });
+        app.thinking_index = Some(0);
+        app.thinking_started = started;
+        assert!(app.live_thinking_elapsed(0).is_some());
+
+        app.push_entry(EntryKind::Assistant("later reply".into()));
+        assert!(app.live_thinking_elapsed(0).is_none());
+
+        let app_tool = |with_trailing_entry: bool| {
+            let mut app = test_app();
+            app.push_entry(EntryKind::Tool(ToolEntry {
+                id: "t1".into(),
+                name: "Bash".into(),
+                command: "sleep 10".into(),
+                output: String::new(),
+                status: ToolStatus::Running,
+                duration: None,
+                started,
+                expanded: None,
+            }));
+            if with_trailing_entry {
+                app.push_entry(EntryKind::Info("after tool".into()));
+            }
+            app
+        };
+
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend)?;
+        let mut last_tool = app_tool(false);
+        terminal.draw(|frame| ui::draw(frame, &mut last_tool))?;
+        let last_rendered = buffer_text(terminal.backend().buffer());
+        assert!(last_rendered.contains("Bash: sleep 10 · 2."));
+
+        let mut stale_tool = app_tool(true);
+        terminal.draw(|frame| ui::draw(frame, &mut stale_tool))?;
+        let stale_rendered = buffer_text(terminal.backend().buffer());
+        assert!(stale_rendered.contains("Bash: sleep 10 · 0.0s"));
+        Ok(())
+    }
+
+    #[test]
     fn shift_or_alt_enter_inserts_a_newline_not_submit() {
         for modifiers in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
             let mut app = test_app();
@@ -3371,6 +3616,13 @@ mod tests {
             assert_eq!(app.input, "a\n");
             assert!(app.entries.is_empty());
         }
+
+        let mut app = test_app();
+        app.set_input("/re".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.input, "/re\n");
+        assert!(app.entries.is_empty());
     }
 
     #[test]

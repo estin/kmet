@@ -30,7 +30,7 @@ pub(crate) fn queued_user_text(text: &str, symbols: &Symbols, styles: Styles) ->
             "  ".to_string()
         };
         lines.push(Line::from(vec![
-            Span::styled(prefix, styles.muted()),
+            Span::styled(prefix, styles.queued_user_prefix()),
             Span::styled(line.to_string(), styles.user_text()),
         ]));
     }
