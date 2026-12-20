@@ -186,6 +186,7 @@ pub(crate) struct App {
     pub(crate) selection: Option<TextSelection>,
     pub(crate) conversation_cells: Vec<Vec<String>>,
     pub(crate) conversation_rows: Vec<Option<(usize, usize)>>,
+    pub(crate) entry_heights: Vec<Option<(u16, bool, u64, usize)>>,
     pub(crate) symbols: Symbols,
     themes: Vec<Theme>,
     theme_index: usize,
@@ -248,6 +249,7 @@ impl App {
             selection: None,
             conversation_cells: Vec::new(),
             conversation_rows: Vec::new(),
+            entry_heights: Vec::new(),
             symbols: Symbols::from_settings(settings),
             themes,
             theme_index: 0,
@@ -324,6 +326,7 @@ impl App {
         self.selection = None;
         self.conversation_cells.clear();
         self.conversation_rows.clear();
+        self.entry_heights.clear();
         self.thinking_index = None;
         self.thinking_started = None;
         self.turn_started = None;
@@ -4172,6 +4175,63 @@ mod tests {
         assert!(all_expanded.contains("  └─ $ echo first"));
         assert!(all_expanded.contains("     echo second"));
         assert!(all_expanded.contains("second output"));
+        Ok(())
+    }
+
+    #[test]
+    fn large_session_scroll_reuses_and_invalidates_cached_entry_heights() -> Result<()> {
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        for index in 0..200 {
+            app.push_entry(EntryKind::Info(format!(
+                "entry {index} {}",
+                "word ".repeat(12)
+            )));
+        }
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        assert_eq!(app.entry_heights.len(), app.entries.len());
+        assert_eq!(
+            app.entry_heights
+                .iter()
+                .filter(|slot| slot.is_some())
+                .count(),
+            app.entries.len() - 1
+        );
+        assert!(app.entry_heights.last().is_some_and(Option::is_none));
+        let height_50 = app.entry_heights[50]
+            .map(|slot| slot.3)
+            .context("entry 50 height cached")?;
+        let max_scroll = app.max_scroll;
+        assert!(max_scroll > 0);
+
+        app.follow_tail = false;
+        app.scroll = 0;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        assert_eq!(app.max_scroll, max_scroll);
+        assert_eq!(app.entry_heights[50].map(|slot| slot.3), Some(height_50));
+
+        if let EntryKind::Info(text) = &mut app.entries[50].kind {
+            *text = format!("entry 50 {}", "word ".repeat(200));
+        }
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let expanded_height = app.entry_heights[50]
+            .map(|slot| slot.3)
+            .context("entry 50 height recached")?;
+        assert!(expanded_height > height_50);
+        assert!(app.max_scroll > max_scroll);
+
+        let mut narrower = Terminal::new(TestBackend::new(30, 12))?;
+        narrower.draw(|frame| ui::draw(frame, &mut app))?;
+        assert_eq!(
+            app.entry_heights[50].map(|slot| slot.0),
+            Some(app.conversation_area.width)
+        );
+        assert!(
+            app.entry_heights[50]
+                .map(|slot| slot.3)
+                .is_some_and(|height| height > expanded_height)
+        );
         Ok(())
     }
 
