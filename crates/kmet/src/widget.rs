@@ -3,6 +3,9 @@
 use ante_protocol_shape::{Effort, ModelSpec};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::fuzzy::{
+    NormalizedField, Query, WEIGHT_METADATA, WEIGHT_SEARCH, WEIGHT_TITLE, WEIGHT_VALUE,
+};
 use crate::session_store::{SearchHit, SearchQuery, SessionSummary};
 
 /// Identifies which command owns an interactive widget.
@@ -103,6 +106,40 @@ pub(crate) struct BrowserItem {
     pub(crate) hover_detail: Option<String>,
     pub(crate) search_text: String,
     pub(crate) active: bool,
+}
+
+#[derive(Clone, Debug)]
+struct SearchFields {
+    fields: Vec<(i32, NormalizedField)>,
+}
+
+impl SearchFields {
+    fn new() -> Self {
+        Self { fields: Vec::new() }
+    }
+
+    fn push(&mut self, weight: i32, value: &str) {
+        self.fields.push((weight, NormalizedField::new(value)));
+    }
+
+    fn score(&self, query: &Query) -> Option<i64> {
+        let refs: Vec<(i32, &NormalizedField)> = self
+            .fields
+            .iter()
+            .map(|(weight, field)| (*weight, field))
+            .collect();
+        query.score_fields(&refs)
+    }
+}
+
+fn ranked_indices(query: &Query, cache: &[SearchFields]) -> Vec<usize> {
+    let mut scored: Vec<(usize, i64)> = cache
+        .iter()
+        .enumerate()
+        .filter_map(|(index, fields)| fields.score(query).map(|score| (index, score)))
+        .collect();
+    scored.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    scored.into_iter().map(|(index, _)| index).collect()
 }
 
 /// Query mode in a [`Browser`].
@@ -306,6 +343,7 @@ pub(crate) struct Picker {
     pub(crate) effort_slider_enabled: bool,
     pub(crate) effort_preferred: Option<Effort>,
     pub(crate) effort: Option<EffortSlider>,
+    search_cache: Vec<SearchFields>,
 }
 
 /// Horizontal effort slider shown in the model picker.
@@ -344,6 +382,7 @@ impl Picker {
             effort_slider_enabled: false,
             effort_preferred: None,
             effort: None,
+            search_cache: Vec::new(),
         }
     }
 
@@ -368,12 +407,32 @@ impl Picker {
 
     pub(crate) fn set_items(&mut self, items: Vec<PickerItem>) {
         self.items = items;
+        self.search_cache = self
+            .items
+            .iter()
+            .map(|item| {
+                let mut fields = SearchFields::new();
+                fields.push(WEIGHT_TITLE, &item.label);
+                fields.push(WEIGHT_VALUE, &item.value);
+                if let Some(detail) = &item.detail {
+                    fields.push(WEIGHT_METADATA, detail);
+                }
+                fields
+            })
+            .collect();
         self.state = PickerState::Ready;
         self.apply_filter(true);
     }
 
     pub(crate) fn set_error(&mut self, error: impl Into<String>) {
         self.state = PickerState::Error(error.into());
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn selected_item(&self) -> Option<&PickerItem> {
+        self.filtered
+            .get(self.selected)
+            .and_then(|&index| self.items.get(index))
     }
 
     pub(crate) fn desired_height(&self, max_height: u16) -> u16 {
@@ -542,24 +601,29 @@ impl Picker {
     }
 
     fn apply_filter(&mut self, prefer_active: bool) {
-        let query = self.filter.trim().to_ascii_lowercase();
-        self.filtered.clear();
-        for (index, item) in self.items.iter().enumerate() {
-            if query.is_empty() || item_matches(item, &query) {
-                self.filtered.push(index);
-            }
-        }
+        let previous = self.filtered.get(self.selected).copied();
+        let query = Query::parse(&self.filter);
+        self.filtered = if query.is_empty() {
+            (0..self.items.len()).collect()
+        } else {
+            ranked_indices(&query, &self.search_cache)
+        };
         if self.filtered.is_empty() {
             self.selected = 0;
             self.scroll = 0;
             return;
         }
-        if prefer_active
-            && let Some(active_pos) = self
-                .filtered
-                .iter()
-                .position(|&index| self.items.get(index).is_some_and(|item| item.active))
+        let active_pos = self
+            .filtered
+            .iter()
+            .position(|&index| self.items.get(index).is_some_and(|item| item.active));
+        if prefer_active && let Some(active_pos) = active_pos {
+            self.selected = active_pos;
+        } else if let Some(previous) = previous
+            && let Some(position) = self.filtered.iter().position(|&index| index == previous)
         {
+            self.selected = position;
+        } else if let Some(active_pos) = active_pos {
             self.selected = active_pos;
         } else {
             self.selected = self.selected.min(self.filtered.len() - 1);
@@ -589,6 +653,7 @@ pub(crate) struct Browser {
     pub(crate) search_error: Option<String>,
     pub(crate) hovered: Option<String>,
     pub(crate) row_bounds: Vec<(String, u16, u16)>,
+    search_cache: Vec<SearchFields>,
 }
 
 impl Browser {
@@ -619,6 +684,7 @@ impl Browser {
             search_error: None,
             hovered: None,
             row_bounds: Vec::new(),
+            search_cache: Vec::new(),
         };
         browser.set_items(items);
         browser
@@ -665,6 +731,34 @@ impl Browser {
 
     pub(crate) fn set_items(&mut self, items: Vec<BrowserItem>) {
         self.items = items;
+        self.search_cache = self
+            .items
+            .iter()
+            .map(|item| {
+                let mut fields = SearchFields::new();
+                fields.push(WEIGHT_VALUE, &item.value);
+                for (index, cell) in item.cells.iter().enumerate() {
+                    fields.push(
+                        if index == 0 {
+                            WEIGHT_TITLE
+                        } else {
+                            WEIGHT_METADATA
+                        },
+                        cell,
+                    );
+                }
+                if let Some(subtitle) = &item.subtitle {
+                    fields.push(WEIGHT_METADATA, subtitle);
+                }
+                if let Some(detail) = &item.detail {
+                    fields.push(WEIGHT_METADATA, detail);
+                }
+                if !item.search_text.is_empty() {
+                    fields.push(WEIGHT_SEARCH, &item.search_text);
+                }
+                fields
+            })
+            .collect();
         self.state = BrowserState::Ready;
         self.apply_filter(true);
     }
@@ -895,64 +989,34 @@ impl Browser {
     }
 
     fn apply_filter(&mut self, prefer_active: bool) {
-        let terms: Vec<String> = self
-            .query
-            .split_whitespace()
-            .map(str::to_ascii_lowercase)
-            .collect();
-        self.filtered.clear();
-        for (index, item) in self.items.iter().enumerate() {
-            if terms.is_empty() || browser_item_matches(item, &terms) {
-                self.filtered.push(index);
-            }
-        }
+        let previous = self.filtered.get(self.selected).copied();
+        let query = Query::parse(&self.query);
+        self.filtered = if query.is_empty() {
+            (0..self.items.len()).collect()
+        } else {
+            ranked_indices(&query, &self.search_cache)
+        };
         if self.filtered.is_empty() {
             self.selected = 0;
             self.scroll = 0;
             return;
         }
-        if prefer_active
-            && let Some(active_pos) = self
-                .filtered
-                .iter()
-                .position(|&index| self.items.get(index).is_some_and(|item| item.active))
+        let active_pos = self
+            .filtered
+            .iter()
+            .position(|&index| self.items.get(index).is_some_and(|item| item.active));
+        if prefer_active && let Some(active_pos) = active_pos {
+            self.selected = active_pos;
+        } else if let Some(previous) = previous
+            && let Some(position) = self.filtered.iter().position(|&index| index == previous)
         {
+            self.selected = position;
+        } else if let Some(active_pos) = active_pos {
             self.selected = active_pos;
         } else {
             self.selected = self.selected.min(self.filtered.len() - 1);
         }
     }
-}
-
-fn item_matches(item: &PickerItem, query_lower: &str) -> bool {
-    item.label.to_ascii_lowercase().contains(query_lower)
-        || item.value.to_ascii_lowercase().contains(query_lower)
-        || item
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.to_ascii_lowercase().contains(query_lower))
-}
-
-fn browser_item_matches(item: &BrowserItem, terms: &[String]) -> bool {
-    let mut haystack = String::new();
-    haystack.push_str(&item.value.to_ascii_lowercase());
-    for cell in &item.cells {
-        haystack.push(' ');
-        haystack.push_str(&cell.to_ascii_lowercase());
-    }
-    if let Some(subtitle) = &item.subtitle {
-        haystack.push(' ');
-        haystack.push_str(&subtitle.to_ascii_lowercase());
-    }
-    if let Some(detail) = &item.detail {
-        haystack.push(' ');
-        haystack.push_str(&detail.to_ascii_lowercase());
-    }
-    if !item.search_text.is_empty() {
-        haystack.push(' ');
-        haystack.push_str(&item.search_text.to_ascii_lowercase());
-    }
-    terms.iter().all(|term| haystack.contains(term.as_str()))
 }
 
 #[cfg(test)]
@@ -1013,6 +1077,216 @@ mod tests {
                 active: true,
             },
         ]
+    }
+
+    fn picker_item(value: &str, label: &str, detail: Option<&str>, active: bool) -> PickerItem {
+        PickerItem {
+            value: value.into(),
+            label: label.into(),
+            detail: detail.map(ToOwned::to_owned),
+            active,
+            supported_efforts: None,
+            effort: None,
+        }
+    }
+
+    fn browser_item(
+        value: &str,
+        title: &str,
+        detail: Option<&str>,
+        search_text: &str,
+        active: bool,
+    ) -> BrowserItem {
+        BrowserItem {
+            value: value.into(),
+            cells: vec![title.into(), "2026-12-18 10:00".into()],
+            subtitle: None,
+            detail: detail.map(ToOwned::to_owned),
+            hover_detail: None,
+            search_text: search_text.into(),
+            active,
+        }
+    }
+
+    #[test]
+    fn picker_fuzzy_ranking_prefers_exact_and_prefix_title_over_metadata() {
+        let items = vec![
+            picker_item(
+                "detail",
+                "other",
+                Some("gpt metadata from a very long detail field"),
+                false,
+            ),
+            picker_item("prefix", "gpt-4.1", Some("128k ctx"), false),
+            picker_item(
+                "exact",
+                "gpt",
+                Some("long detail that must not outrank the title"),
+                false,
+            ),
+        ];
+        let mut picker = Picker::ready(WidgetTarget::Model, "Select model", "No models", items);
+        for ch in "gpt".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        let ordered: Vec<&str> = picker
+            .filtered
+            .iter()
+            .filter_map(|&index| picker.items.get(index).map(|item| item.value.as_str()))
+            .collect();
+        assert_eq!(ordered, vec!["exact", "prefix", "detail"]);
+    }
+
+    #[test]
+    fn picker_fuzzy_handles_subsequence_typo_multi_term_and_punctuation() {
+        let items = vec![
+            picker_item("claude", "Claude-Sonnet-4", Some("200k ctx"), false),
+            picker_item("gemini", "Gemini-2.5-Pro", Some("1000k ctx"), false),
+            picker_item("gpt", "gpt-4.1", Some("128k ctx"), false),
+        ];
+        let mut picker = Picker::ready(WidgetTarget::Model, "Select model", "No models", items);
+        for ch in "clsn".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            picker.selected_item().map(|item| item.value.as_str()),
+            Some("claude")
+        );
+        picker.filter.clear();
+        for ch in "cluade".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            picker.selected_item().map(|item| item.value.as_str()),
+            Some("claude")
+        );
+        picker.filter.clear();
+        for ch in "gemini pro".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(
+            picker.selected_item().map(|item| item.value.as_str()),
+            Some("gemini")
+        );
+        picker.filter.clear();
+        for ch in "-_/".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(picker.filtered, vec![0, 1, 2]);
+        picker.filter.clear();
+        for ch in "not-found".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(picker.filtered.len(), 0);
+        assert_eq!(picker.selected, 0);
+    }
+
+    #[test]
+    fn picker_preserves_selected_item_across_ranking_and_navigation() {
+        let items = vec![
+            picker_item("alpha-long", "alpha-long", None, true),
+            picker_item("a", "a", None, false),
+            picker_item("beta", "beta", None, false),
+        ];
+        let mut picker = Picker::ready(WidgetTarget::Model, "Select model", "No models", items);
+        assert_eq!(
+            picker.selected_item().map(|item| item.value.as_str()),
+            Some("alpha-long")
+        );
+        for ch in "a".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(picker.filtered, vec![1, 0, 2]);
+        assert_eq!(
+            picker.selected_item().map(|item| item.value.as_str()),
+            Some("alpha-long")
+        );
+        assert_eq!(picker.selected, 1);
+        picker.handle_key(key(KeyCode::Up));
+        assert_eq!(picker.selected, 0);
+        assert_eq!(
+            picker.selected_item().map(|item| item.value.as_str()),
+            Some("a")
+        );
+        assert_eq!(
+            picker.handle_key(key(KeyCode::Enter)),
+            WidgetEvent::Select {
+                target: WidgetTarget::Model,
+                value: "a".into(),
+                effort: None,
+            }
+        );
+    }
+
+    #[test]
+    fn widget_ranking_is_stable_for_equal_scores() {
+        let items = vec![
+            picker_item("one", "same", None, false),
+            picker_item("two", "same", None, false),
+            picker_item("three", "same", None, false),
+        ];
+        let mut picker = Picker::ready(WidgetTarget::Model, "Select model", "No models", items);
+        for ch in "same".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(picker.filtered, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn browser_fuzzy_ranks_title_and_preserves_selected_item() {
+        let items = vec![
+            browser_item("search", "Unrelated", Some("metadata"), "target", true),
+            browser_item("exact", "Target", None, "", false),
+            browser_item("prefix", "TargetZX", None, "", false),
+        ];
+        let mut browser = Browser::new(
+            WidgetTarget::Session,
+            "Sessions",
+            "No sessions",
+            "No matching content",
+            vec![BrowserColumn::fill("Name")],
+            true,
+            items,
+        );
+        assert_eq!(
+            browser.selected_item().map(|item| item.value.as_str()),
+            Some("search")
+        );
+        for ch in "target".chars() {
+            browser.handle_key(key(KeyCode::Char(ch)));
+        }
+        let ordered: Vec<&str> = browser
+            .filtered
+            .iter()
+            .filter_map(|&index| browser.items.get(index).map(|item| item.value.as_str()))
+            .collect();
+        assert_eq!(ordered, vec!["exact", "prefix", "search"]);
+        assert_eq!(
+            browser.selected_item().map(|item| item.value.as_str()),
+            Some("search")
+        );
+        assert_eq!(browser.selected, 2);
+        browser.handle_key(key(KeyCode::Up));
+        assert_eq!(
+            browser.selected_item().map(|item| item.value.as_str()),
+            Some("prefix")
+        );
+        browser.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(browser.filtered, vec![0, 1, 2]);
+        assert_eq!(
+            browser.selected_item().map(|item| item.value.as_str()),
+            Some("search")
+        );
+        for ch in "--__".chars() {
+            browser.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(browser.filtered, vec![0, 1, 2]);
+        browser.query.clear();
+        for ch in "zzzz".chars() {
+            browser.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(browser.visible_len(), 0);
+        assert_eq!(browser.selected, 0);
     }
 
     #[test]
@@ -1155,6 +1429,71 @@ mod tests {
                 .as_ref()
                 .and_then(EffortSlider::selected_effort),
             Some(Effort::Medium)
+        );
+    }
+
+    #[test]
+    fn large_widget_lists_filter_within_budget() {
+        let long_detail = "metadata ".repeat(30);
+        let picker_items: Vec<PickerItem> = (0..2000)
+            .map(|index| {
+                picker_item(
+                    &format!("model-{index}"),
+                    &format!("Model {index}"),
+                    Some(&long_detail),
+                    index == 1234,
+                )
+            })
+            .collect();
+        let mut picker = Picker::ready(
+            WidgetTarget::Model,
+            "Select model",
+            "No models",
+            picker_items,
+        );
+        let started = std::time::Instant::now();
+        for ch in "mod1234".chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
+        let elapsed = started.elapsed();
+        assert!(picker.filtered.contains(&1234));
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "picker filtering took {elapsed:?}"
+        );
+
+        let browser_items: Vec<BrowserItem> = (0..1000)
+            .map(|index| {
+                browser_item(
+                    &format!("session-{index}"),
+                    &format!("Session {index}"),
+                    Some(&long_detail),
+                    &format!("search {index}"),
+                    index == 321,
+                )
+            })
+            .collect();
+        let mut browser = Browser::new(
+            WidgetTarget::Session,
+            "Sessions",
+            "No sessions",
+            "No matching content",
+            vec![BrowserColumn::fill("Name")],
+            true,
+            browser_items,
+        );
+        let started = std::time::Instant::now();
+        for ch in "sess321".chars() {
+            browser.handle_key(key(KeyCode::Char(ch)));
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(
+            browser.selected_item().map(|item| item.value.as_str()),
+            Some("session-321")
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "browser filtering took {elapsed:?}"
         );
     }
 

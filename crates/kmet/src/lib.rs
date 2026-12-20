@@ -35,6 +35,7 @@ mod commands;
 mod context;
 mod editor;
 mod freehand;
+mod fuzzy;
 mod headless;
 mod herdr;
 mod history;
