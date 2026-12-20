@@ -71,6 +71,7 @@ pub enum ReplaceReason {
     ModelEdit,
     UserEdit,
     Resume,
+    AutoCompaction,
 }
 
 /// One line in a JSONL session file.

@@ -114,9 +114,13 @@ Other settings include `effort`, `max_steps`, `context_limit`,
 and `retry`.
 `context_limit` sets the fallback model context window used for the status
 line percentage, defaulting to `200000`. At startup Kmet also asks the current
-provider's `list_models` endpoint for the model's context limit when available. `prompt_symbol` sets the prompt
-shown before input and user messages, defaulting to `❯`. It uses the active
-theme accent color.
+provider's `list_models` endpoint for the model's context limit when available.
+Before each request Kmet estimates the input tokens, clamps `max_tokens` to the
+remaining window, and automatically compacts the oldest editable history when
+needed. If the stable prefix and protected recent messages still do not fit,
+Kmet stops before sending the request and shows the estimated size.
+`prompt_symbol` sets the prompt shown before input and user messages, defaulting
+to `❯`. It uses the active theme accent color.
 
 Kmet uses [models.dev](https://models.dev/) to fill in model names, context
 limits, available effort levels, and standard input and output prices in
