@@ -334,3 +334,7 @@ access and environment, not in a sandbox.
 - `/quit`: exit
 
 Quitting removes the temporary transcript.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

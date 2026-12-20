@@ -2,6 +2,7 @@
 name = "kmet"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "A loyal worker who executes difficult assignments."
 
 [lib]

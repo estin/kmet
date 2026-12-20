@@ -5,6 +5,7 @@ members = ["crates/kmet"]
 [workspace.package]
 version = "0.1.1"
 edition = "2024"
+license = "MIT"
 
 [workspace.dependencies]
 aho-corasick = "1"
