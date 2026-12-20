@@ -116,10 +116,6 @@ pub(crate) enum EntryKind {
         duration: Option<Duration>,
     },
     Tool(ToolEntry),
-    ContextEdit {
-        summary: String,
-        details: Vec<String>,
-    },
     Info(String),
     Error(String),
 }
@@ -2055,16 +2051,6 @@ impl App {
             Evt::ToolStart(tool) => self.start_tool(tool),
             Evt::ToolUpdate(update) => self.update_tool(&update),
             Evt::ToolEnd(end) => self.end_tool(&end),
-            Evt::CompactEnd {
-                summary: Some(text),
-            } => {
-                let mut lines = text.lines();
-                let summary = lines.next().unwrap_or("Context edited").trim().to_string();
-                let details = lines.map(ToString::to_string).collect();
-                if !summary.is_empty() {
-                    self.push_entry(EntryKind::ContextEdit { summary, details });
-                }
-            }
             Evt::Info(notice) => {
                 if self.session_name.is_some() {
                     self.push_entry(EntryKind::Info(notice.to_string()));
@@ -4223,36 +4209,6 @@ mod tests {
             expected_height.saturating_sub(usize::from(app.conversation_area.height))
         );
         assert_eq!(app.scroll, app.max_scroll);
-        Ok(())
-    }
-
-    #[test]
-    fn context_edit_entry_renders_inline_and_expands_with_ctrl_o() -> Result<()> {
-        let backend = TestBackend::new(90, 12);
-        let mut terminal = Terminal::new(backend)?;
-        let mut app = test_app();
-        app.on_event(Evt::CompactEnd {
-            summary: Some(
-                "Context compacted: 10 -> 2 msgs (12.0 KB -> 1.2 KB, -90%)\nProtected recent context: 2 messages kept\n[user] Keep only the final plan"
-                    .into(),
-            ),
-        });
-
-        terminal.draw(|frame| ui::draw(frame, &mut app))?;
-        let collapsed = buffer_text(terminal.backend().buffer());
-        assert!(collapsed.contains(
-            "◇ Context compacted: 10 -> 2 msgs (12.0 KB -> 1.2 KB, -90%) (ctrl+o expand)"
-        ));
-        assert!(!collapsed.contains("Keep only the final plan"));
-
-        app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
-        terminal.draw(|frame| ui::draw(frame, &mut app))?;
-        let expanded = buffer_text(terminal.backend().buffer());
-        assert!(expanded.contains(
-            "◇ Context compacted: 10 -> 2 msgs (12.0 KB -> 1.2 KB, -90%) (ctrl+o collapse)"
-        ));
-        assert!(expanded.contains("Protected recent context: 2 messages kept"));
-        assert!(expanded.contains("[user] Keep only the final plan"));
         Ok(())
     }
 

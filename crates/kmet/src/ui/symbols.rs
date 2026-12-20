@@ -1,4 +1,4 @@
-//! Terminal symbols with a compact ASCII fallback.
+//! Terminal symbols with a plain ASCII fallback.
 
 use crate::settings::Settings;
 

@@ -250,11 +250,6 @@ fn entry_fingerprint(entry: &Entry) -> u64 {
             tool.duration.hash(&mut hasher);
             tool.expanded.hash(&mut hasher);
         }
-        EntryKind::ContextEdit { summary, details } => {
-            5u8.hash(&mut hasher);
-            summary.hash(&mut hasher);
-            details.hash(&mut hasher);
-        }
         EntryKind::Info(text) => {
             6u8.hash(&mut hasher);
             text.hash(&mut hasher);

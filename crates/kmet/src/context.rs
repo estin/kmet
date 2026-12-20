@@ -321,12 +321,12 @@ fn build_system_prompt(
 fn transcript_contract(transcript_path: &Path, recent_messages: usize) -> String {
     if recent_messages == 0 {
         format!(
-            "Your editable conversation is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. You can shorten, remove, or reorder past messages. Keep tool calls with their results. After Bash finishes, I reload the file and append this step before the next model call.",
+            "Your editable conversation is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. You are responsible for keeping the conversation within the model context window. After each model response I add a [harness] note with context usage and the model limit. When usage gets close to the limit, use Bash to replace the file with a shorter valid JSON array before the next request: summarize older work and keep tool calls paired with their results. After Bash finishes, I reload the file and append this step before the next model call.",
             transcript_path.display()
         )
     } else {
         format!(
-            "Your editable conversation history is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. The latest {recent_messages} messages and their tool results stay in recent context outside the file so they are never lost during edits. You can shorten, remove, or reorder older messages in the file while keeping tool calls paired with their results. After Bash finishes, I reload the editable file and append recent context and this step before the next model call.",
+            "Your editable conversation history is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. The latest {recent_messages} messages and their tool results stay in recent context outside the file so they are never lost during edits. You are responsible for keeping the conversation within the model context window. After each model response I add a [harness] note with context usage and the model limit. When usage gets close to the limit, use Bash to replace the file with a shorter valid JSON array before the next request: summarize older work, keep the latest needed messages, and keep tool calls paired with their results. After Bash finishes, I reload the editable file and append recent context and this step before the next model call.",
             transcript_path.display()
         )
     }

@@ -18,7 +18,7 @@ prompt and the Bash tool definition stay outside the transcript.
 
 Kmet was developed to test a minimal coding agent built around two ideas:
 
-- **[FreeHand](https://github.com/microsoft/FreeHand) harness logic**: Most coding agents hide context management inside the harness (the host program that runs the agent loop) and expose many specialized tools. Kmet gives the model one tool, Bash, and exposes the older conversation history as a JSON file (`$FREEHAND_TRANSCRIPT`). The model controls its own context by editing, shortening, or compacting that file directly through Bash, while the harness protects the stable prefix and recent messages
+- **[FreeHand](https://github.com/microsoft/FreeHand) harness logic**: Most coding agents hide context management inside the harness (the host program that runs the agent loop) and expose many specialized tools. Kmet gives the model one tool, Bash, and exposes the older conversation history as a JSON file (`$FREEHAND_TRANSCRIPT`). The model controls its own context by editing or shortening that file directly through Bash, while the harness protects the stable prefix and recent messages
 - **[Ante](https://github.com/AntigmaLabs/ante) as inspiration**: Kmet is inspired by Ante's minimal terminal experience and agent architecture, and reuses its core building blocks (`ante-llm`, `ante-exec`, and `ante-protocol-shape`) to keep the codebase small and focused
 
 ## Non-interactive mode
@@ -115,10 +115,10 @@ and `retry`.
 `context_limit` sets the fallback model context window used for the status
 line percentage, defaulting to `200000`. At startup Kmet also asks the current
 provider's `list_models` endpoint for the model's context limit when available.
-Before each request Kmet estimates the input tokens, clamps `max_tokens` to the
-remaining window, and automatically compacts the oldest editable history when
-needed. If the stable prefix and protected recent messages still do not fit,
-Kmet stops before sending the request and shows the estimated size.
+Before each request Kmet estimates the input tokens and clamps `max_tokens`
+to the remaining window. If the request still does not fit, Kmet stops before
+sending and reports the estimated size. The model is responsible for shortening
+`$FREEHAND_TRANSCRIPT` itself.
 `prompt_symbol` sets the prompt shown before input and user messages, defaulting
 to `❯`. It uses the active theme accent color.
 
@@ -215,7 +215,7 @@ A later root replaces an earlier skill with the same name. A relative path in
 `paths` resolves from the current directory, and a leading `~/` expands to
 `$HOME`. Set `enabled = false` to disable skill discovery.
 
-When skills are loaded, the stable prefix gets a compact index with each
+When skills are loaded, the stable prefix gets a short index with each
 skill name, one-line description, and absolute `SKILL.md` path. The model can
 read a path with Bash when it needs the full instructions. The skill body
 does not go into the system prompt or stable prefix. It enters the transcript

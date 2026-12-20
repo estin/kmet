@@ -23,8 +23,8 @@ use ante_llm::{
     openai_compatible::OpenAiCompatible,
     streaming,
     types::{
-        ChatRequest, ChatResponse, Content, ContentPart, Message, Role, StreamEvent, ToolResult,
-        ToolUse, Usage,
+        ChatRequest, ChatResponse, Content, ContentPart, Message, StreamEvent, ToolResult, ToolUse,
+        Usage,
     },
 };
 use ante_protocol_shape::{
@@ -783,11 +783,6 @@ fn context_window(limit_tokens: Option<u32>, used_tokens: u32) -> Option<Context
 
 const MIN_OUTPUT_TOKENS: u64 = 1024;
 
-struct FittedRequest {
-    request: ChatRequest,
-    compaction: Option<(Vec<Message>, String)>,
-}
-
 fn estimate_text_tokens(text: &str) -> u64 {
     let mut ascii = 0u64;
     let mut other = 0u64;
@@ -837,78 +832,27 @@ fn fit_request_to_context(
     messages: &[Message],
     recent_messages: usize,
     context_limit: Option<u32>,
-) -> Result<FittedRequest> {
+) -> Result<ChatRequest> {
     let (editable, recent) = split_editable_and_recent(messages, recent_messages);
     let mut request = assemble_request(prefix, model, editable, recent);
     let Some(limit) = context_limit.filter(|limit| *limit > 0) else {
-        return Ok(FittedRequest {
-            request,
-            compaction: None,
-        });
+        return Ok(request);
     };
     let limit_tokens = u64::from(limit);
     let desired_output = request
         .max_tokens
         .map_or(u64::from(ante_llm::DEFAULT_MAX_TOKENS), u64::from);
     let minimum_output = desired_output.clamp(1, MIN_OUTPUT_TOKENS);
-    let mut input_tokens = estimate_request_tokens(&request);
-    let mut compaction = None;
-
-    if input_tokens.saturating_add(minimum_output) > limit_tokens {
-        let fixed_request = assemble_request(prefix, model, &[], recent);
-        let fixed_tokens = estimate_request_tokens(&fixed_request);
-        let editable_budget = limit_tokens
-            .saturating_sub(minimum_output)
-            .saturating_sub(fixed_tokens);
-        let counts: Vec<u64> = editable.iter().map(estimate_message_tokens).collect();
-        let mut suffix = vec![0u64; editable.len() + 1];
-        for index in (0..editable.len()).rev() {
-            suffix[index] = suffix[index + 1].saturating_add(counts[index]);
-        }
-        let max_start = if recent.is_empty() {
-            editable.len().saturating_sub(1)
-        } else {
-            editable.len()
-        };
-        let mut chosen = None;
-        for start in 0..=max_start {
-            if suffix[start] <= editable_budget && validate_messages(&editable[start..]).is_ok() {
-                chosen = Some(start);
-                break;
-            }
-        }
-        if let Some(start) = chosen
-            && start > 0
-        {
-            let kept_editable = editable[start..].to_vec();
-            let mut new_messages = kept_editable.clone();
-            new_messages.extend_from_slice(recent);
-            validate_messages(&new_messages)?;
-            let new_request = assemble_request(prefix, model, &kept_editable, recent);
-            let new_input_tokens = estimate_request_tokens(&new_request);
-            let mut summary = format_context_edit_summary(editable, &kept_editable, recent.len());
-            let _ = write!(
-                summary,
-                "\nAutomatic context compaction: estimated input {new_input_tokens} + minimum output {minimum_output} <= {limit_tokens} token window"
-            );
-            input_tokens = new_input_tokens;
-            request = new_request;
-            compaction = Some((new_messages, summary));
-        }
-    }
-
+    let input_tokens = estimate_request_tokens(&request);
     if input_tokens.saturating_add(minimum_output) > limit_tokens {
         bail!(
-            "Context window exceeded before model request: estimated input ~{input_tokens} tokens plus minimum output {minimum_output} tokens exceeds the {limit_tokens}-token model limit. Reduce the messages, recent context, or stable prefix before retrying."
+            "Context window exceeded before model request: estimated input ~{input_tokens} tokens plus minimum output {minimum_output} tokens exceeds the {limit_tokens}-token model limit. Shorten $FREEHAND_TRANSCRIPT or reduce the stable prefix before retrying."
         );
     }
     let available_output = limit_tokens.saturating_sub(input_tokens);
     let clamped_output = desired_output.min(available_output).max(1);
     request.max_tokens = Some(u32::try_from(clamped_output).unwrap_or(u32::MAX));
-    Ok(FittedRequest {
-        request,
-        compaction,
-    })
+    Ok(request)
 }
 
 struct Meter {
@@ -1170,38 +1114,13 @@ async fn run_turn(
         transcript.save(&messages)?;
     }
     for step in 1..=settings.max_steps {
-        let FittedRequest {
-            request,
-            compaction,
-        } = fit_request_to_context(
+        let request = fit_request_to_context(
             prefix,
             &info.model,
             &messages,
             settings.context.recent_messages,
             context_limit,
         )?;
-        if let Some((new_messages, summary)) = compaction {
-            let original = messages.clone();
-            transcript.save(&new_messages)?;
-            if let Some(store) = store
-                && let Err(error) = store.record_replace(
-                    &info.session_id,
-                    &new_messages,
-                    ReplaceReason::AutoCompaction,
-                )
-            {
-                let _ = transcript.save(&original);
-                return Err(error);
-            }
-            messages = new_messages;
-            emit(
-                events,
-                id,
-                Evt::CompactEnd {
-                    summary: Some(summary),
-                },
-            );
-        }
         let (editable, recent) =
             split_editable_and_recent(&messages, settings.context.recent_messages);
         let response =
@@ -1267,14 +1186,6 @@ fn apply_edited_transcript(
 ) -> Option<Vec<Message>> {
     match transcript.load_editable() {
         Ok(mut edited) if !messages_equal(&edited, prior_editable) => {
-            let summary = format_context_edit_summary(prior_editable, &edited, prior_recent.len());
-            emit(
-                events,
-                id,
-                Evt::CompactEnd {
-                    summary: Some(summary),
-                },
-            );
             edited.extend(prior_recent.iter().cloned());
             Some(edited)
         }
@@ -1293,117 +1204,6 @@ fn apply_edited_transcript(
             }
             None
         }
-    }
-}
-
-const MAX_EDIT_PREVIEW_MESSAGES: usize = 8;
-const MAX_EDIT_PREVIEW_CHARS: usize = 120;
-
-fn format_context_edit_summary(
-    before: &[Message],
-    after: &[Message],
-    recent_count: usize,
-) -> String {
-    let before_bytes = transcript_json_len(before);
-    let after_bytes = transcript_json_len(after);
-    let verb = if after_bytes < before_bytes || after.len() < before.len() {
-        "Context compacted"
-    } else {
-        "Context edited"
-    };
-    let delta = format_size_delta(before_bytes, after_bytes);
-    let mut lines = vec![format!(
-        "{verb}: {} -> {} msgs ({} -> {}, {delta})",
-        before.len(),
-        after.len(),
-        format_bytes(before_bytes),
-        format_bytes(after_bytes),
-    )];
-
-    if recent_count > 0 {
-        let label = if recent_count == 1 {
-            "message"
-        } else {
-            "messages"
-        };
-        lines.push(format!(
-            "Protected recent context: {recent_count} {label} kept"
-        ));
-    }
-
-    if after.is_empty() {
-        lines.push("Editable history cleared".to_string());
-    } else {
-        for message in after.iter().take(MAX_EDIT_PREVIEW_MESSAGES) {
-            let role = match &message.role {
-                Role::User => "user",
-                Role::Model => "model",
-                Role::System => "system",
-                Role::Custom(name) => name.as_str(),
-            };
-            let preview = message_preview(message);
-            lines.push(format!("[{role}] {preview}"));
-        }
-        if after.len() > MAX_EDIT_PREVIEW_MESSAGES {
-            let remaining = after.len() - MAX_EDIT_PREVIEW_MESSAGES;
-            lines.push(format!("... and {remaining} more messages"));
-        }
-    }
-
-    lines.join("\n")
-}
-
-fn transcript_json_len(messages: &[Message]) -> usize {
-    serde_json::to_vec(messages).map_or(0, |bytes| bytes.len())
-}
-
-fn format_bytes(bytes: usize) -> String {
-    const KB: usize = 1024;
-    const MB: usize = 1024 * 1024;
-    if bytes < KB {
-        format!("{bytes} B")
-    } else if bytes < MB {
-        let tenths = (bytes.saturating_mul(10) + KB / 2) / KB;
-        format!("{}.{} KB", tenths / 10, tenths % 10)
-    } else {
-        let tenths = (bytes.saturating_mul(10) + MB / 2) / MB;
-        format!("{}.{} MB", tenths / 10, tenths % 10)
-    }
-}
-
-fn format_size_delta(before: usize, after: usize) -> String {
-    if before == 0 {
-        return if after == 0 {
-            "0%".to_string()
-        } else {
-            "+100%".to_string()
-        };
-    }
-    let diff = after.abs_diff(before);
-    let pct = (diff.saturating_mul(100) + before / 2) / before;
-    match after.cmp(&before) {
-        std::cmp::Ordering::Less => format!("-{pct}%"),
-        std::cmp::Ordering::Greater => format!("+{pct}%"),
-        std::cmp::Ordering::Equal => "0%".to_string(),
-    }
-}
-
-fn message_preview(message: &Message) -> String {
-    let collapsed = message
-        .content
-        .as_text()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if collapsed.is_empty() {
-        return "(non-text message)".to_string();
-    }
-    let mut chars = collapsed.chars();
-    let preview: String = chars.by_ref().take(MAX_EDIT_PREVIEW_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{preview}...")
-    } else {
-        preview
     }
 }
 
@@ -1481,6 +1281,7 @@ async fn bash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ante_llm::types::Role;
 
     fn empty_pending() -> Arc<Mutex<VecDeque<(Id, String)>>> {
         Arc::new(Mutex::new(VecDeque::new()))
@@ -1619,32 +1420,6 @@ mod tests {
     async fn simulate(command: String) -> Result<ChatRequest> {
         let (request, _) = simulate_with_events(command).await?;
         Ok(request)
-    }
-
-    #[tokio::test]
-    async fn model_edit_emits_compact_end_only_when_transcript_changes() -> Result<()> {
-        let replacement = Message::user_text("short".into());
-        let json = serde_json::to_string(&[&replacement])?;
-        let (_, emitted) =
-            simulate_with_events(format!("printf '%s' '{json}' > \"$FREEHAND_TRANSCRIPT\""))
-                .await?;
-        let summary = emitted.iter().find_map(|msg| match &msg.event {
-            Evt::CompactEnd { summary } => summary.as_deref(),
-            _ => None,
-        });
-        let Some(summary) = summary else {
-            bail!("expected CompactEnd event after transcript edit");
-        };
-        assert!(summary.starts_with("Context compacted: 3 -> 1 msgs"));
-        assert!(summary.contains("[user] short"));
-
-        let (_, untouched) = simulate_with_events("true".into()).await?;
-        assert!(
-            !untouched
-                .iter()
-                .any(|msg| matches!(msg.event, Evt::CompactEnd { .. }))
-        );
-        Ok(())
     }
 
     #[tokio::test]
@@ -1943,44 +1718,16 @@ mod tests {
         let (_, prefix) = test_agent_settings(&transcript, 0)?;
         let model = test_model(2000, 1900);
         let messages = vec![Message::user_text("hello".into())];
-        let fitted = fit_request_to_context(&prefix, &model, &messages, 0, Some(2000))?;
-        assert!(fitted.compaction.is_none());
-        let input = estimate_request_tokens(&fitted.request);
-        let output = u64::from(fitted.request.max_tokens.context("max_tokens set")?);
+        let request = fit_request_to_context(&prefix, &model, &messages, 0, Some(2000))?;
+        let input = estimate_request_tokens(&request);
+        let output = u64::from(request.max_tokens.context("max_tokens set")?);
         assert!(input.saturating_add(output) <= 2000);
         assert!(output < 1900);
         Ok(())
     }
 
     #[test]
-    fn context_guard_compacts_old_editable_history() -> Result<()> {
-        let transcript = Transcript::new(1024 * 1024, 0)?;
-        let (_, prefix) = test_agent_settings(&transcript, 0)?;
-        let model = test_model(1200, 256);
-        let messages = vec![
-            Message::user_text("x".repeat(6000)),
-            Message::model("recent".into()),
-            Message::user_text("current task".into()),
-        ];
-        let fitted = fit_request_to_context(&prefix, &model, &messages, 2, Some(1200))?;
-        let (new_messages, summary) = fitted.compaction.context("expected compaction")?;
-        assert!(summary.starts_with("Context compacted:"));
-        assert!(summary.contains("Automatic context compaction"));
-        assert_eq!(new_messages.len(), 2);
-        assert!(
-            new_messages
-                .iter()
-                .all(|message| !message.content.as_text().contains("xxxx"))
-        );
-        validate_messages(&new_messages)?;
-        let input = estimate_request_tokens(&fitted.request);
-        let output = u64::from(fitted.request.max_tokens.context("max_tokens set")?);
-        assert!(input.saturating_add(output) <= 1200);
-        Ok(())
-    }
-
-    #[test]
-    fn context_guard_rejects_when_protected_recent_context_exceeds_limit() -> Result<()> {
+    fn context_guard_rejects_oversized_context() -> Result<()> {
         let transcript = Transcript::new(1024 * 1024, 0)?;
         let (_, prefix) = test_agent_settings(&transcript, 0)?;
         let model = test_model(500, 256);
@@ -1989,7 +1736,7 @@ mod tests {
             Message::model("z".repeat(3000)),
         ];
         let Err(error) = fit_request_to_context(&prefix, &model, &messages, 2, Some(500)) else {
-            bail!("oversized protected context should fail");
+            bail!("oversized context should fail");
         };
         assert!(
             error
@@ -2000,7 +1747,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automatic_compaction_emits_event_and_persists_transcript() -> Result<()> {
+    async fn context_guard_rejects_oversized_history_without_rewriting_it() -> Result<()> {
         let client = FakeModel {
             command: "true".into(),
             requests: Mutex::default(),
@@ -2010,11 +1757,12 @@ mod tests {
             ..SessionInfo::default()
         };
         let transcript = Transcript::new(1024 * 1024, 2)?;
-        transcript.save(&[
+        let original = vec![
             Message::user_text("x".repeat(3000)),
             Message::model("recent".into()),
-        ])?;
-        let (events, mut rx) = mpsc::unbounded_channel();
+        ];
+        transcript.save(&original)?;
+        let (events, _rx) = mpsc::unbounded_channel();
         let (settings, prefix) = test_agent_settings(&transcript, 2)?;
         let context = TurnContext {
             client: &client,
@@ -2026,41 +1774,24 @@ mod tests {
             events: &events,
             store: None,
         };
-        run_turn(
+        let result = run_turn(
             &context,
             &mut Meter::default(),
             "task".into(),
             Id::op(),
             &empty_pending(),
         )
-        .await?;
-        drop(events);
-        let mut emitted = Vec::new();
-        while let Some(message) = rx.recv().await {
-            emitted.push(message);
-        }
-        assert!(emitted.iter().any(|message| matches!(
-            &message.event,
-            Evt::CompactEnd { summary: Some(summary) }
-                if summary.starts_with("Context compacted:")
-        )));
+        .await;
+        assert!(result.is_err());
         let saved = transcript.load()?;
-        assert!(
-            saved
-                .iter()
-                .all(|message| !message.content.as_text().contains("xxxx"))
-        );
+        assert_eq!(saved.len(), original.len() + 1);
+        assert!(messages_equal(&saved[..original.len()], &original));
+        assert_eq!(saved[original.len()].content.as_text(), "task");
         let requests = client
             .requests
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let first = requests.first().context("first request sent")?;
-        assert!(
-            first
-                .messages
-                .iter()
-                .all(|message| { !message.content.as_text().contains("xxxx") })
-        );
+        assert!(requests.is_empty());
         Ok(())
     }
 
@@ -2352,7 +2083,7 @@ mod tests {
 
     #[tokio::test]
     async fn recent_context_is_preserved_when_model_edits_editable_history() -> Result<()> {
-        let replacement = Message::user_text("compacted".into());
+        let replacement = Message::user_text("short summary".into());
         let json = serde_json::to_string(&[&replacement])?;
         let client = FakeModel {
             command: format!("printf '%s' '{json}' > \"$FREEHAND_TRANSCRIPT\""),
@@ -2400,7 +2131,7 @@ mod tests {
         // Second request keeps edited history + preserved recent context + latest tool call/result.
         let next = &requests[1];
         assert_eq!(next.messages.len(), 6);
-        assert_eq!(next.messages[0].content.as_text(), "compacted");
+        assert_eq!(next.messages[0].content.as_text(), "short summary");
         assert_eq!(next.messages[1].content.as_text(), "recent question");
         assert_eq!(next.messages[2].content.as_text(), "latest task");
         assert!(next.messages[3].content.tool_uses().next().is_some());

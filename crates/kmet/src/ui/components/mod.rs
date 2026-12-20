@@ -10,7 +10,6 @@ pub(crate) mod action_line;
 pub(crate) mod browser;
 pub(crate) mod composer;
 pub(crate) mod confirm;
-pub(crate) mod context_edit;
 pub(crate) mod markdown;
 pub(crate) mod message;
 pub(crate) mod picker;
@@ -51,9 +50,6 @@ pub(crate) fn entry_paragraph(
         }
         EntryKind::Tool(tool) => {
             tool_execution::text(tool, tool.is_expanded(expanded), is_last, styles, symbols)
-        }
-        EntryKind::ContextEdit { summary, details } => {
-            context_edit::text(summary, details, expanded, styles, symbols)
         }
         EntryKind::Info(text) => message::info_text(text, styles),
         EntryKind::Error(text) => message::error_text(text, styles),

@@ -15,7 +15,7 @@ pub(crate) enum WidgetTarget {
 /// Where an interactive widget renders on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WidgetPlacement {
-    /// Compact overlay rendered between the main section and the composer.
+    /// Small overlay rendered between the main section and the composer.
     Inline,
     /// Full-pane menu occupying the entire main section.
     MainSection,

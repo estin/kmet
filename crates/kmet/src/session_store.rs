@@ -71,7 +71,6 @@ pub enum ReplaceReason {
     ModelEdit,
     UserEdit,
     Resume,
-    AutoCompaction,
 }
 
 /// One line in a JSONL session file.
@@ -98,7 +97,7 @@ pub enum SessionRecord {
     },
 }
 
-/// Compact session information returned by listing and search.
+/// Session summary returned by listing and search.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: Id,
@@ -265,22 +264,22 @@ impl SessionStore {
             matches!(record, SessionRecord::Error { .. }).then(|| record.clone())
         });
         let now = Utc::now();
-        let mut compacted = vec![SessionRecord::Meta(meta)];
+        let mut rewritten = vec![SessionRecord::Meta(meta)];
         if let Some(title) = title {
-            compacted.push(SessionRecord::Title {
+            rewritten.push(SessionRecord::Title {
                 timestamp: now,
                 title,
             });
         }
-        compacted.push(SessionRecord::Replace {
+        rewritten.push(SessionRecord::Replace {
             timestamp: now,
             reason,
             messages: messages.to_vec(),
         });
         if let Some(error) = last_error {
-            compacted.push(error);
+            rewritten.push(error);
         }
-        write_records_atomic(&path, &compacted)
+        write_records_atomic(&path, &rewritten)
     }
 
     /// Append a title update record.
@@ -1368,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn record_replace_compacts_file_and_preserves_metadata() -> Result<()> {
+    fn record_replace_rewrites_file_and_preserves_metadata() -> Result<()> {
         let temp = TempDir::new()?;
         let store = store(temp.path(), None)?;
         let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
