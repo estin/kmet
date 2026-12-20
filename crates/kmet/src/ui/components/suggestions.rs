@@ -33,7 +33,7 @@ pub(crate) fn draw(
         .borders(Borders::TOP)
         .padding(Padding::horizontal(HORIZONTAL_INSET))
         .border_style(styles.border())
-        .style(styles.background());
+        .style(styles.surface());
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 || inner.width == 0 {
@@ -69,7 +69,7 @@ fn header_line(count: usize, width: usize, styles: Styles) -> Line<'static> {
     let hint = "↑↓ move · Tab complete · Esc hide";
     let mut spans = vec![Span::styled(
         truncate_to_width(&title, width),
-        styles.prompt_prefix(),
+        styles.status_text(),
     )];
     let title_width = spans[0].content.width();
     let hint_width = hint.width();
@@ -95,13 +95,13 @@ fn item_line(
     let mut used = marker.width() + padded_name.width();
     let mut spans = if selected {
         vec![
-            Span::styled(marker, styles.picker_selected()),
-            Span::styled(padded_name, styles.picker_selected()),
+            Span::styled(marker, styles.suggestion_selected()),
+            Span::styled(padded_name, styles.suggestion_selected()),
         ]
     } else {
         vec![
             Span::styled(marker, styles.muted()),
-            Span::styled(padded_name, styles.accent()),
+            Span::styled(padded_name, styles.status_text()),
         ]
     };
 
@@ -111,7 +111,7 @@ fn item_line(
         let args_text = truncate_to_width(args_hint, remaining.min(28));
         used += args_text.width() + 2;
         let args_style = if selected {
-            styles.picker_selected()
+            styles.suggestion_selected()
         } else {
             styles.muted()
         };
@@ -123,7 +123,7 @@ fn item_line(
         let desc = truncate_to_width(choice.description(), width - used);
         used += desc.width();
         let desc_style = if selected {
-            styles.picker_selected()
+            styles.suggestion_selected()
         } else {
             styles.status_text()
         };
@@ -133,7 +133,7 @@ fn item_line(
     if selected && used < width {
         spans.push(Span::styled(
             " ".repeat(width - used),
-            styles.picker_selected(),
+            styles.suggestion_selected(),
         ));
     }
 

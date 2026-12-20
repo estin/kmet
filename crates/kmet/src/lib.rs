@@ -1448,7 +1448,8 @@ impl App {
                 }
                 Action::None
             }
-            WidgetUpdate::Sessions(Ok(sessions)) => {
+            WidgetUpdate::Sessions(Ok(mut sessions)) => {
+                sort_session_summaries(&mut sessions);
                 let active_session = self.active_session;
                 let items = sessions
                     .iter()
@@ -1694,11 +1695,14 @@ impl App {
     }
 
     fn command_resume(&mut self, rest: &str) -> Action {
+        if rest.trim().is_empty() {
+            return self.command_sessions("");
+        }
         let Some(store) = &self.store else {
             self.push_entry(EntryKind::Error("Session store is disabled.".into()));
             return Action::None;
         };
-        let id = match rest.parse::<Id>() {
+        let id = match rest.trim().parse::<Id>() {
             Ok(id) => id,
             Err(error) => {
                 self.push_entry(EntryKind::Error(format!("Invalid session id: {error}")));
@@ -2872,6 +2876,12 @@ fn session_search_browser_items(
             grouped.push((&hit.summary, format!("{role}: {}", hit.snippet), 1));
         }
     }
+    grouped.sort_by(|(left, _, _), (right, _, _)| {
+        right
+            .last_turn_at
+            .cmp(&left.last_turn_at)
+            .then_with(|| right.created_at.cmp(&left.created_at))
+    });
     grouped
         .into_iter()
         .map(|(summary, first_match, count)| {
@@ -2883,6 +2893,15 @@ fn session_search_browser_items(
             session_browser_item(summary, active_session, Some(subtitle))
         })
         .collect()
+}
+
+fn sort_session_summaries(sessions: &mut [SessionSummary]) {
+    sessions.sort_by(|left, right| {
+        right
+            .last_turn_at
+            .cmp(&left.last_turn_at)
+            .then_with(|| right.created_at.cmp(&left.created_at))
+    });
 }
 
 fn model_detail(model: &ModelSpec, price: Option<&str>) -> Option<String> {
@@ -5400,6 +5419,97 @@ mod tests {
     }
 
     #[test]
+    fn session_browser_orders_by_last_turn_and_resume_opens_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(dir.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1_048_576,
+        })?);
+        let mut app = test_app().with_store(Some(Arc::clone(&store)));
+        app.input = "/session".into();
+        app.cursor = app.input.len();
+        let action = app.submit_input();
+        assert!(matches!(action, Action::LoadWidget(WidgetLoad::Sessions)));
+        let older_turn = session_store::SessionSummary {
+            id: Id::new("session-old-turn"),
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-12-18T10:00:00Z")?
+                .with_timezone(&Utc),
+            last_turn_at: chrono::DateTime::parse_from_rfc3339("2026-12-17T09:00:00Z")?
+                .with_timezone(&Utc),
+            title: Some("Older turn".into()),
+            cwd: PathBuf::from("/tmp/project"),
+            git_branch: None,
+            provider: "openai".into(),
+            model: "gpt-4.1".into(),
+            path: PathBuf::from("/tmp/old.jsonl"),
+        };
+        let newer_turn = session_store::SessionSummary {
+            id: Id::new("session-new-turn"),
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:00Z")?
+                .with_timezone(&Utc),
+            last_turn_at: chrono::DateTime::parse_from_rfc3339("2026-12-19T09:00:00Z")?
+                .with_timezone(&Utc),
+            title: Some("Newer turn".into()),
+            cwd: PathBuf::from("/tmp/project"),
+            git_branch: None,
+            provider: "openai".into(),
+            model: "gpt-4.1".into(),
+            path: PathBuf::from("/tmp/new.jsonl"),
+        };
+        assert!(matches!(
+            app.apply_widget_update(
+                WidgetUpdate::Sessions(Ok(vec![older_turn, newer_turn])),
+                None,
+            ),
+            Action::None
+        ));
+        let Some(InteractiveWidget::Browser(browser)) = app.widget.as_ref() else {
+            bail!("expected session browser");
+        };
+        let titles: Vec<&str> = browser
+            .items
+            .iter()
+            .filter_map(|item| item.cells.first().map(String::as_str))
+            .collect();
+        assert_eq!(titles, vec!["Newer turn", "Older turn"]);
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.input = "/resume".into();
+        app.cursor = app.input.len();
+        let action = app.submit_input();
+        assert!(matches!(action, Action::LoadWidget(WidgetLoad::Sessions)));
+        assert!(matches!(
+            app.widget.as_ref(),
+            Some(InteractiveWidget::Browser(browser)) if browser.target == WidgetTarget::Session
+        ));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        let target_id = Id::ses();
+        store.create_session(session_store::SessionMeta {
+            id: target_id,
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-12-19T10:00:00Z")?
+                .with_timezone(&Utc),
+            cwd: PathBuf::from("/tmp/project"),
+            git_branch: None,
+            provider: "openai".into(),
+            model: "gpt-4.1".into(),
+            effort: None,
+            title: Some("Resume target".into()),
+        })?;
+        store.append_messages(&target_id, &[Message::user_text("hello".into())])?;
+        app.input = format!("/resume {target_id}");
+        app.cursor = app.input.len();
+        let action = app.submit_input();
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(*op, Op::ResumeSession { session_id, .. } if session_id == target_id)
+        ));
+        assert_eq!(app.active_session, Some(target_id));
+        Ok(())
+    }
+
+    #[test]
     fn slash_autosuggest_completes_navigates_and_dismisses_on_esc() {
         let settings = Settings::default();
         let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
@@ -5412,11 +5522,11 @@ mod tests {
 
         // Down selects /resume; Tab completes with trailing space for argument.
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.inline_slash_hint().as_deref(), Some("sume <id>"));
+        assert_eq!(app.inline_slash_hint().as_deref(), Some("sume [id]"));
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.input, "/resume ");
         assert_eq!(app.cursor, app.input.len());
-        assert_eq!(app.inline_slash_hint().as_deref(), Some("<id>"));
+        assert_eq!(app.inline_slash_hint().as_deref(), Some("[id]"));
 
         // First Esc hides suggestions without clearing the draft; second Esc clears the draft.
         app.set_input("/mo".into());
@@ -5468,6 +5578,22 @@ mod tests {
         assert!(rendered.contains("/rename"));
         assert!(rendered.contains("<name>"));
         assert!(rendered.contains("Rename the current session"));
+        let palette = app.theme().palette;
+        for y in 0..buffer.area.height {
+            let row: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            if row.contains("Commands (") || row.contains("/rename") {
+                for x in 0..buffer.area.width {
+                    let cell = &buffer[(x, y)];
+                    if cell.symbol().trim().is_empty() {
+                        continue;
+                    }
+                    assert_ne!(cell.fg, palette.accent, "row {y} col {x}");
+                    assert_ne!(cell.fg, palette.text, "row {y} col {x}");
+                }
+            }
+        }
         Ok(())
     }
 

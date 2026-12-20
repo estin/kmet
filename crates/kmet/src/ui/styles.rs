@@ -20,6 +20,10 @@ impl Styles {
             .fg(self.palette.text)
     }
 
+    pub(crate) fn surface(self) -> Style {
+        Style::new().bg(self.palette.background)
+    }
+
     pub(crate) fn primary(self) -> Style {
         Style::new().fg(self.palette.text)
     }
@@ -182,5 +186,11 @@ impl Styles {
             .fg(self.palette.accent)
             .bg(self.palette.prompt_background)
             .add_modifier(Modifier::BOLD)
+    }
+
+    pub(crate) fn suggestion_selected(self) -> Style {
+        Style::new()
+            .fg(self.palette.background)
+            .bg(self.palette.secondary)
     }
 }

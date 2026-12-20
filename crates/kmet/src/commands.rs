@@ -115,8 +115,8 @@ pub(crate) const COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "resume",
         aliases: &[],
-        args_hint: "<id>",
-        description: "Resume a saved session by id",
+        args_hint: "[id]",
+        description: "Browse sessions or resume one by id",
         takes_args: true,
     },
     SlashCommandSpec {
