@@ -2,6 +2,18 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.1.2 (2026-12-20)
+
+### Features
+
+- Guard model context window and fix CI path assertion
+- Cache conversation layout and render visible entries
+- Order sessions by last turn and refine resume suggestions
+- Add Alt+. and Alt+, effort level shortcuts
+- Add /info session details command
+- Remove harness compaction and transcript notice
+- Add MIT license
+
 ## v0.1.1 (2026-12-19)
 
 ### Features
