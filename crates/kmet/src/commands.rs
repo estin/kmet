@@ -120,6 +120,13 @@ pub(crate) const COMMANDS: &[SlashCommandSpec] = &[
         takes_args: true,
     },
     SlashCommandSpec {
+        name: "info",
+        aliases: &[],
+        args_hint: "",
+        description: "Show details about the session",
+        takes_args: false,
+    },
+    SlashCommandSpec {
         name: "search",
         aliases: &[],
         args_hint: "<query>",

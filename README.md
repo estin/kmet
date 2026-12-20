@@ -322,6 +322,7 @@ access and environment, not in a sandbox.
 - `/session` (or `/sessions`): open the session browser to filter, search content, switch sessions, or archive a session with `Ctrl+A`/`Delete` after confirmation
 - `/rename <name>`: rename the current session
 - `/resume [id]`: open the session browser without an id, or resume a saved session by id
+- `/info`: show current session id, model, effort, context usage, project, and branch
 - `/search <query>`: search session content
 - `/delete <id>`: delete a saved session
 - `/export <id> <md|json|jsonl> [path]`: export a session

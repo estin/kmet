@@ -1211,6 +1211,10 @@ impl App {
             "session" | "sessions" => self.command_sessions(rest),
             "rename" => self.command_rename(rest),
             "resume" => self.command_resume(rest),
+            "info" => {
+                self.command_info();
+                Action::None
+            }
             "search" => self.command_search(rest),
             "delete" => {
                 self.command_delete(rest);
@@ -1645,6 +1649,87 @@ impl App {
             Popup::new("Keybindings", "No active keybindings.", columns, rows).with_footer_hint(
                 "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/q close · * custom",
             ),
+        ));
+    }
+
+    fn command_info(&mut self) {
+        let mut rows = Vec::new();
+        let mut add = |field: &str, value: String| {
+            rows.push(PopupRow {
+                cells: vec![field.to_string(), value],
+                custom: false,
+            });
+        };
+        add(
+            "Session ID",
+            self.active_session
+                .map_or_else(|| "(not started)".to_string(), |id| id.to_string()),
+        );
+        add(
+            "Name",
+            self.session_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "(untitled)".to_string()),
+        );
+        add("Provider", self.provider_id.clone());
+        add("Model", self.model_id.clone());
+        add(
+            "Effort",
+            self.effort()
+                .map_or_else(|| "(default)".to_string(), |effort| effort.to_string()),
+        );
+        add(
+            "Context",
+            self.context.map_or_else(
+                || "unknown".to_string(),
+                |context| {
+                    format!(
+                        "{} / {} tokens ({}%)",
+                        context.used_tokens,
+                        context.limit_tokens,
+                        self.context_percent()
+                    )
+                },
+            ),
+        );
+        add(
+            "Last usage",
+            self.usage.map_or_else(
+                || "unknown".to_string(),
+                |usage| {
+                    format!(
+                        "input {} · output {} · cached {}",
+                        usage.input_tokens,
+                        usage.output_tokens,
+                        usage.cache_read_tokens.unwrap_or(0)
+                    )
+                },
+            ),
+        );
+        add("Project", self.project_name.clone());
+        add("Directory", self.project_path.display().to_string());
+        add("Branch", self.branch.clone());
+        add("Skills", self.skills.len().to_string());
+        add(
+            "Session store",
+            self.store.as_ref().map_or_else(
+                || "disabled".to_string(),
+                |store| store.root().display().to_string(),
+            ),
+        );
+        let columns = vec![
+            BrowserColumn::fixed("Field", 14),
+            BrowserColumn::fill("Value"),
+        ];
+        self.widget = Some(InteractiveWidget::Popup(
+            Popup::new(
+                "Session info",
+                "No session information available.",
+                columns,
+                rows,
+            )
+            .with_footer_hint("↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/q close"),
         ));
     }
 
@@ -5768,6 +5853,60 @@ mod tests {
     }
 
     #[test]
+    fn slash_info_opens_popup_with_current_session_details() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(dir.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1_048_576,
+        })?);
+        let mut app = test_app()
+            .with_store(Some(Arc::clone(&store)))
+            .with_skills(test_skill_catalog());
+        let session_id = Id::new("session-info-1");
+        app.active_session = Some(session_id);
+        app.session_name = Some("Auth refactor".into());
+        app.provider_id = "openai-compatible".into();
+        app.model_id = "gpt-4.1".into();
+        app.base_request.effort = Some(Effort::High);
+        app.context = Some(ContextWindow {
+            used_tokens: 50_000,
+            limit_tokens: 200_000,
+        });
+        app.usage = Some(Usage::new(1_000, 200));
+        app.project_name = "info-project".into();
+        app.project_path = PathBuf::from("/tmp/info-project");
+        app.branch = "main".into();
+
+        app.set_input("/info".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("Session info"));
+        assert!(rendered.contains("Read-only"));
+        assert!(rendered.contains(&session_id.to_string()));
+        assert!(rendered.contains("Auth refactor"));
+        assert!(rendered.contains("openai-compatible"));
+        assert!(rendered.contains("gpt-4.1"));
+        assert!(rendered.contains("high"));
+        assert!(rendered.contains("50000 / 200000 tokens (25%)"));
+        assert!(rendered.contains("input 1000"));
+        assert!(rendered.contains("output 200"));
+        assert!(rendered.contains("info-project"));
+        assert!(rendered.contains("/tmp/info-project"));
+        assert!(rendered.contains("main"));
+        assert!(rendered.contains(&store.root().display().to_string()));
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.widget.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn slash_help_opens_read_only_popup_with_commands_and_closes_on_esc() -> Result<()> {
         let settings = Settings::default();
         let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
@@ -5793,6 +5932,7 @@ mod tests {
         assert!(rendered.contains("Read-only"));
         assert!(rendered.contains("/model (/models)"));
         assert!(rendered.contains("/rename"));
+        assert!(rendered.contains("/info"));
         assert!(rendered.contains("Rename the current session"));
 
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
