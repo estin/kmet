@@ -7,11 +7,14 @@
 use std::{
     collections::HashSet,
     env,
+    ffi::OsStr,
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+use chrono::{DateTime, Utc};
 
 use ante_llm::types::{
     CacheTtl, ChatRequest, ContentPart, Message, ModelSpec, Role, ToolDefinition,
@@ -47,6 +50,7 @@ pub struct PrefixSummary {
     pub project_agents: Vec<PrefixSource>,
     pub skills: usize,
     pub tools: Vec<String>,
+    pub environment: Option<EnvironmentInfo>,
 }
 
 impl PrefixSummary {
@@ -81,8 +85,237 @@ impl PrefixSummary {
                 self.tools.join(", ")
             );
         }
+        if let Some(environment) = &self.environment {
+            environment.format_summary(&mut out);
+        }
         out
     }
+}
+
+/// Deterministic environment information captured for the stable prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentInfo {
+    pub os: String,
+    pub arch: String,
+    pub shell: Option<String>,
+    pub cwd: PathBuf,
+    pub git_root: Option<PathBuf>,
+    pub nix_available: bool,
+    pub in_nix_shell: bool,
+    pub flake_nix: Option<PathBuf>,
+    pub session_time: String,
+    pub transcript_path: PathBuf,
+    pub skills: usize,
+    pub tools: Vec<String>,
+}
+
+const CLI_TOOLS: &[&str] = &[
+    "rg", "fd", "ast-grep", "sg", "rtk", "jq", "jaq", "sd", "git", "just",
+];
+
+impl EnvironmentInfo {
+    fn system_block(&self) -> String {
+        let mut out = String::from("# Environment\n");
+        let _ = write!(out, "\n- OS: {}\n- Architecture: {}", self.os, self.arch);
+        let _ = write!(
+            out,
+            "\n- Shell: {}",
+            self.shell.as_deref().unwrap_or("none")
+        );
+        let _ = write!(out, "\n- Working directory: {}", self.cwd.display());
+        let _ = write!(
+            out,
+            "\n- Git root: {}",
+            self.git_root
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |path| path.display().to_string())
+        );
+        let _ = write!(
+            out,
+            "\n- Nix: {}",
+            if self.nix_available {
+                "available"
+            } else {
+                "not found"
+            }
+        );
+        let _ = write!(
+            out,
+            "\n- Nix shell: {}",
+            if self.in_nix_shell { "yes" } else { "no" }
+        );
+        let _ = write!(
+            out,
+            "\n- flake.nix: {}",
+            self.flake_nix
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |path| path.display().to_string())
+        );
+        let _ = write!(out, "\n- Session time: {}", self.session_time);
+        let _ = write!(
+            out,
+            "\n- Editable transcript: {} ($FREEHAND_TRANSCRIPT)",
+            self.transcript_path.display()
+        );
+        let _ = write!(out, "\n- Loaded skills: {}", self.skills);
+        if self.tools.is_empty() {
+            out.push_str("\n- Available CLI tools: none\n");
+        } else {
+            out.push_str("\n- Available CLI tools:");
+            for tool in &self.tools {
+                let hint = tool_hint(tool);
+                if let Some(hint) = hint {
+                    let _ = write!(out, "\n  - `{tool}`: {hint}");
+                } else {
+                    let _ = write!(out, "\n  - `{tool}`");
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn format_summary(&self, out: &mut String) {
+        let _ = write!(out, "\n  Environment:\n    OS: {} ({})", self.os, self.arch);
+        let _ = write!(
+            out,
+            "\n    Shell: {}",
+            self.shell.as_deref().unwrap_or("none")
+        );
+        let _ = write!(
+            out,
+            "\n    Git root: {}",
+            self.git_root
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |path| path.display().to_string())
+        );
+        let nix = match (self.nix_available, self.in_nix_shell) {
+            (true, true) => "available (in dev shell)",
+            (true, false) => "available",
+            (false, true) => "not found (in dev shell)",
+            (false, false) => "not found",
+        };
+        let _ = write!(out, "\n    Nix: {nix}");
+        let _ = write!(
+            out,
+            "\n    flake.nix: {}",
+            self.flake_nix
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |path| path.display().to_string())
+        );
+        let _ = write!(out, "\n    Session time: {}", self.session_time);
+        let _ = write!(
+            out,
+            "\n    Editable transcript: {}",
+            self.transcript_path.display()
+        );
+        let _ = write!(out, "\n    Loaded skills: {}", self.skills);
+        let tools = if self.tools.is_empty() {
+            "none".to_string()
+        } else {
+            self.tools.join(", ")
+        };
+        let _ = write!(out, "\n    CLI tools: {tools}");
+    }
+}
+
+fn tool_hint(name: &str) -> Option<&'static str> {
+    match name {
+        "rg" => Some("fast text search"),
+        "fd" => Some("fast file discovery"),
+        "ast-grep" | "sg" => Some("structural code search and edit"),
+        "rtk" => Some("trim long command output"),
+        "jq" | "jaq" => Some("JSON processing"),
+        "sd" => Some("simple text replacement"),
+        "git" => Some("version control"),
+        "just" => Some("task runner"),
+        _ => None,
+    }
+}
+
+struct EnvironmentGatherInputs<'a> {
+    cwd: &'a Path,
+    transcript_path: &'a Path,
+    skills: usize,
+    shell: Option<&'a str>,
+    path: Option<&'a OsStr>,
+    in_nix_shell: bool,
+    now: DateTime<Utc>,
+}
+
+fn gather_environment(inputs: &EnvironmentGatherInputs<'_>) -> EnvironmentInfo {
+    let git_root = git_root(inputs.cwd);
+    let flake_nix = if inputs.cwd.join("flake.nix").is_file() {
+        Some(inputs.cwd.join("flake.nix"))
+    } else {
+        git_root
+            .as_ref()
+            .map(|root| root.join("flake.nix"))
+            .filter(|path| path.is_file())
+    };
+    let tools = CLI_TOOLS
+        .iter()
+        .copied()
+        .filter(|name| find_on_path(name, inputs.path))
+        .map(ToOwned::to_owned)
+        .collect();
+    EnvironmentInfo {
+        os: env::consts::OS.to_string(),
+        arch: env::consts::ARCH.to_string(),
+        shell: inputs
+            .shell
+            .map(str::trim)
+            .filter(|shell| !shell.is_empty())
+            .map(ToOwned::to_owned),
+        cwd: inputs.cwd.to_path_buf(),
+        git_root,
+        nix_available: find_on_path("nix", inputs.path),
+        in_nix_shell: inputs.in_nix_shell,
+        flake_nix,
+        session_time: inputs.now.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+        transcript_path: inputs.transcript_path.to_path_buf(),
+        skills: inputs.skills,
+        tools,
+    }
+}
+
+fn find_on_path(name: &str, path: Option<&OsStr>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    env::split_paths(path).any(|dir| {
+        is_executable(&dir.join(name))
+            || (cfg!(windows) && is_executable(&dir.join(format!("{name}.exe"))))
+    })
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn git_root(cwd: &Path) -> Option<PathBuf> {
+    let mut current = Some(cwd);
+    while let Some(dir) = current {
+        if dir.join(".git").exists() {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
 }
 
 /// Immutable session prefix shared across every model call in a session.
@@ -168,6 +401,25 @@ impl StablePrefix {
             system_blocks.push(Arc::from(block));
         }
 
+        let environment = if inputs.context.environment.enabled {
+            let shell = env::var("SHELL").ok().filter(|value| !value.is_empty());
+            let path = env::var_os("PATH");
+            let in_nix_shell = env::var_os("IN_NIX_SHELL").is_some_and(|value| !value.is_empty());
+            let environment = gather_environment(&EnvironmentGatherInputs {
+                cwd: inputs.cwd,
+                transcript_path: inputs.transcript_path,
+                skills: inputs.skills.len(),
+                shell: shell.as_deref(),
+                path: path.as_deref(),
+                in_nix_shell,
+                now: Utc::now(),
+            });
+            system_blocks.push(Arc::from(environment.system_block()));
+            Some(environment)
+        } else {
+            None
+        };
+
         let summary = PrefixSummary {
             cwd: inputs.cwd.to_path_buf(),
             system_prompt: system_prompt_sources,
@@ -175,6 +427,7 @@ impl StablePrefix {
             project_agents,
             skills: inputs.skills.len(),
             tools: tools.iter().map(|tool| tool.name.clone()).collect(),
+            environment,
         };
 
         Ok(Self {
@@ -415,19 +668,17 @@ fn load_project_agents(
 }
 
 pub(crate) fn project_search_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let Some(root) = git_root(cwd) else {
+        return vec![cwd.to_path_buf()];
+    };
     let mut chain = Vec::new();
     let mut current = Some(cwd);
-    let mut found_git = false;
     while let Some(dir) = current {
         chain.push(dir.to_path_buf());
-        if dir.join(".git").exists() {
-            found_git = true;
+        if dir == root {
             break;
         }
         current = dir.parent();
-    }
-    if !found_git {
-        return vec![cwd.to_path_buf()];
     }
     chain.reverse();
     chain
@@ -641,6 +892,7 @@ mod tests {
     use ante_llm::types::{Content, Role, ToolResult, ToolUse};
     use tempfile::TempDir;
 
+    use crate::settings::EnvironmentSettings;
     use crate::skills::Skill;
 
     #[test]
@@ -693,7 +945,7 @@ mod tests {
         })?;
 
         assert_eq!(prefix.cache_ttl, Some(CacheTtl::Long));
-        assert_eq!(prefix.system_blocks.len(), 4);
+        assert_eq!(prefix.system_blocks.len(), 5);
         assert!(prefix.system_blocks[0].contains("Base system prompt"));
         assert!(prefix.system_blocks[0].contains("$FREEHAND_TRANSCRIPT"));
         assert!(prefix.system_blocks[1].contains("# Global AGENTS.md"));
@@ -701,6 +953,7 @@ mod tests {
         assert!(prefix.system_blocks[2].contains("# Project AGENTS.md"));
         assert!(prefix.system_blocks[2].contains("Root project rule"));
         assert!(prefix.system_blocks[3].contains("Subdir project rule"));
+        assert!(prefix.system_blocks[4].starts_with("# Environment"));
 
         let tool_names: Vec<&str> = prefix.tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(tool_names, vec!["Bash"]);
@@ -788,7 +1041,7 @@ mod tests {
             skills: &SkillCatalog::default(),
         })?;
 
-        assert_eq!(prefix.system_blocks.len(), 1);
+        assert_eq!(prefix.system_blocks.len(), 2);
         let text = prefix.system_blocks[0].as_ref();
         assert!(text.contains("From file"));
         assert!(text.contains("Appended inline"));
@@ -867,7 +1120,7 @@ mod tests {
             skills: &catalog,
         })?;
 
-        assert_eq!(prefix.system_blocks.len(), 2);
+        assert_eq!(prefix.system_blocks.len(), 3);
         let block = prefix.system_blocks[1].as_ref();
         assert!(block.starts_with("# Skills"));
         assert!(block.contains("- `alpha`: First skill (file: /skills/alpha/SKILL.md)"));
@@ -894,9 +1147,192 @@ mod tests {
             skills: &SkillCatalog::default(),
         })?;
 
-        assert_eq!(prefix.system_blocks.len(), 1);
+        assert_eq!(prefix.system_blocks.len(), 2);
         assert_eq!(prefix.summary.skills, 0);
         assert!(!prefix.summary.format_message().contains("Skills:"));
+        Ok(())
+    }
+
+    fn write_executable(path: &Path) -> Result<()> {
+        fs::write(path, "")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn environment_block_and_summary_are_included_by_default() -> Result<()> {
+        let dir = TempDir::new()?;
+        fs::create_dir(dir.path().join(".git"))?;
+        let context = ContextSettings::builder()
+            .global_agents(GlobalAgentsSettings::builder().enabled(false).build())
+            .project_agents(ProjectAgentsSettings::builder().enabled(false).build())
+            .build();
+        let transcript = dir.path().join("transcript.json");
+        let prefix = StablePrefix::build(&PrefixInputs {
+            cwd: dir.path(),
+            transcript_path: &transcript,
+            fallback_system_prompt: "Base",
+            context: &context,
+            skills: &SkillCatalog::default(),
+        })?;
+
+        let environment = prefix
+            .summary
+            .environment
+            .as_ref()
+            .context("environment info")?;
+        assert_eq!(environment.cwd, dir.path());
+        assert_eq!(environment.git_root.as_deref(), Some(dir.path()));
+        assert_eq!(environment.transcript_path, transcript);
+        let block = prefix.system_blocks.last().context("environment block")?;
+        assert!(block.starts_with("# Environment"));
+        assert!(block.contains(&format!("- OS: {}", env::consts::OS)));
+        assert!(block.contains(&format!("- Architecture: {}", env::consts::ARCH)));
+        assert!(block.contains(&format!("- Working directory: {}", dir.path().display())));
+        assert!(block.contains(&format!("- Git root: {}", dir.path().display())));
+        assert!(block.contains(&format!("- Editable transcript: {}", transcript.display())));
+        assert!(block.contains("$FREEHAND_TRANSCRIPT"));
+        assert!(block.contains("- Session time:"));
+        assert!(block.contains("- Loaded skills: 0"));
+        assert!(block.contains("- Available CLI tools:"));
+
+        let rendered = prefix.summary.format_message();
+        assert!(rendered.contains("Environment:"));
+        assert!(rendered.contains(&format!("OS: {} ({})", env::consts::OS, env::consts::ARCH)));
+        assert!(rendered.contains("Nix:"));
+        assert!(rendered.contains("flake.nix:"));
+        assert!(rendered.contains(&format!("Editable transcript: {}", transcript.display())));
+        assert!(rendered.contains("CLI tools:"));
+        Ok(())
+    }
+
+    #[test]
+    fn environment_can_be_disabled_in_settings_and_prefix() -> Result<()> {
+        let dir = TempDir::new()?;
+        let context = ContextSettings::builder()
+            .global_agents(GlobalAgentsSettings::builder().enabled(false).build())
+            .project_agents(ProjectAgentsSettings::builder().enabled(false).build())
+            .environment(EnvironmentSettings::builder().enabled(false).build())
+            .build();
+        let prefix = StablePrefix::build(&PrefixInputs {
+            cwd: dir.path(),
+            transcript_path: Path::new("/tmp/transcript.json"),
+            fallback_system_prompt: "Base",
+            context: &context,
+            skills: &SkillCatalog::default(),
+        })?;
+        assert_eq!(prefix.system_blocks.len(), 1);
+        assert!(prefix.summary.environment.is_none());
+        assert!(
+            !prefix
+                .system_blocks
+                .iter()
+                .any(|block| block.starts_with("# Environment"))
+        );
+        assert!(!prefix.summary.format_message().contains("Environment:"));
+        Ok(())
+    }
+
+    #[test]
+    fn environment_gather_detects_nix_flake_and_cli_tools_deterministically() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::write(root.join("flake.nix"), "")?;
+        let sub = root.join("sub");
+        fs::create_dir(&sub)?;
+        let bin = root.join("secret-bin-path");
+        fs::create_dir(&bin)?;
+        for tool in ["rg", "ast-grep", "rtk", "jq", "nix"] {
+            write_executable(&bin.join(tool))?;
+        }
+        fs::write(bin.join("fd"), "")?;
+        let path_env = env::join_paths(std::iter::once(&bin))?;
+        let now = DateTime::parse_from_rfc3339("2026-12-20T12:34:56Z")?.with_timezone(&Utc);
+        let transcript = sub.join("transcript.json");
+        let inputs = EnvironmentGatherInputs {
+            cwd: &sub,
+            transcript_path: &transcript,
+            skills: 3,
+            shell: Some("/bin/zsh"),
+            path: Some(path_env.as_os_str()),
+            in_nix_shell: true,
+            now,
+        };
+        let environment = gather_environment(&inputs);
+        assert_eq!(environment.os, env::consts::OS);
+        assert_eq!(environment.arch, env::consts::ARCH);
+        assert_eq!(environment.shell.as_deref(), Some("/bin/zsh"));
+        assert_eq!(environment.cwd, sub);
+        assert_eq!(environment.git_root.as_deref(), Some(root));
+        assert!(environment.nix_available);
+        assert!(environment.in_nix_shell);
+        assert_eq!(
+            environment.flake_nix.as_deref(),
+            Some(root.join("flake.nix").as_path())
+        );
+        assert_eq!(environment.session_time, "2026-12-20 12:34:56 UTC");
+        assert_eq!(environment.transcript_path, transcript);
+        assert_eq!(environment.skills, 3);
+        assert_eq!(environment.tools, vec!["rg", "ast-grep", "rtk", "jq"]);
+
+        let block = environment.system_block();
+        assert!(block.contains("`rg`: fast text search"));
+        assert!(block.contains("`ast-grep`: structural code search and edit"));
+        assert!(block.contains("`rtk`: trim long command output"));
+        assert!(block.contains("- Nix: available"));
+        assert!(block.contains("- Nix shell: yes"));
+        assert!(block.contains(&format!(
+            "- flake.nix: {}",
+            root.join("flake.nix").display()
+        )));
+        assert!(!block.contains(&bin.display().to_string()));
+        let mut summary = String::new();
+        environment.format_summary(&mut summary);
+        assert!(summary.contains("Nix: available (in dev shell)"));
+        assert!(summary.contains("CLI tools: rg, ast-grep, rtk, jq"));
+
+        let again = gather_environment(&inputs);
+        assert_eq!(environment, again);
+        assert_eq!(block, again.system_block());
+        Ok(())
+    }
+
+    #[test]
+    fn environment_gather_handles_absent_git_flake_and_tools() -> Result<()> {
+        let dir = TempDir::new()?;
+        let now = DateTime::parse_from_rfc3339("2026-12-20T12:34:56Z")?.with_timezone(&Utc);
+        let inputs = EnvironmentGatherInputs {
+            cwd: dir.path(),
+            transcript_path: Path::new("/tmp/transcript.json"),
+            skills: 0,
+            shell: None,
+            path: None,
+            in_nix_shell: false,
+            now,
+        };
+        let environment = gather_environment(&inputs);
+        assert!(environment.git_root.is_none());
+        assert!(environment.flake_nix.is_none());
+        assert!(!environment.nix_available);
+        assert_eq!(environment.tools.len(), 0);
+        let block = environment.system_block();
+        assert!(block.contains("- Git root: none"));
+        assert!(block.contains("- flake.nix: none"));
+        assert!(block.contains("- Nix: not found"));
+        assert!(block.contains("- Nix shell: no"));
+        assert!(block.contains("- Available CLI tools: none"));
+
+        fs::write(dir.path().join("flake.nix"), "")?;
+        let with_flake = gather_environment(&inputs);
+        assert_eq!(
+            with_flake.flake_nix.as_deref(),
+            Some(dir.path().join("flake.nix").as_path())
+        );
         Ok(())
     }
 

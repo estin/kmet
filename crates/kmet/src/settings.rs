@@ -122,6 +122,19 @@ pub struct ContextSettings {
     /// Tool definition options for the stable prefix.
     #[builder(default)]
     pub tools: ToolsSettings,
+    /// Environment details included in the stable prefix.
+    #[builder(default)]
+    pub environment: EnvironmentSettings,
+}
+
+/// Environment context gathering options.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentSettings {
+    /// Include gathered environment details in the stable prefix.
+    #[builder(default = true)]
+    pub enabled: bool,
 }
 
 /// System prompt population options.
@@ -366,6 +379,7 @@ mod tests {
         assert_eq!(defaults.context.project_agents.filenames, vec!["AGENTS.md"]);
         assert!(defaults.context.project_agents.walk_ancestors);
         assert!(defaults.context.tools.include_bash);
+        assert!(defaults.context.environment.enabled);
 
         let settings = Settings::from_toml(
             r#"
@@ -388,6 +402,9 @@ paths = ["~/.config/kmet/AGENTS.md"]
 enabled = true
 filenames = ["AGENTS.md", "CLAUDE.md"]
 walk_ancestors = false
+
+[context.environment]
+enabled = false
 
 [context.tools]
 include_bash = true
@@ -426,6 +443,7 @@ input_schema = '{"type":"object","properties":{"path":{"type":"string"}}}'
         );
         assert_eq!(settings.context.tools.definitions.len(), 1);
         assert_eq!(settings.context.tools.definitions[0].name, "Read");
+        assert!(!settings.context.environment.enabled);
         Ok(())
     }
 

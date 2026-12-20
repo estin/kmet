@@ -143,7 +143,7 @@ default; set `herdr = false` in the config or `KMET__HERDR=false` to disable it.
 
 Kmet splits each model request into three zones:
 
-1. Stable prefix: system prompt, global and project `AGENTS.md`, and tool definitions. Built lazily on the first prompt of a session and marked for prompt caching (`cache_ttl`).
+1. Stable prefix: system prompt, global and project `AGENTS.md`, skills, tool definitions, and optional deterministic environment data. Built lazily on the first prompt of a session and marked for prompt caching (`cache_ttl`).
 2. Editable context: older conversation history in `$FREEHAND_TRANSCRIPT`.
 3. Recent context: latest messages and tool results kept outside `$FREEHAND_TRANSCRIPT` so edits to older history cannot drop them.
 
@@ -176,6 +176,9 @@ enabled = true
 # paths = ["AGENTS.md"]
 filenames = ["AGENTS.md"]
 walk_ancestors = true
+
+[context.environment]
+enabled = true # add OS, arch, shell, git root, Nix, flake.nix, CLI tools, and session time to the prefix
 
 [context.tools]
 include_bash = true
