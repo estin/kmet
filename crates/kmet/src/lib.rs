@@ -349,6 +349,66 @@ impl App {
         }
     }
 
+    fn adjust_effort(&mut self, increase: bool) -> Action {
+        let levels = self
+            .available_models
+            .iter()
+            .find(|model| model.id == self.model_id)
+            .and_then(|model| model.supported_efforts.as_deref())
+            .map_or_else(
+                || Effort::ALL.to_vec(),
+                |levels| {
+                    let mut levels = levels.to_vec();
+                    levels.sort();
+                    levels.dedup();
+                    levels
+                },
+            );
+        if levels.is_empty() {
+            return Action::None;
+        }
+        let current = self
+            .base_request
+            .effort
+            .or_else(|| {
+                self.available_models
+                    .iter()
+                    .find(|model| model.id == self.model_id)
+                    .and_then(|model| model.effort)
+            })
+            .unwrap_or(Effort::Medium);
+        let index = levels
+            .iter()
+            .rposition(|level| *level <= current)
+            .unwrap_or(0);
+        let next_index = if increase {
+            (index + 1).min(levels.len() - 1)
+        } else {
+            index.saturating_sub(1)
+        };
+        let next = levels[next_index];
+        if self.base_request.effort == Some(next) {
+            return Action::None;
+        }
+        self.base_request.effort = Some(next);
+        let context_limit = self
+            .available_models
+            .iter()
+            .find(|model| model.id == self.model_id)
+            .and_then(|model| model.context_limit)
+            .or_else(|| self.context.map(|context| context.limit_tokens));
+        self.push_entry(EntryKind::Info(format!("Effort changed to {next}")));
+        Action::send(Op::UpdateSession(SessionUpdate {
+            model: Some(ModelSpec {
+                id: self.model_id.clone(),
+                context_limit,
+                effort: Some(next),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+
     pub(crate) fn context_percent(&self) -> u32 {
         self.context.map_or(0, |context| {
             context
@@ -1043,6 +1103,8 @@ impl App {
             KeyCommand::OpenEditor => return Action::OpenEditor,
             KeyCommand::ToggleOutput => self.toggle_all_output(),
             KeyCommand::NextTheme => self.next_theme(),
+            KeyCommand::IncreaseEffort => return self.adjust_effort(true),
+            KeyCommand::DecreaseEffort => return self.adjust_effort(false),
             KeyCommand::MoveLineStart => self.cursor = 0,
             KeyCommand::MoveLineEnd => self.cursor = self.input.len(),
             KeyCommand::MoveLeft => self.move_left(),
@@ -3620,6 +3682,114 @@ mod tests {
         assert!(!status.modifier.contains(ratatui::style::Modifier::DIM));
         assert_ne!(status.fg, Theme::dark().palette.accent);
         Ok(())
+    }
+
+    #[test]
+    fn effort_shortcuts_adjust_supported_effort_levels() {
+        let mut app = test_app();
+        app.model_id = "gpt-4.1".into();
+        let _ = app.apply_widget_update(
+            WidgetUpdate::Models(Ok(vec![ModelSpec {
+                id: "gpt-4.1".into(),
+                supported_efforts: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
+                effort: Some(Effort::High),
+                ..Default::default()
+            }])),
+            None,
+        );
+        assert_eq!(app.base_request.effort, None);
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    model: Some(ModelSpec {
+                        ref id,
+                        effort: Some(Effort::Medium),
+                        ..
+                    }),
+                    ..
+                }) if id == "gpt-4.1"
+            )
+        ));
+        assert_eq!(app.base_request.effort, Some(Effort::Medium));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    model: Some(ModelSpec {
+                        effort: Some(Effort::Low),
+                        ..
+                    }),
+                    ..
+                })
+            )
+        ));
+        assert_eq!(app.base_request.effort, Some(Effort::Low));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT));
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.base_request.effort, Some(Effort::Low));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    model: Some(ModelSpec {
+                        effort: Some(Effort::Medium),
+                        ..
+                    }),
+                    ..
+                })
+            )
+        ));
+        assert_eq!(app.base_request.effort, Some(Effort::Medium));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    model: Some(ModelSpec {
+                        effort: Some(Effort::High),
+                        ..
+                    }),
+                    ..
+                })
+            )
+        ));
+        assert_eq!(app.base_request.effort, Some(Effort::High));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT));
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.base_request.effort, Some(Effort::High));
+
+        let mut unknown = test_app();
+        unknown.model_id = "unknown-model".into();
+        unknown.base_request.effort = Some(Effort::Min);
+        let action = unknown.handle_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    model: Some(ModelSpec {
+                        effort: Some(Effort::Low),
+                        ..
+                    }),
+                    ..
+                })
+            )
+        ));
+        assert_eq!(unknown.base_request.effort, Some(Effort::Low));
     }
 
     #[test]

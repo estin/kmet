@@ -310,6 +310,7 @@ access and environment, not in a sandbox.
 - `Esc`: interrupt a running turn or clear the draft
 - `Ctrl+C`: interrupt a running turn, or exit when idle
 - `Ctrl+T`: cycle Dark, Midnight, and Light themes
+- `Alt+.` / `Alt+,`: increase or decrease model reasoning effort
 - `PgUp` / `PgDn`: scroll the conversation
 - `Drag in the conversation`: select text with the mouse and copy its Markdown source on release
 - `/editor`: edit the draft prompt

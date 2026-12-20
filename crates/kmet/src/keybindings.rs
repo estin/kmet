@@ -190,6 +190,8 @@ pub(crate) enum KeyCommand {
     OpenEditor,
     ToggleOutput,
     NextTheme,
+    IncreaseEffort,
+    DecreaseEffort,
     MoveLineStart,
     MoveLineEnd,
     MoveLeft,
@@ -238,6 +240,8 @@ impl KeyCommand {
             "open_editor" => Self::OpenEditor,
             "toggle_output" => Self::ToggleOutput,
             "next_theme" => Self::NextTheme,
+            "increase_effort" => Self::IncreaseEffort,
+            "decrease_effort" => Self::DecreaseEffort,
             "move_line_start" => Self::MoveLineStart,
             "move_line_end" => Self::MoveLineEnd,
             "move_left" => Self::MoveLeft,
@@ -274,6 +278,8 @@ impl KeyCommand {
             Self::OpenEditor => "open_editor".into(),
             Self::ToggleOutput => "toggle_output".into(),
             Self::NextTheme => "next_theme".into(),
+            Self::IncreaseEffort => "increase_effort".into(),
+            Self::DecreaseEffort => "decrease_effort".into(),
             Self::MoveLineStart => "move_line_start".into(),
             Self::MoveLineEnd => "move_line_end".into(),
             Self::MoveLeft => "move_left".into(),
@@ -309,6 +315,8 @@ impl KeyCommand {
             Self::OpenEditor => "Edit the draft in $VISUAL or $EDITOR".into(),
             Self::ToggleOutput => "Expand or collapse thinking and tool output".into(),
             Self::NextTheme => "Cycle Dark, Midnight, and Light themes".into(),
+            Self::IncreaseEffort => "Increase model reasoning effort".into(),
+            Self::DecreaseEffort => "Decrease model reasoning effort".into(),
             Self::MoveLineStart => "Move cursor to start of input".into(),
             Self::MoveLineEnd => "Move cursor to end of input".into(),
             Self::MoveLeft => "Move cursor left".into(),
@@ -369,6 +377,8 @@ const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("C-g", "open_editor"),
     ("C-o", "toggle_output"),
     ("C-t", "next_theme"),
+    ("A-.", "increase_effort"),
+    ("A-,", "decrease_effort"),
     ("C-a", "move_line_start"),
     ("C-e", "move_line_end"),
     ("home", "move_line_start"),
@@ -507,6 +517,19 @@ mod tests {
         assert_eq!(
             ctrl_g,
             KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL))
+        );
+
+        let alt_period = KeyStroke::parse("A-.")?;
+        assert_eq!(alt_period.display(), "A-.");
+        assert_eq!(
+            alt_period,
+            KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT))
+        );
+        let alt_comma = KeyStroke::parse("A-,")?;
+        assert_eq!(alt_comma.display(), "A-,");
+        assert_eq!(
+            alt_comma,
+            KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT))
         );
 
         let shift_ret = KeyStroke::parse("S-ret")?;
