@@ -17,7 +17,7 @@ use ante_llm::{
     anthropic::Anthropic,
     auth::{AuthedClient, Placement},
     client::{ChatClient, Client as Transport},
-    error::LlmError,
+    error::{LlmError, LlmErrorKind},
     gemini::Gemini,
     openai::OpenAi,
     openai_compatible::OpenAiCompatible,
@@ -794,6 +794,7 @@ fn context_window(limit_tokens: Option<u32>, used_tokens: u32) -> Option<Context
 }
 
 const MIN_OUTPUT_TOKENS: u64 = 1024;
+const CONTEXT_WARNING_PERCENT: u64 = 75;
 
 fn estimate_text_tokens(text: &str) -> u64 {
     let mut ascii = 0u64;
@@ -838,33 +839,42 @@ fn estimate_request_tokens(request: &ChatRequest) -> u64 {
         .saturating_add(16)
 }
 
-fn fit_request_to_context(
+fn fit_request_to_context(mut request: ChatRequest, context_limit: Option<u32>) -> ChatRequest {
+    let Some(limit) = context_limit.filter(|limit| *limit > 0) else {
+        return request;
+    };
+    let input_tokens = estimate_request_tokens(&request);
+    let desired_output = request
+        .max_tokens
+        .map_or(u64::from(ante_llm::DEFAULT_MAX_TOKENS), u64::from);
+    let available_output = u64::from(limit).saturating_sub(input_tokens);
+
+    // This estimate is advisory. Do not reject the request or reduce output to
+    // an unusable size when the estimate says that little room remains.
+    if available_output >= MIN_OUTPUT_TOKENS {
+        let clamped_output = desired_output.min(available_output);
+        request.max_tokens = Some(u32::try_from(clamped_output).unwrap_or(u32::MAX));
+    }
+    request
+}
+
+fn estimate_next_input_tokens(
     prefix: &StablePrefix,
     model: &ante_llm::types::ModelSpec,
     messages: &[Message],
     recent_messages: usize,
-    context_limit: Option<u32>,
-) -> Result<ChatRequest> {
+    sent_request_estimate: u64,
+    provider_input_tokens: u32,
+) -> u64 {
     let (editable, recent) = split_editable_and_recent(messages, recent_messages);
-    let mut request = assemble_request(prefix, model, editable, recent);
-    let Some(limit) = context_limit.filter(|limit| *limit > 0) else {
-        return Ok(request);
-    };
-    let limit_tokens = u64::from(limit);
-    let desired_output = request
-        .max_tokens
-        .map_or(u64::from(ante_llm::DEFAULT_MAX_TOKENS), u64::from);
-    let minimum_output = desired_output.clamp(1, MIN_OUTPUT_TOKENS);
-    let input_tokens = estimate_request_tokens(&request);
-    if input_tokens.saturating_add(minimum_output) > limit_tokens {
-        bail!(
-            "Context window exceeded before model request: estimated input ~{input_tokens} tokens plus minimum output {minimum_output} tokens exceeds the {limit_tokens}-token model limit. Shorten $FREEHAND_TRANSCRIPT or reduce the stable prefix before retrying."
-        );
+    let next_request = assemble_request(prefix, model, editable, recent);
+    let next_estimate = estimate_request_tokens(&next_request);
+    if sent_request_estimate == 0 || provider_input_tokens == 0 {
+        return next_estimate;
     }
-    let available_output = limit_tokens.saturating_sub(input_tokens);
-    let clamped_output = desired_output.min(available_output).max(1);
-    request.max_tokens = Some(u32::try_from(clamped_output).unwrap_or(u32::MAX));
-    Ok(request)
+    next_estimate
+        .saturating_mul(u64::from(provider_input_tokens))
+        .saturating_div(sent_request_estimate)
 }
 
 struct Meter {
@@ -893,8 +903,10 @@ impl Meter {
     fn record_turn(
         &mut self,
         usage: Usage,
+        context_usage: Usage,
         context_limit: Option<u32>,
         cost: Option<&crate::models_dev::Cost>,
+        next_input_estimate: Option<u64>,
     ) -> Message {
         self.turn += 1;
         self.input_tokens += u64::from(usage.input_tokens);
@@ -912,15 +924,30 @@ impl Meter {
             || "unknown".to_string(),
             |value| format!("${value:.4} estimated"),
         );
-        let mut context = match usage.total() {
+        let mut context = match context_usage.total() {
             0 => "unknown".to_string(),
             tokens => tokens.to_string(),
         };
         if let Some(limit) = context_limit.filter(|limit| *limit > 0) {
             let _ = write!(context, " / {limit}");
         }
+        let next = next_input_estimate.map_or_else(
+            || "next ~unknown".to_string(),
+            |tokens| format!("next ~{tokens}"),
+        );
+        let warning = context_limit
+            .filter(|limit| *limit > 0)
+            .filter(|limit| {
+                next_input_estimate.is_some_and(|tokens| {
+                    tokens.saturating_add(MIN_OUTPUT_TOKENS).saturating_mul(100)
+                        >= u64::from(*limit).saturating_mul(CONTEXT_WARNING_PERCENT)
+                })
+            })
+            .map_or_else(String::new, |_| {
+                " | Context near limit: decide whether to shorten $FREEHAND_TRANSCRIPT".to_string()
+            });
         Message::system(format!(
-            "[harness] turn {} | context {context} tokens | total in {} (cached {}) out {} | cost {cost} | {:.1} min elapsed",
+            "[harness] turn {} | context {context} tokens | total in {} (cached {}) out {} | cost {cost} | {:.1} min elapsed | {next} tokens estimated for next request{warning}",
             self.turn,
             self.input_tokens,
             self.cached_tokens,
@@ -930,11 +957,14 @@ impl Meter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_step(
     transcript: &Transcript,
     store: Option<&SessionStore>,
     session_id: Id,
     messages: &mut Vec<Message>,
+    persisted_len: &mut usize,
+    committed: &mut Vec<Message>,
     added: Vec<Message>,
     edited: Option<Vec<Message>>,
 ) -> Result<()> {
@@ -944,19 +974,20 @@ fn save_step(
             Some(edited) => edited,
             None => messages.clone(),
         };
-        let start = next_messages.len();
         next_messages.extend(added);
         transcript.save(&next_messages)?;
         let persisted = if replaced {
             store.record_replace(&session_id, &next_messages, ReplaceReason::ModelEdit)
         } else {
-            store.append_messages(&session_id, &next_messages[start..])
+            store.append_messages(&session_id, &next_messages[*persisted_len..])
         };
         if let Err(error) = persisted {
             let _ = transcript.save(messages);
             return Err(error);
         }
         *messages = next_messages;
+        *persisted_len = messages.len();
+        committed.clone_from(messages);
         return Ok(());
     }
     if let Some(edited) = edited {
@@ -964,6 +995,8 @@ fn save_step(
     }
     messages.extend(added);
     transcript.save(messages)?;
+    *persisted_len = messages.len();
+    committed.clone_from(messages);
     Ok(())
 }
 
@@ -1073,13 +1106,29 @@ async fn stream_chat_with_retry(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 async fn run_turn(
     context: &TurnContext<'_>,
     meter: &mut Meter,
     text: String,
     id: Id,
     pending: &Arc<Mutex<VecDeque<(Id, String)>>>,
+) -> Result<usize> {
+    let mut committed = context.transcript.load()?;
+    let result = run_turn_inner(context, meter, text, id, pending, &mut committed).await;
+    if result.is_err() {
+        context.transcript.save(&committed)?;
+    }
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_turn_inner(
+    context: &TurnContext<'_>,
+    meter: &mut Meter,
+    text: String,
+    id: Id,
+    pending: &Arc<Mutex<VecDeque<(Id, String)>>>,
+    committed: &mut Vec<Message>,
 ) -> Result<usize> {
     let TurnContext {
         client,
@@ -1111,32 +1160,94 @@ async fn run_turn(
         .or(info.model.context_limit);
     let model_cost = model_info.and_then(|model| model.cost);
     let mut messages = transcript.load()?;
-    let user_message = Message::user_text(text);
-    if let Some(store) = store {
-        let mut next_messages = messages.clone();
-        next_messages.push(user_message.clone());
-        transcript.save(&next_messages)?;
-        if let Err(error) = store.append_messages(&info.session_id, &[user_message]) {
-            let _ = transcript.save(&messages);
-            return Err(error);
-        }
-        messages = next_messages;
-    } else {
-        messages.push(user_message);
-        transcript.save(&messages)?;
-    }
-    for step in 1..=settings.max_steps {
-        let request = fit_request_to_context(
-            prefix,
-            &info.model,
-            &messages,
-            settings.context.recent_messages,
-            context_limit,
-        )?;
+    let user_message = Message::user_text(text.clone());
+    let mut persisted_len = messages.len();
+    committed.clone_from(&messages);
+    messages.push(user_message);
+    // Keep the prompt in the temporary transcript while the model works. The
+    // session store records it only when the step is saved.
+    transcript.save(&messages)?;
+    let mut recovery_used = false;
+    let mut step = 1;
+    while step <= settings.max_steps {
         let (editable, recent) =
             split_editable_and_recent(&messages, settings.context.recent_messages);
-        let response =
-            stream_chat_with_retry(*client, &request, &settings.retry, events, id).await?;
+        let unbounded_request = assemble_request(prefix, &info.model, editable, recent);
+        let sent_request_estimate = estimate_request_tokens(&unbounded_request);
+        let request = fit_request_to_context(unbounded_request, context_limit);
+        let response = match stream_chat_with_retry(*client, &request, &settings.retry, events, id)
+            .await
+        {
+            Ok(response) => response,
+            Err(error) if error.kind == LlmErrorKind::ContextOverflow && !recovery_used => {
+                recovery_used = true;
+                let Some((
+                    edited,
+                    usage,
+                    context_usage,
+                    recovery_request_estimate,
+                    recovery_input_tokens,
+                )) = recover_context_with_model(
+                    *client,
+                    prefix,
+                    &info.model,
+                    &messages,
+                    &text,
+                    context_limit,
+                    transcript,
+                    &info.cwd,
+                    id,
+                    events,
+                    settings,
+                )
+                .await?
+                else {
+                    return Err(anyhow::anyhow!(
+                        "Provider rejected the request because the context is too large. The model did not make a valid transcript edit with Bash. Original error: {error}"
+                    ));
+                };
+                let context = context_window(context_limit, context_usage.total());
+                emit(events, id, Evt::UsageUpdate { usage, context });
+                emit(
+                    events,
+                    id,
+                    Evt::Info(
+                        "The model edited the transcript after the provider rejected the context size. Retrying the request."
+                            .into(),
+                    ),
+                );
+                let mut added = Vec::new();
+                let mut projected = edited.clone();
+                projected.push(Message::system("[harness] next request estimate".into()));
+                let next_input_estimate = estimate_next_input_tokens(
+                    prefix,
+                    &info.model,
+                    &projected,
+                    settings.context.recent_messages,
+                    recovery_request_estimate,
+                    recovery_input_tokens,
+                );
+                added.push(meter.record_turn(
+                    usage,
+                    context_usage,
+                    context_limit,
+                    model_cost.as_ref(),
+                    Some(next_input_estimate),
+                ));
+                save_step(
+                    transcript,
+                    *store,
+                    info.session_id,
+                    &mut messages,
+                    &mut persisted_len,
+                    committed,
+                    added,
+                    Some(edited),
+                )?;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         let usage = response.usage;
         let context = context_window(context_limit, usage.total());
         emit(events, id, Evt::UsageUpdate { usage, context });
@@ -1161,24 +1272,141 @@ async fn run_turn(
         if !results.is_empty() {
             added.push(Message::user(Content::Parts(results)));
         }
-        added.push(meter.record_turn(usage, context_limit, model_cost.as_ref()));
         for (input_id, input_text) in queued_inputs {
             added.push(Message::user_text(input_text.clone()));
             emit(events, input_id, Evt::UserInput(input_text));
         }
+        let mut projected = edited.clone().unwrap_or_else(|| messages.clone());
+        projected.extend(added.iter().cloned());
+        projected.push(Message::system("[harness] next request estimate".into()));
+        let next_input_estimate = estimate_next_input_tokens(
+            prefix,
+            &info.model,
+            &projected,
+            settings.context.recent_messages,
+            sent_request_estimate,
+            usage.input_tokens,
+        );
+        added.push(meter.record_turn(
+            usage,
+            usage,
+            context_limit,
+            model_cost.as_ref(),
+            Some(next_input_estimate),
+        ));
         save_step(
             transcript,
             *store,
             info.session_id,
             &mut messages,
+            &mut persisted_len,
+            committed,
             added,
             edited,
         )?;
         if done {
             return Ok(step);
         }
+        step += 1;
     }
     bail!("Stopped after {} model calls", settings.max_steps)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn recover_context_with_model(
+    client: &dyn ChatClient,
+    prefix: &StablePrefix,
+    model: &ante_llm::types::ModelSpec,
+    messages: &[Message],
+    task: &str,
+    context_limit: Option<u32>,
+    transcript: &Transcript,
+    cwd: &Path,
+    id: Id,
+    events: &Events,
+    settings: &AgentSettings,
+) -> Result<Option<(Vec<Message>, Usage, Usage, u64, u32)>> {
+    const MAX_RECOVERY_CALLS: usize = 3;
+    let prompt = format!(
+        "The provider rejected the previous request because it exceeded the model context window. This is a one-time recovery request. Inspect $FREEHAND_TRANSCRIPT with Bash. You decide whether to shorten or summarize older history so the original task can continue. Keep essential decisions and pair every tool call with its result. If you edit the file, write a valid JSON array. Use Bash to make the edit, then stop. Do not answer the task yet.\n\nOriginal task:\n{task}"
+    );
+    let mut recovery_messages = vec![Message::user_text(prompt)];
+    let mut total_usage = Usage::default();
+    for _ in 0..MAX_RECOVERY_CALLS {
+        let mut request = prefix.base_request(model);
+        for message in &recovery_messages {
+            request = request.with_message(message.clone());
+        }
+        request.max_tokens = Some(256);
+        let request = fit_request_to_context(request, context_limit);
+        let request_estimate = estimate_request_tokens(&request);
+        let response =
+            match stream_chat_with_retry(client, &request, &settings.retry, events, id).await {
+                Ok(response) => response,
+                Err(error) if error.kind == LlmErrorKind::ContextOverflow => return Ok(None),
+                Err(error) => return Err(error).context("The context recovery request failed"),
+            };
+        let last_usage = response.usage;
+        let current_input_tokens = last_usage.input_tokens;
+        total_usage += last_usage;
+        let reply = response.message;
+        emit(events, id, Evt::AgentMessage(reply.content.as_text()));
+        let (mut results, ran_tool) =
+            run_tool_calls(&reply, transcript, cwd, id, events, settings).await;
+        if !ran_tool {
+            return Ok(None);
+        }
+        let (prior_editable, prior_recent) =
+            split_editable_and_recent(messages, settings.context.recent_messages);
+        if let Some(mut edited) = apply_edited_transcript(
+            transcript,
+            id,
+            events,
+            prior_editable,
+            prior_recent,
+            &mut results,
+        ) {
+            let latest_user_message = messages.iter().rev().find(|message| {
+                message.role == ante_llm::types::Role::User
+                    && !message
+                        .content
+                        .parts()
+                        .iter()
+                        .any(|part| matches!(part, ContentPart::ToolResult(_)))
+            });
+            if let Some(latest_user_message) = latest_user_message
+                && !edited.iter().any(|message| {
+                    messages_equal(
+                        std::slice::from_ref(message),
+                        std::slice::from_ref(latest_user_message),
+                    )
+                })
+            {
+                let open_tool_result = edited.last().is_some_and(|message| {
+                    message
+                        .content
+                        .parts()
+                        .iter()
+                        .any(|part| matches!(part, ContentPart::ToolResult(_)))
+                });
+                if open_tool_result {
+                    return Ok(None);
+                }
+                edited.push(latest_user_message.clone());
+            }
+            validate_messages(&edited)?;
+            return Ok(Some((
+                edited,
+                total_usage,
+                last_usage,
+                request_estimate,
+                current_input_tokens,
+            )));
+        }
+        recovery_messages.push(reply);
+        recovery_messages.push(Message::user(Content::Parts(results)));
+    }
+    Ok(None)
 }
 
 fn messages_equal(left: &[Message], right: &[Message]) -> bool {
@@ -1343,6 +1571,175 @@ mod tests {
         Ok((settings, prefix))
     }
 
+    struct OverflowEditModel {
+        requests: Mutex<Vec<ChatRequest>>,
+        edit_command: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatClient for OverflowEditModel {
+        async fn stream_chat(&self, request: ChatRequest) -> Result<ChatResponseStream, LlmError> {
+            let index = {
+                let mut requests = self
+                    .requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                requests.push(request);
+                requests.len()
+            };
+            if index == 1 {
+                return Err(LlmError::message(
+                    LlmErrorKind::ContextOverflow,
+                    "provider rejected oversized input",
+                ));
+            }
+            if index == 2
+                && let Some(command) = &self.edit_command
+            {
+                return Ok(Box::pin(futures_util::stream::iter([
+                    Ok(StreamEvent::ToolUse(ToolUse::new(
+                        "recover-1",
+                        "Bash",
+                        json!({"command": command}),
+                    ))),
+                    Ok(StreamEvent::MessageStop {
+                        usage: Usage::new(300, 10),
+                        stop_reason: None,
+                    }),
+                ])));
+            }
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(StreamEvent::TextDelta("done".into())),
+                Ok(StreamEvent::MessageStop {
+                    usage: Usage::new(200, 10),
+                    stop_reason: None,
+                }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_overflow_lets_the_model_edit_before_one_retry() -> Result<()> {
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        let original = vec![
+            Message::user_text("obsolete context".into()),
+            Message::model("obsolete answer".into()),
+        ];
+        transcript.save(&original)?;
+        let summary = vec![
+            Message::user_text("summary".into()),
+            Message::model("summary reply".into()),
+        ];
+        let json = serde_json::to_string(&summary)?;
+        let command = format!("printf '%s' '{json}' > \"$FREEHAND_TRANSCRIPT\"");
+        let client = OverflowEditModel {
+            requests: Mutex::default(),
+            edit_command: Some(command),
+        };
+        let info = SessionInfo {
+            model: test_model(100, 256),
+            ..SessionInfo::default()
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (mut settings, prefix) = test_agent_settings(&transcript, 0)?;
+        settings.retry.enabled = false;
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: None,
+        };
+        let result = run_turn(
+            &context,
+            &mut Meter::default(),
+            "current task".into(),
+            Id::op(),
+            &empty_pending(),
+        )
+        .await;
+        assert!(result.is_ok());
+        let requests = client
+            .requests
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests[0]
+                .messages
+                .iter()
+                .any(|message| message.content.as_text().contains("current task"))
+        );
+        assert_eq!(requests[1].messages.len(), 1);
+        assert!(
+            requests[1].messages[0]
+                .content
+                .as_text()
+                .contains("exceeded the model context window")
+        );
+        assert!(
+            requests[2]
+                .messages
+                .iter()
+                .any(|message| message.content.as_text().contains("summary"))
+        );
+        assert!(
+            requests[2]
+                .messages
+                .iter()
+                .any(|message| message.content.as_text().contains("current task"))
+        );
+        let saved = transcript.load()?;
+        assert!(
+            saved
+                .iter()
+                .any(|message| message.content.as_text().contains("current task"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_overflow_without_model_edit_fails_once() -> Result<()> {
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let client = OverflowEditModel {
+            requests: Mutex::default(),
+            edit_command: None,
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (mut settings, prefix) = test_agent_settings(&transcript, 0)?;
+        settings.retry.enabled = false;
+        let context = TurnContext {
+            client: &client,
+            info: &SessionInfo::default(),
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: None,
+        };
+        let result = run_turn(
+            &context,
+            &mut Meter::default(),
+            "current task".into(),
+            Id::op(),
+            &empty_pending(),
+        )
+        .await;
+        assert!(result.is_err());
+        let requests = client
+            .requests
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(requests.len(), 2);
+        assert!(transcript.load()?.is_empty());
+        Ok(())
+    }
+
     struct FakeModel {
         command: String,
         requests: Mutex<Vec<ChatRequest>>,
@@ -1386,7 +1783,7 @@ mod tests {
         let transcript = Transcript::new(1024 * 1024, 0)?;
         transcript.save(&[
             Message::model("obsolete history".into()),
-            Message::system("[harness] turn 1 | context 30 tokens | total in 20 (cached 0) out 10 | cost unknown | 0.1 min elapsed".into()),
+            Message::system("[harness] turn 1 | context 30 tokens | total in 20 (cached 0) out 10 | cost unknown | 0.1 min elapsed | next ~unknown tokens estimated for next request".into()),
         ])?;
         let (events, mut rx) = mpsc::unbounded_channel();
         let (settings, prefix) = test_agent_settings(&transcript, 0)?;
@@ -1761,10 +2158,26 @@ mod tests {
         let cost = serde_json::from_str(r#"{"input": 2, "output": 5}"#)?;
         let mut meter = Meter::default();
         let usage = Usage::new(1000, 1000);
-        meter.record_turn(usage, Some(128_000), Some(&cost));
-        let note = meter.record_turn(usage, Some(128_000), Some(&cost));
+        meter.record_turn(usage, usage, Some(128_000), Some(&cost), Some(10_000));
+        let note = meter.record_turn(usage, usage, Some(128_000), Some(&cost), Some(10_000));
         assert!(note.content.as_text().contains("cost $0.0140 estimated"));
         validate_messages(&[note])
+    }
+
+    #[test]
+    fn meter_warns_from_approximate_next_request_estimate() {
+        let mut meter = Meter::default();
+        let note = meter.record_turn(
+            Usage::new(100, 20),
+            Usage::new(100, 20),
+            Some(10_000),
+            None,
+            Some(8_000),
+        );
+        let text = note.content.as_text();
+        assert!(text.contains("context 120 / 10000 tokens"));
+        assert!(text.contains("next ~8000 tokens estimated for next request"));
+        assert!(text.contains("decide whether to shorten $FREEHAND_TRANSCRIPT"));
     }
 
     #[test]
@@ -1790,41 +2203,30 @@ mod tests {
     }
 
     #[test]
-    fn context_guard_clamps_output_tokens_to_fit_window() -> Result<()> {
+    fn context_estimate_clamps_output_only_when_it_leaves_a_usable_budget() -> Result<()> {
         let transcript = Transcript::new(1024 * 1024, 0)?;
         let (_, prefix) = test_agent_settings(&transcript, 0)?;
-        let model = test_model(2000, 1900);
-        let messages = vec![Message::user_text("hello".into())];
-        let request = fit_request_to_context(&prefix, &model, &messages, 0, Some(2000))?;
-        let input = estimate_request_tokens(&request);
-        let output = u64::from(request.max_tokens.context("max_tokens set")?);
-        assert!(input.saturating_add(output) <= 2000);
-        assert!(output < 1900);
-        Ok(())
-    }
+        let model = test_model(20_000, 19_000);
+        let request = assemble_request(&prefix, &model, &[Message::user_text("hello".into())], &[]);
+        let fitted = fit_request_to_context(request, Some(5_000));
+        let input = estimate_request_tokens(&fitted);
+        let output = u64::from(fitted.max_tokens.context("max_tokens set")?);
+        assert!(input.saturating_add(output) <= 5_000);
+        assert!(output < 19_000);
 
-    #[test]
-    fn context_guard_rejects_oversized_context() -> Result<()> {
-        let transcript = Transcript::new(1024 * 1024, 0)?;
-        let (_, prefix) = test_agent_settings(&transcript, 0)?;
-        let model = test_model(500, 256);
-        let messages = vec![
-            Message::user_text("y".repeat(3000)),
-            Message::model("z".repeat(3000)),
-        ];
-        let Err(error) = fit_request_to_context(&prefix, &model, &messages, 2, Some(500)) else {
-            bail!("oversized context should fail");
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("Context window exceeded before model request")
+        let oversized = assemble_request(
+            &prefix,
+            &model,
+            &[Message::user_text("x".repeat(100_000))],
+            &[],
         );
+        let fitted = fit_request_to_context(oversized, Some(20_000));
+        assert_eq!(fitted.max_tokens, Some(19_000));
         Ok(())
     }
 
     #[tokio::test]
-    async fn context_guard_rejects_oversized_history_without_rewriting_it() -> Result<()> {
+    async fn estimated_oversized_history_is_sent_without_harness_compaction() -> Result<()> {
         let client = FakeModel {
             command: "true".into(),
             requests: Mutex::default(),
@@ -1859,16 +2261,19 @@ mod tests {
             &empty_pending(),
         )
         .await;
-        assert!(result.is_err());
+        assert!(result.is_ok());
         let saved = transcript.load()?;
-        assert_eq!(saved.len(), original.len() + 1);
-        assert!(messages_equal(&saved[..original.len()], &original));
-        assert_eq!(saved[original.len()].content.as_text(), "task");
+        assert!(
+            saved
+                .iter()
+                .any(|message| message.content.as_text() == "task")
+        );
         let requests = client
             .requests
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(requests.is_empty());
+        assert!(!requests.is_empty());
+        assert!(requests[0].messages.len() > original.len());
         Ok(())
     }
 
@@ -2654,11 +3059,15 @@ mod tests {
 
         let mut messages = vec![Message::user_text("kept".into())];
         transcript.save(&messages)?;
+        let mut persisted_len = messages.len();
+        let mut committed = messages.clone();
         let result = save_step(
             &transcript,
             Some(&store),
             info.session_id,
             &mut messages,
+            &mut persisted_len,
+            &mut committed,
             vec![Message::model("lost".into())],
             None,
         );

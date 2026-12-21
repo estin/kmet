@@ -567,19 +567,19 @@ fn build_system_prompt(
         }
     }
     sections.push(transcript_contract(transcript_path, recent_messages));
-    sections.push("After each model turn, I add a separate [harness] note to the conversation. It reports token use and elapsed time. The context count comes from the last model response. It does not reflect transcript edits made after that response.".to_string());
+    sections.push("After each model turn, I add a separate [harness] note. It reports provider-measured context for the last request and an approximate estimate for the next request. The estimate can be wrong. If it warns that context is near the limit, decide whether to shorten the editable transcript before the next request. I do not shorten it automatically.".to_string());
     Ok((sections.join("\n\n"), sources))
 }
 
 fn transcript_contract(transcript_path: &Path, recent_messages: usize) -> String {
     if recent_messages == 0 {
         format!(
-            "Your editable conversation is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. You are responsible for keeping the conversation within the model context window. After each model response I add a [harness] note with context usage and the model limit. When usage gets close to the limit, use Bash to replace the file with a shorter valid JSON array before the next request: summarize older work and keep tool calls paired with their results. After Bash finishes, I reload the file and append this step before the next model call.",
+            "Your editable conversation is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. You are responsible for keeping the conversation within the model context window. After each model response I add a [harness] note with context usage and the model limit. If the harness warns that context is near the limit, decide whether to use Bash to replace the file with a shorter valid JSON array before the next request. Keep needed work and tool calls paired with their results. After Bash finishes, I reload the file and append this step before the next model call.",
             transcript_path.display()
         )
     } else {
         format!(
-            "Your editable conversation history is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. The latest {recent_messages} messages and their tool results stay in recent context outside the file so they are never lost during edits. You are responsible for keeping the conversation within the model context window. After each model response I add a [harness] note with context usage and the model limit. When usage gets close to the limit, use Bash to replace the file with a shorter valid JSON array before the next request: summarize older work, keep the latest needed messages, and keep tool calls paired with their results. After Bash finishes, I reload the editable file and append recent context and this step before the next model call.",
+            "Your editable conversation history is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. The latest {recent_messages} messages and their tool results stay in recent context outside the file so they are never lost during edits. You are responsible for keeping the conversation within the model context window. After each model response I add a [harness] note with context usage and the model limit. If the harness warns that context is near the limit, decide whether to use Bash to replace the file with a shorter valid JSON array before the next request. Keep needed work, the latest messages, and tool calls paired with their results. After Bash finishes, I reload the editable file and append recent context and this step before the next model call.",
             transcript_path.display()
         )
     }

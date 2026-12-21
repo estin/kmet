@@ -567,10 +567,10 @@ fn is_meter_note(text: &str) -> bool {
     let Some((cached, rest)) = rest.split_once(") out ") else {
         return false;
     };
-    let Some((output, elapsed)) = rest.split_once(" | cost ") else {
+    let Some((output, rest)) = rest.split_once(" | cost ") else {
         return false;
     };
-    let Some((cost, elapsed)) = elapsed.split_once(" | ") else {
+    let Some((cost, rest)) = rest.split_once(" | ") else {
         return false;
     };
     let valid_cost = cost == "unknown"
@@ -581,9 +581,22 @@ fn is_meter_note(text: &str) -> bool {
             .is_some_and(|(whole, fraction)| {
                 number(whole) && fraction.len() == 4 && number(fraction)
             });
-    let Some(minutes) = elapsed.strip_suffix(" min elapsed") else {
-        return false;
-    };
+    let (minutes, valid_forecast) =
+        if let Some((minutes, forecast)) = rest.split_once(" min elapsed | ") {
+            let warning = " | Context near limit: decide whether to shorten $FREEHAND_TRANSCRIPT";
+            let forecast = forecast.strip_suffix(warning).unwrap_or(forecast);
+            let valid_forecast = forecast == "next ~unknown tokens estimated for next request"
+                || forecast
+                    .strip_prefix("next ~")
+                    .and_then(|value| value.strip_suffix(" tokens estimated for next request"))
+                    .is_some_and(number);
+            (minutes, valid_forecast)
+        } else if let Some(minutes) = rest.strip_suffix(" min elapsed") {
+            // Notes written before the next-request estimate still load.
+            (minutes, true)
+        } else {
+            return false;
+        };
     let Some((whole_minutes, fraction)) = minutes.split_once('.') else {
         return false;
     };
@@ -597,6 +610,7 @@ fn is_meter_note(text: &str) -> bool {
         && number(whole_minutes)
         && fraction.len() == 1
         && fraction.bytes().all(|byte| byte.is_ascii_digit())
+        && valid_forecast
 }
 
 /// Apply the shared transcript role and tool-call pairing rules.
@@ -1203,8 +1217,10 @@ mod tests {
 
     #[test]
     fn editable_transcript_rejects_arbitrary_system_messages() {
-        let note = "[harness] turn 1 | context unknown tokens | total in 0 (cached 0) out 0 | cost unknown | 0.0 min elapsed";
+        let note = "[harness] turn 1 | context unknown tokens | total in 0 (cached 0) out 0 | cost unknown | 0.0 min elapsed | next ~unknown tokens estimated for next request";
         assert!(validate_messages(&[Message::system(note.into())]).is_ok());
+        let legacy = "[harness] turn 1 | context unknown tokens | total in 0 (cached 0) out 0 | cost unknown | 0.0 min elapsed";
+        assert!(validate_messages(&[Message::system(legacy.into())]).is_ok());
         assert!(
             validate_messages(&[Message::system(format!("{note}\nMore instructions"))]).is_err()
         );
