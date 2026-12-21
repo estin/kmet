@@ -408,19 +408,33 @@ async fn handle_queued_user_inputs(
             );
             continue;
         }
-        let context = TurnContext {
-            client: backend.as_ref(),
-            info,
-            transcript,
-            prefix,
-            model_catalog: Some(model_catalog),
-            settings: agent,
-            events,
-            store: session_persisted.then_some(store).flatten(),
+        let mut updated_title = TitleUpdate::Unchanged;
+        let leftover = {
+            let context = TurnContext {
+                client: backend.as_ref(),
+                info,
+                transcript,
+                prefix,
+                model_catalog: Some(model_catalog),
+                settings: agent,
+                events,
+                store: session_persisted.then_some(store).flatten(),
+            };
+            handle_user_turn_with_deferred(
+                &context,
+                meter,
+                text,
+                turn_id,
+                ops,
+                deferred,
+                &mut updated_title,
+            )
+            .await
         };
-        let Some(leftover) =
-            handle_user_turn_with_deferred(&context, meter, text, turn_id, ops, deferred).await
-        else {
+        if let TitleUpdate::Set(title) = updated_title {
+            info.title = title;
+        }
+        let Some(leftover) = leftover else {
             return false;
         };
         queued.extend(leftover.into_iter().map(|(id, text)| (id, text, true)));
@@ -433,6 +447,7 @@ enum TurnInput {
     Interrupt,
     Shutdown,
     Disconnect(String),
+    Rename(Id, String),
 }
 
 fn handle_turn_input(
@@ -466,6 +481,15 @@ fn handle_turn_input(
             TurnInput::Continue
         }
         Some(OpMsg {
+            id: op_id,
+            op:
+                Op::UpdateSession(SessionUpdate {
+                    model: None,
+                    title: Some(raw_title),
+                    ..
+                }),
+        }) => TurnInput::Rename(op_id, raw_title),
+        Some(OpMsg {
             op: Op::Shutdown, ..
         })
         | None => TurnInput::Shutdown,
@@ -480,6 +504,38 @@ fn handle_turn_input(
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+enum TitleUpdate {
+    #[default]
+    Unchanged,
+    Set(Option<String>),
+}
+
+fn apply_turn_rename(
+    raw_title: &str,
+    context: &TurnContext<'_>,
+    updated_title: &mut TitleUpdate,
+    op_id: Id,
+) {
+    let trimmed = raw_title.trim();
+    let next_title = (!trimmed.is_empty()).then(|| trimmed.to_string());
+    if let Some(title) = &next_title
+        && let Some(store) = context.store
+        && let Err(error) = store.set_title(&context.info.session_id, title)
+    {
+        emit(context.events, op_id, Evt::Error(error.to_string().into()));
+        return;
+    }
+    *updated_title = TitleUpdate::Set(next_title.clone());
+    let mut next_info = context.info.clone();
+    next_info.title = next_title;
+    emit(
+        context.events,
+        op_id,
+        Evt::SessionUpdated(Box::new(next_info)),
+    );
+}
+
 #[cfg(test)]
 async fn handle_user_turn(
     context: &TurnContext<'_>,
@@ -489,7 +545,17 @@ async fn handle_user_turn(
     ops: &mut mpsc::Receiver<OpMsg>,
 ) -> Option<VecDeque<(Id, String)>> {
     let mut deferred = VecDeque::new();
-    handle_user_turn_with_deferred(context, meter, text, id, ops, &mut deferred).await
+    let mut updated_title = TitleUpdate::Unchanged;
+    handle_user_turn_with_deferred(
+        context,
+        meter,
+        text,
+        id,
+        ops,
+        &mut deferred,
+        &mut updated_title,
+    )
+    .await
 }
 
 async fn handle_user_turn_with_deferred(
@@ -499,6 +565,7 @@ async fn handle_user_turn_with_deferred(
     id: Id,
     ops: &mut mpsc::Receiver<OpMsg>,
     deferred: &mut VecDeque<OpMsg>,
+    updated_title: &mut TitleUpdate,
 ) -> Option<VecDeque<(Id, String)>> {
     emit(context.events, id, Evt::TurnStart { turn_id: id });
     let pending = Arc::new(Mutex::new(VecDeque::new()));
@@ -521,6 +588,9 @@ async fn handle_user_turn_with_deferred(
                 TurnInput::Shutdown => return None,
                 TurnInput::Disconnect(name) => {
                     disconnect_mcp(context.settings, &name, context.info, context.events, id).await;
+                }
+                TurnInput::Rename(op_id, raw_title) => {
+                    apply_turn_rename(&raw_title, context, updated_title, op_id);
                 }
             }
         }
@@ -560,6 +630,9 @@ async fn handle_user_turn_with_deferred(
                 TurnInput::Disconnect(name) => {
                     disconnect_mcp(context.settings, &name, context.info, context.events, id)
                         .await;
+                }
+                TurnInput::Rename(op_id, raw_title) => {
+                    apply_turn_rename(&raw_title, context, updated_title, op_id);
                 }
             }
         }
@@ -1662,6 +1735,7 @@ async fn run_turn_inner(
         } else {
             None
         };
+        let transcript_edit_counts = edited.as_ref().map(|next| (messages.len(), next.len()));
         let queued_inputs = if ran_tool {
             drain_pending(pending)
         } else {
@@ -1704,6 +1778,13 @@ async fn run_turn_inner(
             added,
             edited,
         )?;
+        if let Some((before, after)) = transcript_edit_counts {
+            emit(
+                events,
+                id,
+                Evt::Info(format_transcript_edit_notice(before, after).into()),
+            );
+        }
         if done {
             return Ok(step);
         }
@@ -1814,6 +1895,11 @@ fn messages_equal(left: &[Message], right: &[Message]) -> bool {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
+}
+
+fn format_transcript_edit_notice(before: usize, after: usize) -> String {
+    let unit = if after == 1 { "message" } else { "messages" };
+    format!("Model edited the transcript ({before} -> {after} {unit}).")
 }
 
 fn apply_edited_transcript(
@@ -3621,6 +3707,184 @@ for raw in sys.stdin:
         Ok(())
     }
 
+    #[tokio::test]
+    async fn model_edit_emits_info_notice_with_message_counts() -> Result<()> {
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[
+            Message::user_text("old 1".into()),
+            Message::model("old 2".into()),
+        ])?;
+        let replacement = Message::user_text("short version".into());
+        let json = serde_json::to_string(&[&replacement])?;
+        let client = FakeModel {
+            command: format!("printf '%s' '{json}' > \"$FREEHAND_TRANSCRIPT\""),
+            requests: Mutex::default(),
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
+        let info = SessionInfo {
+            session_id: Id::ses(),
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: None,
+        };
+        let pending = empty_pending();
+        run_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &pending,
+        )
+        .await?;
+
+        let mut notices = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Evt::Info(text) = msg.event {
+                notices.push(text.to_string());
+            }
+        }
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice == "Model edited the transcript (3 -> 1 message)."),
+            "expected transcript edit info notice, got: {notices:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unchanged_transcript_does_not_emit_edit_notice() -> Result<()> {
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let client = FakeModel {
+            command: "true".into(),
+            requests: Mutex::default(),
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
+        let info = SessionInfo {
+            session_id: Id::ses(),
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: None,
+        };
+        let pending = empty_pending();
+        run_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &pending,
+        )
+        .await?;
+
+        let mut notices = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Evt::Info(text) = msg.event {
+                notices.push(text.to_string());
+            }
+        }
+        assert!(
+            !notices
+                .iter()
+                .any(|notice| notice.starts_with("Model edited the transcript")),
+            "unexpected transcript edit info notice: {notices:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_failure_on_model_edit_does_not_emit_edit_notice() -> Result<()> {
+        use crate::session_store::SessionStoreConfig;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let info = SessionInfo {
+            session_id: Id::ses(),
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let session_path = store.create_session(SessionMeta {
+            id: info.session_id,
+            created_at: Utc::now(),
+            cwd: info.cwd.clone(),
+            git_branch: None,
+            provider: "p".into(),
+            model: "m".into(),
+            effort: None,
+            title: None,
+        })?;
+        fs::remove_file(&session_path)?;
+
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let replacement = Message::user_text("short version".into());
+        let json = serde_json::to_string(&[&replacement])?;
+        let client = FakeModel {
+            command: format!("printf '%s' '{json}' > \"$FREEHAND_TRANSCRIPT\""),
+            requests: Mutex::default(),
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: Some(&store),
+        };
+        let pending = empty_pending();
+        let result = run_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &pending,
+        )
+        .await;
+        assert!(result.is_err());
+
+        let mut notices = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let Evt::Info(text) = msg.event {
+                notices.push(text.to_string());
+            }
+        }
+        assert!(
+            !notices
+                .iter()
+                .any(|notice| notice.starts_with("Model edited the transcript")),
+            "unexpected transcript edit info notice after failed save: {notices:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn interrupt_restores_last_good_transcript() -> Result<()> {
         let transcript = Transcript::new(1024 * 1024, 0)?;
@@ -3694,6 +3958,107 @@ for raw in sys.stdin:
                 ..
             }) if updated.model.id == "new-model" && updated.model.context_limit == Some(256_000)
         ));
+    }
+
+    #[tokio::test]
+    async fn rename_during_running_turn_updates_store_without_waiting() -> Result<()> {
+        use crate::session_store::SessionStoreConfig;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let info = SessionInfo {
+            session_id: Id::ses(),
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        store.create_session(SessionMeta {
+            id: info.session_id,
+            created_at: Utc::now(),
+            cwd: info.cwd.clone(),
+            git_branch: None,
+            provider: "test-provider".into(),
+            model: "test-model".into(),
+            effort: None,
+            title: Some("initial".into()),
+        })?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let client = FakeModel {
+            command: "sleep 0.2".into(),
+            requests: Mutex::default(),
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (ops_tx, mut ops_rx) = mpsc::channel(8);
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: Some(&store),
+        };
+        let rename_id = Id::op();
+        ops_tx
+            .send(OpMsg {
+                id: rename_id,
+                op: Op::UpdateSession(SessionUpdate {
+                    title: Some("renamed mid turn".into()),
+                    ..Default::default()
+                }),
+            })
+            .await?;
+
+        let mut deferred = VecDeque::new();
+        let mut updated_title = TitleUpdate::Unchanged;
+        let leftover = handle_user_turn_with_deferred(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &mut ops_rx,
+            &mut deferred,
+            &mut updated_title,
+        )
+        .await;
+        assert!(leftover.is_some());
+        assert_eq!(
+            updated_title,
+            TitleUpdate::Set(Some("renamed mid turn".into()))
+        );
+        assert_eq!(
+            store.load_transcript(&info.session_id)?.title.as_deref(),
+            Some("renamed mid turn")
+        );
+
+        let mut saw_updated = false;
+        let mut saw_wait = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg.event {
+                Evt::SessionUpdated(updated)
+                    if msg.parent == Some(rename_id)
+                        && updated.title.as_deref() == Some("renamed mid turn") =>
+                {
+                    saw_updated = true;
+                }
+                Evt::Info(text) if text.to_string() == "Wait for the running turn." => {
+                    saw_wait = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_updated, "expected SessionUpdated event during turn");
+        assert!(
+            !saw_wait,
+            "rename should not emit Wait for the running turn"
+        );
+        Ok(())
     }
 
     #[tokio::test]

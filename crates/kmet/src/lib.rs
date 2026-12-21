@@ -1514,7 +1514,19 @@ impl App {
                 .split_whitespace()
                 .next()
                 .unwrap_or_default();
-            if !matches!(command, "queue" | "queued" | "mcp" | "info") {
+            if !matches!(
+                command,
+                "queue"
+                    | "queued"
+                    | "mcp"
+                    | "info"
+                    | "rename"
+                    | "name"
+                    | "keybindings"
+                    | "keys"
+                    | "exit"
+                    | "quit"
+            ) {
                 self.push_entry(EntryKind::Info(
                     "Commands are not available while a turn is running.".into(),
                 ));
@@ -1600,7 +1612,7 @@ impl App {
             "session" | "sessions" => self.command_sessions(rest),
             "queue" | "queued" => self.command_queue(),
             "mcp" => self.command_mcp(),
-            "rename" => self.command_rename(rest),
+            "rename" | "name" => self.command_rename(rest),
             "resume" => self.command_resume(rest),
             "info" => {
                 self.command_info();
@@ -7975,6 +7987,20 @@ mod tests {
     }
 
     #[test]
+    fn transcript_edit_info_event_appears_in_tui_entries() {
+        let mut app = test_app();
+        app.input = "trim old history".into();
+        let _ = app.submit_input();
+
+        let notice = "Model edited the transcript (12 -> 4 messages).";
+        app.on_event(Evt::Info(notice.into()));
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Info(text) if text == notice
+        )));
+    }
+
+    #[test]
     fn direct_skill_invocation_with_and_without_arguments() -> Result<()> {
         let mut app = skill_app();
         app.set_input("/demo do thing\nnext line".into());
@@ -8168,6 +8194,62 @@ mod tests {
                     if text == "Commands are not available while a turn is running."
             )));
         }
+    }
+
+    #[test]
+    fn slash_rename_and_name_alias_run_immediately_while_busy_without_queueing() {
+        for state in [
+            RunState::Thinking,
+            RunState::ExecutingTool,
+            RunState::WaitingForTool,
+        ] {
+            for (cmd, expected_title) in [
+                ("/rename live session title", "live session title"),
+                ("/name aliased title", "aliased title"),
+            ] {
+                let mut app = busy_app_with_turn();
+                app.state = state;
+                app.set_input(cmd.into());
+                let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                assert!(matches!(
+                    action,
+                    Action::Send(ref op)
+                        if matches!(
+                            op.as_ref(),
+                            Op::UpdateSession(SessionUpdate {
+                                title: Some(title),
+                                ..
+                            }) if title == expected_title
+                        )
+                ));
+                assert_eq!(app.input, "");
+                assert_eq!(app.queued_message_count(), 0);
+                assert_eq!(app.session_name.as_deref(), Some(expected_title));
+                assert!(!app.entries.iter().any(|entry| matches!(
+                    &entry.kind,
+                    EntryKind::Info(text)
+                        if text == "Commands are not available while a turn is running."
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn slash_keybindings_and_exit_run_immediately_while_busy() {
+        let mut app = busy_app_with_turn();
+        app.state = RunState::ExecutingTool;
+        app.set_input("/keybindings".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+        assert_eq!(app.queued_message_count(), 0);
+
+        let mut app = busy_app_with_turn();
+        app.state = RunState::ExecutingTool;
+        app.set_input("/exit".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::Quit));
+        assert_eq!(app.queued_message_count(), 0);
     }
 
     #[test]

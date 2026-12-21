@@ -462,7 +462,7 @@ access and environment, not in a sandbox.
 - `/session` (or `/sessions`): open the session browser to filter, search content, switch sessions, or archive a session with `Ctrl+A`/`Delete` after confirmation
 - `/mcp`: list configured enabled MCP servers with a green dot for enabled and connected servers, open a server's tools, and disconnect it with `d`, `x`, or `Delete`
 - `/queue` (or `/queued`): open the queued messages list, also available with `Ctrl+Q` or the `show_queue` keybinding command while a turn runs. Use `Up`/`Down` to move, `Enter` to view the full original text, `d`/`Delete` to remove the selected item, `Ctrl+X`/`Ctrl+D` or `Shift+D` to remove all, and `Esc` to close. Multiline, duplicate, long, or similar-prefix messages ask for confirmation before removal, and removing all always asks. Items are tracked by queue id, not by text, so duplicate text stays safe. A message already handed to the agent cannot be removed. The widget refreshes its count and closes when the queue becomes empty
-- `/rename <name>`: rename the current session
+- `/rename <name>` (or `/name <name>`): rename the current session. It runs immediately even while a turn or tool call is running
 - `/resume [id]`: open the session browser without an id, or resume a saved session by id
 - `/info`: show current session id, model, effort, context usage, project, and branch. It opens immediately even while a turn or tool call is running. Press `y` in the popup to copy the info text
 - `/search <query>`: search session content

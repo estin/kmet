@@ -79,7 +79,7 @@ pub(crate) const COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "rename",
-        aliases: &[],
+        aliases: &["name"],
         args_hint: "<name>",
         description: "Rename the current session",
         takes_args: true,
@@ -428,6 +428,17 @@ impl SlashSuggest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_command_uses_name_as_alias() -> anyhow::Result<()> {
+        let spec =
+            find_command("rename").ok_or_else(|| anyhow::anyhow!("rename command should exist"))?;
+        assert_eq!(spec.name, "rename");
+        assert_eq!(spec.aliases, &["name"]);
+        assert_eq!(command_label(spec), "/rename (/name)");
+        assert_eq!(find_command("name").map(|found| found.name), Some("rename"));
+        Ok(())
+    }
 
     #[test]
     fn exit_command_uses_quit_as_alias() -> anyhow::Result<()> {
