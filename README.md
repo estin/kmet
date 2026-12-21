@@ -372,7 +372,9 @@ The `/keybindings` (or `/keys`) popup lists the same context sections as the reg
 
 ### Global
 
-Actions available in the composer and, where safe, in widgets: `C-c` `interrupt_or_quit`, `C-o` `toggle_output`, `C-q` `show_queue`, `C-t` `next_theme`, `A-.` `increase_effort`, `A-,` `decrease_effort`.
+Actions available in the composer and, where safe, in widgets: `C-c` `interrupt_or_quit` (interrupt once, press twice quickly to exit), `C-o` `toggle_output`, `C-q` `show_queue`, `C-t` `next_theme`, `A-.` `increase_effort`, `A-,` `decrease_effort`.
+
+Exit is configurable in `[keys]`: bind `exit` (alias `quit`) for direct exit, or `interrupt_or_quit` (alias `interrupt_or_exit`) for interrupt plus double-press exit. For example `"global:C-x" = "exit"` or `"composer:A-x" = "interrupt_or_quit"`.
 
 ### Composer
 
@@ -412,7 +414,7 @@ access and environment, not in a sandbox.
 - Paste large text into the composer: 5 or more lines or 300 or more characters collapse to a token such as `[Pasted text #1 +8 lines]`, and submit expands the original text
 - `Ctrl+Q`: open the queued messages list while a turn runs
 - `Esc`: interrupt a running turn or clear the draft
-- `Ctrl+C`: interrupt a running turn, or exit when idle
+- `Ctrl+C`: interrupt a running turn; press twice in a row to exit (or use `/exit`)
 - `Ctrl+T`: cycle Dark, Midnight, and Light themes
 - `Alt+.` / `Alt+,`: increase or decrease model reasoning effort
 - `PgUp` / `PgDn`: scroll the conversation
@@ -437,7 +439,7 @@ access and environment, not in a sandbox.
 - `/<name> [args]`: use a loaded skill directly
 - `/keybindings` (or `/keys`): view keybindings grouped by context in a read-only popup
 - `/help`: view all slash commands in a read-only popup
-- `/quit`: exit
+- `/exit` (or `/quit`): exit
 
 Quitting removes the temporary transcript when sessions are disabled. With sessions enabled, the transcript stays in the session store.
 

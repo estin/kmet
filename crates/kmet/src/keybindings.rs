@@ -353,9 +353,9 @@ impl KeyCommand {
         let command = match trimmed {
             "submit" => Self::Submit,
             "insert_newline" => Self::InsertNewline,
-            "interrupt_or_quit" => Self::InterruptOrQuit,
+            "interrupt_or_quit" | "interrupt_or_exit" => Self::InterruptOrQuit,
             "interrupt_or_clear" => Self::InterruptOrClear,
-            "quit" => Self::Quit,
+            "quit" | "exit" | "exit_kmet" => Self::Quit,
             "quit_if_empty" => Self::QuitIfEmpty,
             "open_editor" => Self::OpenEditor,
             "toggle_output" => Self::ToggleOutput,
@@ -477,7 +477,7 @@ impl KeyCommand {
             Self::InsertNewline => "insert_newline".into(),
             Self::InterruptOrQuit => "interrupt_or_quit".into(),
             Self::InterruptOrClear => "interrupt_or_clear".into(),
-            Self::Quit => "quit".into(),
+            Self::Quit => "exit".into(),
             Self::QuitIfEmpty => "quit_if_empty".into(),
             Self::OpenEditor => "open_editor".into(),
             Self::ToggleOutput => "toggle_output".into(),
@@ -546,7 +546,7 @@ impl KeyCommand {
             _ => match self {
                 Self::Submit => "Send the prompt".into(),
                 Self::InsertNewline => "Insert a newline".into(),
-                Self::InterruptOrQuit => "Interrupt running turn, or exit when idle".into(),
+                Self::InterruptOrQuit => "Interrupt running turn, or press twice to exit".into(),
                 Self::InterruptOrClear => "Interrupt running turn, or clear the draft".into(),
                 Self::Quit => "Exit Kmet".into(),
                 Self::QuitIfEmpty => "Exit when idle and draft is empty".into(),
@@ -1158,6 +1158,30 @@ fn parse_action_spec(spec: &KeyActionSpec) -> Result<Vec<KeyCommand>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_aliases_parse_and_default_ctrl_c_uses_interrupt_or_exit() -> Result<()> {
+        let interrupt = KeyCommand::parse("interrupt_or_exit")?;
+        assert_eq!(interrupt, KeyCommand::InterruptOrQuit);
+        assert_eq!(interrupt.label(), "interrupt_or_quit");
+
+        for alias in ["quit", "exit", "exit_kmet"] {
+            let command = KeyCommand::parse(alias)?;
+            assert_eq!(command, KeyCommand::Quit);
+            assert_eq!(command.label(), "exit");
+        }
+
+        let defaults = KeyBindings::defaults();
+        let resolved = defaults.resolve(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyContext::Composer,
+        );
+        assert_eq!(
+            resolved.map(|binding| (binding.commands, binding.context)),
+            Some((&[KeyCommand::InterruptOrQuit][..], KeyContext::Global))
+        );
+        Ok(())
+    }
 
     #[test]
     fn parses_helix_key_notation_and_normalizes_case() -> Result<()> {

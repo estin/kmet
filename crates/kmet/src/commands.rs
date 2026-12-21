@@ -183,8 +183,8 @@ pub(crate) const COMMANDS: &[SlashCommandSpec] = &[
         takes_args: false,
     },
     SlashCommandSpec {
-        name: "quit",
-        aliases: &["exit"],
+        name: "exit",
+        aliases: &["quit"],
         args_hint: "",
         description: "Exit Kmet",
         takes_args: false,
@@ -430,6 +430,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exit_command_uses_quit_as_alias() -> anyhow::Result<()> {
+        let spec =
+            find_command("exit").ok_or_else(|| anyhow::anyhow!("exit command should exist"))?;
+        assert_eq!(spec.name, "exit");
+        assert_eq!(spec.aliases, &["quit"]);
+        assert_eq!(command_label(spec), "/exit (/quit)");
+        assert_eq!(find_command("quit").map(|found| found.name), Some("exit"));
+
+        let suggest = SlashSuggest::default();
+        let skills = SkillCatalog::default();
+        let alias = suggest.matches("/qui", &skills);
+        assert_eq!(alias.first().map(SlashChoice::name), Some("exit"));
+        Ok(())
+    }
+
+    #[test]
     fn matches_rank_name_prefix_before_alias_and_substring() {
         let suggest = SlashSuggest::default();
         let skills = SkillCatalog::default();
@@ -440,7 +456,7 @@ mod tests {
         assert_eq!(m.first().map(SlashChoice::name), Some("model"));
 
         let alias = suggest.matches("/exi", &skills);
-        assert_eq!(alias.first().map(SlashChoice::name), Some("quit"));
+        assert_eq!(alias.first().map(SlashChoice::name), Some("exit"));
 
         let desc = suggest.matches("/clipboard", &skills);
         assert_eq!(desc.len(), 0);

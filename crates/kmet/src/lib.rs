@@ -304,6 +304,7 @@ struct PastedText {
 
 const PASTE_PLACEHOLDER_MIN_ROWS: usize = 5;
 const PASTE_PLACEHOLDER_MIN_CHARS: usize = 300;
+const EXIT_DOUBLE_PRESS_WINDOW: Duration = Duration::from_secs(1);
 
 pub(crate) struct App {
     base_request: SessionRequest,
@@ -328,6 +329,7 @@ pub(crate) struct App {
     pasted_texts: Vec<PastedText>,
     next_pasted_id: u64,
     pub(crate) queue_confirm: Option<QueueConfirm>,
+    exit_armed_at: Option<Instant>,
     mcp_servers: Vec<McpServerItem>,
     pub(crate) scroll: usize,
     pub(crate) follow_tail: bool,
@@ -397,6 +399,7 @@ impl App {
             pasted_texts: Vec::new(),
             next_pasted_id: 1,
             queue_confirm: None,
+            exit_armed_at: None,
             mcp_servers: Vec::new(),
             scroll: 0,
             follow_tail: true,
@@ -1112,23 +1115,28 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent) -> Action {
         self.selection = None;
         if self.archive_confirm.is_some() {
+            self.exit_armed_at = None;
             return self.handle_archive_confirm_key(key);
         }
         if self.queue_confirm.is_some() {
+            self.exit_armed_at = None;
             return self.handle_queue_confirm_key(key);
         }
         if self.widget.is_some() {
+            self.exit_armed_at = None;
             return self.handle_widget_key(key);
         }
         if !self.is_busy()
             && let Some(action) = self.handle_suggest_key(key)
         {
+            self.exit_armed_at = None;
             return action;
         }
         if let Some(resolved) = self.keybindings.resolve(key, KeyContext::Composer) {
             let commands = resolved.commands.to_vec();
             return self.execute_key_commands(&commands);
         }
+        self.exit_armed_at = None;
         if !key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
             && let KeyCode::Char(ch) = key.code
@@ -1299,17 +1307,30 @@ impl App {
         }
     }
 
+    fn interrupt_or_quit(&mut self) -> Action {
+        let now = Instant::now();
+        if let Some(armed_at) = self.exit_armed_at
+            && now.duration_since(armed_at) <= EXIT_DOUBLE_PRESS_WINDOW
+        {
+            self.exit_armed_at = None;
+            return Action::Quit;
+        }
+        self.exit_armed_at = Some(now);
+        if self.is_busy() {
+            Action::send(Op::Interrupt)
+        } else {
+            Action::None
+        }
+    }
+
     fn execute_key_command(&mut self, command: &KeyCommand) -> Action {
+        if !matches!(command, KeyCommand::InterruptOrQuit) {
+            self.exit_armed_at = None;
+        }
         match command {
             KeyCommand::Submit => return self.submit_input(),
             KeyCommand::InsertNewline => self.insert('\n'),
-            KeyCommand::InterruptOrQuit => {
-                return if self.is_busy() {
-                    Action::send(Op::Interrupt)
-                } else {
-                    Action::Quit
-                };
-            }
+            KeyCommand::InterruptOrQuit => return self.interrupt_or_quit(),
             KeyCommand::InterruptOrClear => {
                 if self.is_busy() {
                     return Action::send(Op::Interrupt);
@@ -1445,7 +1466,7 @@ impl App {
         let name = parts.next().unwrap_or_default().trim();
         let rest = parts.next().unwrap_or_default().trim();
         match name {
-            "quit" | "exit" => Action::Quit,
+            "exit" | "quit" => Action::Quit,
             "clear" | "new" => {
                 self.entries.clear();
                 self.queued_messages.clear();
@@ -2667,6 +2688,7 @@ impl App {
 
     /// Insert terminal bracketed-paste text. Large multiline pastes collapse to a token.
     pub(crate) fn handle_paste(&mut self, text: &str) -> Action {
+        self.exit_armed_at = None;
         if text.is_empty() || self.widget.is_some() {
             return Action::None;
         }
@@ -4691,6 +4713,111 @@ mod tests {
         app.state = RunState::Thinking;
         let action = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(matches!(action, Action::Send(op) if matches!(*op, Op::Interrupt)));
+    }
+
+    #[test]
+    fn double_ctrl_c_exits_when_idle_or_after_interrupting_a_turn() {
+        let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut app = test_app();
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+        assert!(app.exit_armed_at.is_some());
+        let action = app.handle_key(ctrl_c());
+        assert!(matches!(action, Action::Quit));
+        assert!(app.exit_armed_at.is_none());
+
+        let mut busy = busy_app_with_turn();
+        let action = busy.handle_key(ctrl_c());
+        assert!(matches!(action, Action::Send(op) if matches!(*op, Op::Interrupt)));
+        assert!(busy.exit_armed_at.is_some());
+        let action = busy.handle_key(ctrl_c());
+        assert!(matches!(action, Action::Quit));
+        assert!(busy.exit_armed_at.is_none());
+    }
+
+    #[test]
+    fn exit_double_press_requires_consecutive_recent_presses() {
+        let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+        // Typing another character resets the armed exit.
+        let mut app = test_app();
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            Action::None
+        ));
+        assert_eq!(app.input, "a");
+        assert!(app.exit_armed_at.is_none());
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+        assert!(matches!(app.handle_key(ctrl_c()), Action::Quit));
+
+        // Another key command resets the armed exit.
+        let mut app = test_app();
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            Action::None
+        ));
+        assert!(app.exit_armed_at.is_none());
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+
+        // A press outside the double-press window starts a fresh exit gesture.
+        let mut app = test_app();
+        app.exit_armed_at =
+            Instant::now().checked_sub(EXIT_DOUBLE_PRESS_WINDOW + Duration::from_millis(1));
+        assert!(app.exit_armed_at.is_some());
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+        assert!(app.exit_armed_at.is_some());
+        assert!(matches!(app.handle_key(ctrl_c()), Action::Quit));
+
+        // Pasting also resets the armed exit.
+        let mut app = test_app();
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+        let _ = app.handle_paste("pasted text");
+        assert!(app.exit_armed_at.is_none());
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+    }
+
+    #[test]
+    fn exit_keybindings_are_configurable_with_aliases() {
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "global:C-c".into(),
+            settings::KeyActionSpec::One("no_op".into()),
+        );
+        settings.keys.insert(
+            "global:C-x".into(),
+            settings::KeyActionSpec::One("exit".into()),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(matches!(action, Action::Quit));
+
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "composer:A-x".into(),
+            settings::KeyActionSpec::One("interrupt_or_exit".into()),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        let alt_x = || KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT);
+        assert!(matches!(app.handle_key(alt_x()), Action::None));
+        let action = app.handle_key(alt_x());
+        assert!(matches!(action, Action::Quit));
+    }
+
+    #[test]
+    fn slash_exit_and_quit_alias_request_quit() {
+        let mut app = test_app();
+        app.set_input("/exit".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::Quit));
+
+        let mut app = test_app();
+        app.set_input("/quit".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::Quit));
     }
 
     #[test]
