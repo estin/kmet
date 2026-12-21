@@ -286,19 +286,56 @@ preset = "dark" # dark, midnight, or light
 
 ## Keybindings
 
-Customize keys in `[keys]` using Helix notation (`C-` for Ctrl, `A-` for Alt, `S-` for Shift). Bind a key to a command name, a sequence of commands, `no_op` to unbind a default, or `:command` to run a slash command:
+Customize keys in `[keys]` using Helix notation (`C-` for Ctrl, `A-` for Alt, `S-` for Shift). Bind a key to a command name, a sequence of commands (a macro), `no_op` to unbind a default, or `:command` to run a slash command. Prefix a key with a context to scope it: `global:`, `shared:`, `composer:` (aliases `conversation:`, `main:`), `picker:`, `browser:`, `queue:`, or `popup:`. Unqualified keys keep the existing main-conversation behavior.
 
 ```toml
 [keys]
-"C-t" = "no_op"
+"C-t" = "no_op"                 # legacy unqualified main binding
 "A-t" = "next_theme"
-"C-p" = ":model"
-"C-s" = ":sessions"
-"C-q" = "show_queue"
-"C-k" = ["clear_input", ":clear"]
+"picker:C-j" = "move_down"
+"picker:C-k" = ["clear_query", "move_down"]
+"browser:tab" = "toggle_search"
+"browser:C-a" = "archive"
+"queue:D" = "queue_remove_all"
+"popup:g" = "home"
+"composer:C-g" = "open_editor"
+"global:C-q" = "show_queue"
+"shared:C-r" = "page_down"
 ```
 
-Run `/keybindings` (or `/keys`) in Kmet to inspect all active keybindings in a read-only popup.
+Every binding has a context. In a picker, browser, queue, or popup, key resolution is deterministic and uses this order:
+
+1. Active widget binding, for example `picker:C-j` or `queue:Del`
+2. Shared navigation binding, for example arrows, `PageUp`/`PageDown`, `Home`/`End`, `Esc`, or `Ctrl+C`
+3. Safe global binding, for example `Ctrl+T`, `Ctrl+O`, or effort shortcuts
+
+An explicit `no_op` in a higher layer stops resolution instead of falling through. Printable text in a picker or browser edits the query unless the active widget context binds that key first. Plain-character global bindings do not fire inside widgets, and a binding for another context never runs in the active widget. Invalid context/action pairs, such as `picker:C-a = "archive"`, are rejected at startup with a `Keybindings configuration` error and the defaults remain active. Macros are accepted when every command is valid in the binding context. Destructive bindings still go through the existing confirmation flow.
+
+The `/keybindings` (or `/keys`) popup lists the same context sections as the registry, with key, action, context, and description columns. `*` marks custom overrides; an unbound default is shown as `unbound *`.
+
+### Global
+
+Actions available in the composer and, where safe, in widgets: `C-c` `interrupt_or_quit`, `C-o` `toggle_output`, `C-q` `show_queue`, `C-t` `next_theme`, `A-.` `increase_effort`, `A-,` `decrease_effort`.
+
+### Composer
+
+Main conversation and prompt editor defaults: `ret` `submit`, `S-ret`/`A-ret`/`C-j` `insert_newline`, `esc` `interrupt_or_clear`, `C-d` `quit_if_empty`, `C-g` `open_editor`, cursor and history movement, `backspace`/`del`, and page scrolling.
+
+### Picker
+
+Model and skill picker defaults: `ret` `accept`, `left`/`right` `move_left`/`move_right` for the effort slider, `C-u` `clear_query`, `backspace` `delete_query_char`, plus shared navigation. `Tab` is not bound in this context, and printable characters edit the filter.
+
+### Browser
+
+Session and model browser defaults: `ret` `accept`, `tab` `toggle_search`, `C-a`/`del` `archive`, `C-u` `clear_query`, `backspace` `delete_query_char`, plus shared navigation. `archive` uses the session archive confirmation.
+
+### Queue
+
+Queued-messages list defaults: `ret`/`v` `show_details`, `q` `cancel`, `d`/`del` `queue_remove`, `D`/`C-x`/`C-d` `queue_remove_all`, `j`/`k` `move_down`/`move_up`, plus shared navigation. Removing multiline or ambiguous messages and removing all still use the queue confirmation.
+
+### Popup
+
+Read-only popup defaults: `ret`/`q` `cancel`, `j`/`k` `move_down`/`move_up`, `g`/`G` `home`/`end`, `C-u`/`C-d` `page_up`/`page_down`, plus shared navigation.
 
 ## Bash
 
@@ -335,7 +372,7 @@ access and environment, not in a sandbox.
 - `/skills`: list loaded skills in a read-only popup
 - `/skill <name> [args]`: use a loaded skill in the conversation
 - `/<name> [args]`: use a loaded skill directly
-- `/keybindings` (or `/keys`): view all active keybindings in a read-only popup
+- `/keybindings` (or `/keys`): view keybindings grouped by context in a read-only popup
 - `/help`: view all slash commands in a read-only popup
 - `/quit`: exit
 

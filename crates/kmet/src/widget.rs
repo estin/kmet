@@ -6,6 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::fuzzy::{
     NormalizedField, Query, WEIGHT_METADATA, WEIGHT_SEARCH, WEIGHT_TITLE, WEIGHT_VALUE,
 };
+use crate::keybindings::{KeyCommand, KeyContext};
 use crate::session_store::{SearchHit, SearchQuery, SessionSummary};
 
 /// Identifies which command owns an interactive widget.
@@ -203,12 +204,43 @@ impl InteractiveWidget {
         }
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
+    pub(crate) fn context(&self) -> KeyContext {
         match self {
-            Self::Picker(picker) => picker.handle_key(key),
-            Self::Browser(browser) => browser.handle_key(key),
-            Self::Queue(queue) => queue.handle_key(key),
-            Self::Popup(popup) => popup.handle_key(key),
+            Self::Picker(_) => KeyContext::Picker,
+            Self::Browser(_) => KeyContext::Browser,
+            Self::Queue(_) => KeyContext::Queue,
+            Self::Popup(_) => KeyContext::Popup,
+        }
+    }
+
+    pub(crate) fn accepts_text_input(&self) -> bool {
+        matches!(self, Self::Picker(_) | Self::Browser(_))
+    }
+
+    pub(crate) fn apply_command(&mut self, command: &KeyCommand) -> WidgetEvent {
+        match self {
+            Self::Picker(picker) => picker.apply_command(command),
+            Self::Browser(browser) => browser.apply_command(command),
+            Self::Queue(queue) => queue.apply_command(command),
+            Self::Popup(popup) => popup.apply_command(command),
+        }
+    }
+
+    pub(crate) fn apply_commands(&mut self, commands: &[KeyCommand]) -> WidgetEvent {
+        for command in commands {
+            let event = self.apply_command(command);
+            if !matches!(event, WidgetEvent::None) {
+                return event;
+            }
+        }
+        WidgetEvent::None
+    }
+
+    pub(crate) fn handle_text_input(&mut self, key: KeyEvent) -> WidgetEvent {
+        match self {
+            Self::Picker(picker) => picker.handle_text_input(key),
+            Self::Browser(browser) => browser.handle_text_input(key),
+            Self::Queue(_) | Self::Popup(_) => WidgetEvent::None,
         }
     }
 
@@ -301,27 +333,36 @@ impl Popup {
         self.scroll = self.scroll.min(max_scroll);
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('c') => return WidgetEvent::Cancel,
-                KeyCode::Char('u') => self.scroll_up(self.page_size),
-                KeyCode::Char('d') => self.scroll_down(self.page_size),
-                _ => {}
-            }
-            return WidgetEvent::None;
-        }
-        match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => return WidgetEvent::Cancel,
-            KeyCode::Up | KeyCode::Char('k') => self.scroll_up(1),
-            KeyCode::Down | KeyCode::Char('j') => self.scroll_down(1),
-            KeyCode::PageUp => self.scroll_up(self.page_size),
-            KeyCode::PageDown => self.scroll_down(self.page_size),
-            KeyCode::Home | KeyCode::Char('g') => self.scroll = 0,
-            KeyCode::End | KeyCode::Char('G') => {
+    pub(crate) fn apply_command(&mut self, command: &KeyCommand) -> WidgetEvent {
+        match command {
+            KeyCommand::Cancel => return WidgetEvent::Cancel,
+            KeyCommand::MoveUp => self.scroll_up(1),
+            KeyCommand::MoveDown => self.scroll_down(1),
+            KeyCommand::PageUp => self.scroll_up(self.page_size),
+            KeyCommand::PageDown => self.scroll_down(self.page_size),
+            KeyCommand::Home => self.scroll = 0,
+            KeyCommand::End => {
                 self.scroll = self.rows.len().saturating_sub(self.page_size);
             }
             _ => {}
+        }
+        WidgetEvent::None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
+        let bindings = crate::keybindings::KeyBindings::defaults();
+        if let Some(resolved) = bindings.resolve(key, KeyContext::Popup) {
+            if resolved.context == KeyContext::Global {
+                return WidgetEvent::None;
+            }
+            for command in resolved.commands {
+                let event = self.apply_command(command);
+                if !matches!(event, WidgetEvent::None) {
+                    return event;
+                }
+            }
+            return WidgetEvent::None;
         }
         WidgetEvent::None
     }
@@ -404,75 +445,75 @@ impl QueueWidget {
         self.scroll = self.scroll.min(max_scroll);
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        if ctrl && key.code == KeyCode::Char('c') {
-            return WidgetEvent::Cancel;
-        }
-        if self.detail_open {
-            match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('v' | 'q') => {
+    pub(crate) fn apply_command(&mut self, command: &KeyCommand) -> WidgetEvent {
+        match command {
+            KeyCommand::Cancel => {
+                if self.detail_open {
                     self.detail_open = false;
                     self.detail_scroll = 0;
+                    return WidgetEvent::None;
                 }
-                KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
-                    self.detail_scroll = self.detail_scroll.saturating_sub(1);
-                }
-                KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
-                    self.detail_scroll = self.detail_scroll.saturating_add(1);
-                }
-                KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(10),
-                KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(10),
-                KeyCode::Home => self.detail_scroll = 0,
-                _ => {}
+                return WidgetEvent::Cancel;
             }
-            return WidgetEvent::None;
-        }
-        if key.code == KeyCode::Esc || (!ctrl && !alt && key.code == KeyCode::Char('q')) {
-            return WidgetEvent::Cancel;
-        }
-        if (ctrl && matches!(key.code, KeyCode::Char('x' | 'd')))
-            || (!ctrl && !alt && key.code == KeyCode::Char('D'))
-        {
-            return if self.items.is_empty() {
-                WidgetEvent::None
-            } else {
-                WidgetEvent::QueueRemoveAll
-            };
-        }
-        if ctrl {
-            match key.code {
-                KeyCode::Char('p' | 'k') => self.move_selection(-1),
-                KeyCode::Char('n' | 'j') => self.move_selection(1),
-                _ => {}
-            }
-            return WidgetEvent::None;
-        }
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') if !alt => self.move_selection(-1),
-            KeyCode::Down | KeyCode::Char('j') if !alt => self.move_selection(1),
-            KeyCode::PageUp => self.move_selection(-10),
-            KeyCode::PageDown => self.move_selection(10),
-            KeyCode::Home => {
-                self.selected = 0;
-                self.scroll = 0;
-            }
-            KeyCode::End => {
-                if !self.items.is_empty() {
-                    self.selected = self.items.len() - 1;
-                }
-            }
-            KeyCode::Enter | KeyCode::Char('v') if !alt => {
-                if !self.items.is_empty() {
+            KeyCommand::ShowDetails => {
+                if self.detail_open {
+                    self.detail_open = false;
+                    self.detail_scroll = 0;
+                } else if !self.items.is_empty() {
                     self.detail_open = true;
                     self.detail_scroll = 0;
                 }
             }
-            KeyCode::Delete | KeyCode::Char('d') if !alt => {
-                if let Some(item) = self.selected_item() {
+            KeyCommand::QueueRemove => {
+                if !self.detail_open
+                    && let Some(item) = self.selected_item()
+                {
                     return WidgetEvent::QueueRemove { id: item.id };
                 }
+            }
+            KeyCommand::QueueRemoveAll => {
+                if !self.detail_open && !self.items.is_empty() {
+                    return WidgetEvent::QueueRemoveAll;
+                }
+            }
+            KeyCommand::MoveUp => {
+                if self.detail_open {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                } else {
+                    self.move_selection(-1);
+                }
+            }
+            KeyCommand::MoveDown => {
+                if self.detail_open {
+                    self.detail_scroll = self.detail_scroll.saturating_add(1);
+                } else {
+                    self.move_selection(1);
+                }
+            }
+            KeyCommand::PageUp => {
+                if self.detail_open {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(10);
+                } else {
+                    self.move_selection(-10);
+                }
+            }
+            KeyCommand::PageDown => {
+                if self.detail_open {
+                    self.detail_scroll = self.detail_scroll.saturating_add(10);
+                } else {
+                    self.move_selection(10);
+                }
+            }
+            KeyCommand::Home => {
+                if self.detail_open {
+                    self.detail_scroll = 0;
+                } else {
+                    self.selected = 0;
+                    self.scroll = 0;
+                }
+            }
+            KeyCommand::End if !self.detail_open && !self.items.is_empty() => {
+                self.selected = self.items.len() - 1;
             }
             _ => {}
         }
@@ -645,49 +686,32 @@ impl Picker {
         self.scroll = self.scroll.min(max_scroll);
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
-        if key.code == KeyCode::Esc
-            || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'))
-        {
+    pub(crate) fn apply_command(&mut self, command: &KeyCommand) -> WidgetEvent {
+        if matches!(command, KeyCommand::Cancel) {
             return WidgetEvent::Cancel;
         }
-
         if !matches!(self.state, PickerState::Ready) {
             return WidgetEvent::None;
         }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('p' | 'k') => self.move_selection(-1),
-                KeyCode::Char('n' | 'j') => self.move_selection(1),
-                KeyCode::Char('u') => {
-                    self.filter.clear();
-                    self.apply_filter(true);
-                }
-                _ => {}
-            }
-            return WidgetEvent::None;
-        }
-
-        match key.code {
-            KeyCode::Up => self.move_selection(-1),
-            KeyCode::Down => self.move_selection(1),
-            KeyCode::PageUp => self.move_selection(-5),
-            KeyCode::PageDown => self.move_selection(5),
-            KeyCode::Home => {
+        match command {
+            KeyCommand::MoveUp => self.move_selection(-1),
+            KeyCommand::MoveDown => self.move_selection(1),
+            KeyCommand::PageUp => self.move_selection(-5),
+            KeyCommand::PageDown => self.move_selection(5),
+            KeyCommand::Home => {
                 self.selected = 0;
                 self.scroll = 0;
                 self.sync_effort();
             }
-            KeyCode::End => {
+            KeyCommand::End => {
                 if !self.filtered.is_empty() {
                     self.selected = self.filtered.len() - 1;
                     self.sync_effort();
                 }
             }
-            KeyCode::Left => self.move_effort(-1),
-            KeyCode::Right => self.move_effort(1),
-            KeyCode::Enter => {
+            KeyCommand::MoveLeft => self.move_effort(-1),
+            KeyCommand::MoveRight => self.move_effort(1),
+            KeyCommand::Accept => {
                 if let Some(&item_index) = self.filtered.get(self.selected)
                     && let Some(item) = self.items.get(item_index)
                 {
@@ -698,17 +722,49 @@ impl Picker {
                     };
                 }
             }
-            KeyCode::Backspace => {
+            KeyCommand::DeleteQueryChar => {
                 self.filter.pop();
                 self.apply_filter(false);
             }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.filter.push(ch);
-                self.apply_filter(false);
+            KeyCommand::ClearQuery => {
+                self.filter.clear();
+                self.apply_filter(true);
             }
             _ => {}
         }
         WidgetEvent::None
+    }
+
+    pub(crate) fn handle_text_input(&mut self, key: KeyEvent) -> WidgetEvent {
+        if !matches!(self.state, PickerState::Ready) {
+            return WidgetEvent::None;
+        }
+        if !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && let KeyCode::Char(ch) = key.code
+        {
+            self.filter.push(ch);
+            self.apply_filter(false);
+        }
+        WidgetEvent::None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
+        let bindings = crate::keybindings::KeyBindings::defaults();
+        if let Some(resolved) = bindings.resolve(key, KeyContext::Picker) {
+            if resolved.context == KeyContext::Global {
+                return WidgetEvent::None;
+            }
+            for command in resolved.commands {
+                let event = self.apply_command(command);
+                if !matches!(event, WidgetEvent::None) {
+                    return event;
+                }
+            }
+            return WidgetEvent::None;
+        }
+        self.handle_text_input(key)
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -1020,62 +1076,40 @@ impl Browser {
         self.scroll = self.scroll.min(max_scroll);
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
-        if key.code == KeyCode::Esc
-            || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'))
-        {
+    pub(crate) fn apply_command(&mut self, command: &KeyCommand) -> WidgetEvent {
+        if matches!(command, KeyCommand::Cancel) {
             return WidgetEvent::Cancel;
         }
-
         if !matches!(self.state, BrowserState::Ready) {
             return WidgetEvent::None;
         }
-
-        let session_archive = self.target == WidgetTarget::Session
-            && ((key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('a'))
-                || (key.code == KeyCode::Delete
-                    && !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT)));
-        if session_archive {
-            if let Some(item) = self.selected_item() {
-                return WidgetEvent::Archive {
-                    target: self.target,
-                    value: item.value.clone(),
-                };
+        match command {
+            KeyCommand::Archive | KeyCommand::DeleteSelected => {
+                if self.target == WidgetTarget::Session
+                    && let Some(item) = self.selected_item()
+                {
+                    return WidgetEvent::Archive {
+                        target: self.target,
+                        value: item.value.clone(),
+                    };
+                }
             }
-            return WidgetEvent::None;
-        }
-
-        if key.code == KeyCode::Tab && self.supports_search {
-            return self.toggle_mode();
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('p' | 'k') => self.move_selection(-1),
-                KeyCode::Char('n' | 'j') => self.move_selection(1),
-                KeyCode::Char('u') => return self.clear_query(),
-                _ => {}
-            }
-            return WidgetEvent::None;
-        }
-
-        match key.code {
-            KeyCode::Up => self.move_selection(-1),
-            KeyCode::Down => self.move_selection(1),
-            KeyCode::PageUp => self.move_selection(-10),
-            KeyCode::PageDown => self.move_selection(10),
-            KeyCode::Home => {
+            KeyCommand::ToggleSearch => return self.toggle_mode(),
+            KeyCommand::MoveUp => self.move_selection(-1),
+            KeyCommand::MoveDown => self.move_selection(1),
+            KeyCommand::PageUp => self.move_selection(-10),
+            KeyCommand::PageDown => self.move_selection(10),
+            KeyCommand::Home => {
                 self.selected = 0;
                 self.scroll = 0;
             }
-            KeyCode::End => {
+            KeyCommand::End => {
                 let count = self.visible_len();
                 if count > 0 {
                     self.selected = count - 1;
                 }
             }
-            KeyCode::Enter => {
+            KeyCommand::Accept => {
                 if let Some(item) = self.selected_item() {
                     return WidgetEvent::Select {
                         target: self.target,
@@ -1084,17 +1118,46 @@ impl Browser {
                     };
                 }
             }
-            KeyCode::Backspace => {
+            KeyCommand::DeleteQueryChar => {
                 self.query.pop();
                 return self.on_query_changed();
             }
-            KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::ALT) => {
-                self.query.push(ch);
-                return self.on_query_changed();
-            }
+            KeyCommand::ClearQuery => return self.clear_query(),
             _ => {}
         }
         WidgetEvent::None
+    }
+
+    pub(crate) fn handle_text_input(&mut self, key: KeyEvent) -> WidgetEvent {
+        if !matches!(self.state, BrowserState::Ready) {
+            return WidgetEvent::None;
+        }
+        if !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && let KeyCode::Char(ch) = key.code
+        {
+            self.query.push(ch);
+            return self.on_query_changed();
+        }
+        WidgetEvent::None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
+        let bindings = crate::keybindings::KeyBindings::defaults();
+        if let Some(resolved) = bindings.resolve(key, KeyContext::Browser) {
+            if resolved.context == KeyContext::Global {
+                return WidgetEvent::None;
+            }
+            for command in resolved.commands {
+                let event = self.apply_command(command);
+                if !matches!(event, WidgetEvent::None) {
+                    return event;
+                }
+            }
+            return WidgetEvent::None;
+        }
+        self.handle_text_input(key)
     }
 
     fn toggle_mode(&mut self) -> WidgetEvent {

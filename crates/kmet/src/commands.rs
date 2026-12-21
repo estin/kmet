@@ -109,7 +109,7 @@ pub(crate) const COMMANDS: &[SlashCommandSpec] = &[
         name: "keybindings",
         aliases: &["keys"],
         args_hint: "",
-        description: "View active keybindings in a read-only popup",
+        description: "View keybindings grouped by context",
         takes_args: false,
     },
     SlashCommandSpec {

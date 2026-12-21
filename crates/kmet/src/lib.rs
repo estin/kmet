@@ -52,7 +52,7 @@ use client::Client;
 use commands::SlashSuggest;
 use headless::OutputFormat;
 use history::PromptHistory;
-use keybindings::{KeyBindings, KeyCommand};
+use keybindings::{KeyBindings, KeyCommand, KeyContext};
 use session_store::{
     ExportFormat, ListFilter, LoadedSession, SearchHit, SearchQuery, SessionStore,
     SessionStoreConfig, SessionSummary,
@@ -1022,47 +1022,17 @@ impl App {
         if self.queue_confirm.is_some() {
             return self.handle_queue_confirm_key(key);
         }
-        if let Some(widget) = self.widget.as_mut() {
-            return match widget.handle_key(key) {
-                WidgetEvent::None => Action::None,
-                WidgetEvent::Cancel => {
-                    self.widget = None;
-                    Action::None
-                }
-                WidgetEvent::Select {
-                    target,
-                    value,
-                    effort,
-                } => {
-                    self.widget = None;
-                    self.apply_widget_selection(target, &value, effort)
-                }
-                WidgetEvent::Archive { target, value } => {
-                    self.begin_archive(target, &value);
-                    Action::None
-                }
-                WidgetEvent::QueueRemove { id } => self.request_queue_remove(id),
-                WidgetEvent::QueueRemoveAll => self.request_queue_remove_all(),
-                WidgetEvent::Search { target, query } => self.start_widget_search(target, &query),
-            };
+        if self.widget.is_some() {
+            return self.handle_widget_key(key);
         }
         if !self.is_busy()
             && let Some(action) = self.handle_suggest_key(key)
         {
             return action;
         }
-        if let Some(commands) = self.keybindings.lookup(key).map(<[KeyCommand]>::to_vec) {
-            let mut action = Action::None;
-            for command in commands {
-                let next = self.execute_key_command(&command);
-                if !matches!(next, Action::None) {
-                    action = next;
-                    if matches!(action, Action::Quit) {
-                        return action;
-                    }
-                }
-            }
-            return action;
+        if let Some(resolved) = self.keybindings.resolve(key, KeyContext::Composer) {
+            let commands = resolved.commands.to_vec();
+            return self.execute_key_commands(&commands);
         }
         if !key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
@@ -1071,6 +1041,75 @@ impl App {
             self.insert(ch);
         }
         Action::None
+    }
+
+    fn handle_widget_key(&mut self, key: KeyEvent) -> Action {
+        let Some(context) = self.widget.as_ref().map(InteractiveWidget::context) else {
+            return Action::None;
+        };
+        if let Some(resolved) = self.keybindings.resolve(key, context) {
+            let source = resolved.context;
+            let commands = resolved.commands.to_vec();
+            if source == KeyContext::Global {
+                return self.execute_key_commands(&commands);
+            }
+            let event = match self.widget.as_mut() {
+                Some(widget) => widget.apply_commands(&commands),
+                None => WidgetEvent::None,
+            };
+            return self.apply_widget_event(event);
+        }
+        if self
+            .widget
+            .as_ref()
+            .is_some_and(InteractiveWidget::accepts_text_input)
+        {
+            let event = match self.widget.as_mut() {
+                Some(widget) => widget.handle_text_input(key),
+                None => WidgetEvent::None,
+            };
+            return self.apply_widget_event(event);
+        }
+        Action::None
+    }
+
+    fn execute_key_commands(&mut self, commands: &[KeyCommand]) -> Action {
+        let mut action = Action::None;
+        for command in commands {
+            let next = self.execute_key_command(command);
+            if !matches!(next, Action::None) {
+                action = next;
+                if matches!(action, Action::Quit) {
+                    return action;
+                }
+            }
+        }
+        action
+    }
+
+    fn apply_widget_event(&mut self, event: WidgetEvent) -> Action {
+        match event {
+            WidgetEvent::None => Action::None,
+            WidgetEvent::Cancel => {
+                self.widget = None;
+                Action::None
+            }
+            WidgetEvent::Select {
+                target,
+                value,
+                effort,
+            } => {
+                self.widget = None;
+                self.apply_widget_selection(target, &value, effort)
+            }
+            WidgetEvent::Archive { target, value } => {
+                self.begin_archive(target, &value);
+                Action::None
+            }
+            WidgetEvent::QueueRemove { id } => self.request_queue_remove(id),
+            WidgetEvent::QueueRemoveAll => self.request_queue_remove_all(),
+            WidgetEvent::Search { target, query } => self.start_widget_search(target, &query),
+        }
     }
 
     fn handle_suggest_key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -1185,7 +1224,24 @@ impl App {
             KeyCommand::QuitIfEmpty if self.input.is_empty() && !self.is_busy() => {
                 return Action::Quit;
             }
-            KeyCommand::QuitIfEmpty | KeyCommand::NoOp => {}
+            KeyCommand::QuitIfEmpty
+            | KeyCommand::NoOp
+            | KeyCommand::MoveUp
+            | KeyCommand::MoveDown
+            | KeyCommand::PageUp
+            | KeyCommand::PageDown
+            | KeyCommand::Home
+            | KeyCommand::End
+            | KeyCommand::Accept
+            | KeyCommand::Cancel
+            | KeyCommand::ClearQuery
+            | KeyCommand::DeleteQueryChar
+            | KeyCommand::ToggleSearch
+            | KeyCommand::Archive
+            | KeyCommand::DeleteSelected
+            | KeyCommand::QueueRemove
+            | KeyCommand::QueueRemoveAll
+            | KeyCommand::ShowDetails => {}
             KeyCommand::OpenEditor => return Action::OpenEditor,
             KeyCommand::ToggleOutput => self.toggle_all_output(),
             KeyCommand::NextTheme => self.next_theme(),
@@ -1737,31 +1793,48 @@ impl App {
     }
 
     fn command_keybindings(&mut self) {
-        let rows = self
-            .keybindings
-            .entries()
-            .into_iter()
-            .map(|entry| PopupRow {
+        let mut rows = Vec::new();
+        for section in self.keybindings.documentation_sections() {
+            rows.push(PopupRow {
                 cells: vec![
-                    entry.key,
-                    if entry.custom {
-                        format!("{} *", entry.command)
-                    } else {
-                        entry.command
-                    },
-                    entry.description,
+                    format!("── {} ──", section.context.title()),
+                    String::new(),
+                    String::new(),
+                    String::new(),
                 ],
-                custom: entry.custom,
-            })
-            .collect();
+                custom: false,
+            });
+            for entry in section.entries {
+                rows.push(PopupRow {
+                    cells: vec![
+                        entry.key,
+                        if entry.custom {
+                            format!("{} *", entry.command)
+                        } else {
+                            entry.command
+                        },
+                        entry.context,
+                        entry.description,
+                    ],
+                    custom: entry.custom,
+                });
+            }
+        }
         let columns = vec![
-            BrowserColumn::fixed("Key", 12),
-            BrowserColumn::fixed("Command", 24),
+            BrowserColumn::fixed("Key", 14),
+            BrowserColumn::fixed("Action", 26),
+            BrowserColumn::fixed("Context", 10),
             BrowserColumn::fill("Description"),
         ];
         self.widget = Some(InteractiveWidget::Popup(
-            Popup::new("Keybindings", "No active keybindings.", columns, rows).with_footer_hint(
-                "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/q close · * custom",
+            Popup::new(
+                "Keybindings · Esc/q close",
+                "No active keybindings.",
+                columns,
+                rows,
+            )
+            .with_footer_hint(
+                "widget→shared→global · Global Composer Picker Browser Queue Popup · * custom",
             ),
         ));
     }
@@ -6208,6 +6281,349 @@ mod tests {
         // C-p runs :keybindings and opens the read-only popup.
         app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
         assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn widget_scoped_bindings_apply_only_in_their_widget_and_support_macros() -> Result<()> {
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "picker:j".into(),
+            settings::KeyActionSpec::One("move_down".into()),
+        );
+        settings.keys.insert(
+            "picker:C-k".into(),
+            settings::KeyActionSpec::Many(vec!["clear_query".into(), "move_down".into()]),
+        );
+        settings.keys.insert(
+            "browser:C-j".into(),
+            settings::KeyActionSpec::One("move_up".into()),
+        );
+        settings.keys.insert(
+            "browser:z".into(),
+            settings::KeyActionSpec::One("archive".into()),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+
+        let picker_items = vec![
+            PickerItem {
+                value: "one".into(),
+                label: "one".into(),
+                detail: None,
+                active: false,
+                supported_efforts: None,
+                effort: None,
+            },
+            PickerItem {
+                value: "two".into(),
+                label: "two".into(),
+                detail: None,
+                active: false,
+                supported_efforts: None,
+                effort: None,
+            },
+            PickerItem {
+                value: "three".into(),
+                label: "three".into(),
+                detail: None,
+                active: false,
+                supported_efforts: None,
+                effort: None,
+            },
+        ];
+        app.widget = Some(InteractiveWidget::Picker(Picker::ready(
+            WidgetTarget::Model,
+            "Select model",
+            "No models",
+            picker_items,
+        )));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let Some(InteractiveWidget::Picker(picker)) = app.widget.as_ref() else {
+            bail!("picker should stay open");
+        };
+        assert_eq!(picker.selected, 1);
+        assert_eq!(picker.filter, "");
+
+        for ch in "zzz".chars() {
+            let _ = app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let Some(InteractiveWidget::Picker(picker)) = app.widget.as_ref() else {
+            bail!("picker should stay open");
+        };
+        assert_eq!(picker.filtered, Vec::<usize>::new());
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        let Some(InteractiveWidget::Picker(picker)) = app.widget.as_ref() else {
+            bail!("picker should stay open");
+        };
+        assert_eq!(picker.filter, "");
+        assert_eq!(picker.selected, 1);
+
+        let session_id = Id::new("session-widget-1");
+        let browser = Browser::new(
+            WidgetTarget::Session,
+            "Sessions",
+            "No sessions",
+            "No matches",
+            vec![BrowserColumn::fill("Name")],
+            true,
+            vec![BrowserItem {
+                value: session_id.to_string(),
+                cells: vec!["Widget session".into()],
+                subtitle: None,
+                detail: None,
+                hover_detail: None,
+                search_text: String::new(),
+                active: false,
+            }],
+        );
+        app.active_session = None;
+        app.widget = Some(InteractiveWidget::Browser(browser));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        let Some(InteractiveWidget::Browser(browser)) = app.widget.as_ref() else {
+            bail!("browser should stay open");
+        };
+        assert_eq!(browser.query, "j");
+        assert_eq!(browser.selected, 0);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(app.archive_confirm.is_some());
+        assert!(matches!(app.widget, Some(InteractiveWidget::Browser(_))));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.archive_confirm.is_none());
+        assert!(matches!(app.widget, Some(InteractiveWidget::Browser(_))));
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.widget = Some(InteractiveWidget::Browser(Browser::new(
+            WidgetTarget::Model,
+            "Models",
+            "No models",
+            "No matches",
+            vec![BrowserColumn::fill("Name")],
+            false,
+            vec![],
+        )));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        let Some(InteractiveWidget::Browser(browser)) = app.widget.as_ref() else {
+            bail!("model browser should stay open");
+        };
+        assert_eq!(browser.query, "j");
+        Ok(())
+    }
+
+    #[test]
+    fn widget_keybinding_precedence_blocks_unrelated_global_actions() -> Result<()> {
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "picker:up".into(),
+            settings::KeyActionSpec::One("move_down".into()),
+        );
+        settings.keys.insert(
+            "shared:down".into(),
+            settings::KeyActionSpec::One("move_up".into()),
+        );
+        settings.keys.insert(
+            "global:x".into(),
+            settings::KeyActionSpec::One("next_theme".into()),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        let initial_theme = app.theme().name.clone();
+        app.widget = Some(InteractiveWidget::Picker(Picker::ready(
+            WidgetTarget::Model,
+            "Select model",
+            "No models",
+            vec![
+                PickerItem {
+                    value: "one".into(),
+                    label: "one".into(),
+                    detail: None,
+                    active: false,
+                    supported_efforts: None,
+                    effort: None,
+                },
+                PickerItem {
+                    value: "two".into(),
+                    label: "two".into(),
+                    detail: None,
+                    active: false,
+                    supported_efforts: None,
+                    effort: None,
+                },
+            ],
+        )));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        let Some(InteractiveWidget::Picker(picker)) = app.widget.as_ref() else {
+            bail!("picker should stay open");
+        };
+        assert_eq!(picker.selected, 1);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let Some(InteractiveWidget::Picker(picker)) = app.widget.as_ref() else {
+            bail!("picker should stay open");
+        };
+        assert_eq!(picker.selected, 0);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let Some(InteractiveWidget::Picker(picker)) = app.widget.as_ref() else {
+            bail!("picker should stay open");
+        };
+        assert_eq!(picker.filter, "x");
+        assert_eq!(app.theme().name, initial_theme);
+
+        app.widget = Some(InteractiveWidget::Popup(Popup::new(
+            "Info",
+            "Empty",
+            vec![BrowserColumn::fill("Field")],
+            vec![],
+        )));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(app.theme().name, initial_theme);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_ne!(app.theme().name, initial_theme);
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.widget.is_none());
+
+        let mut invalid = Settings::default();
+        invalid.keys.insert(
+            "picker:C-a".into(),
+            settings::KeyActionSpec::One("archive".into()),
+        );
+        let app = App::new(Path::new("/tmp/kmet"), &invalid, SessionRequest::default());
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Error(message)
+                if message.contains("Keybindings configuration")
+                    && message.contains("not valid in picker context")
+        )));
+        assert!(
+            app.keybindings
+                .resolve(
+                    KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+                    KeyContext::Composer
+                )
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn widget_scoped_destructive_actions_keep_confirmation_flow() -> Result<()> {
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "queue:z".into(),
+            settings::KeyActionSpec::One("queue_remove".into()),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        app.set_input("first turn".into());
+        let _ = app.submit_input();
+        let _ = queue_message_for_test(&mut app, "line one\nline two");
+        app.set_input("/queue".into());
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        let Some(confirm) = app.queue_confirm.as_ref() else {
+            bail!("queue destructive binding should ask for confirmation");
+        };
+        assert!(confirm.question.contains("multiline queued message"));
+        assert_eq!(app.queued_message_count(), 1);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(app.queued_message_count(), 1);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(app.queue_confirm.is_some());
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert_eq!(app.queued_message_count(), 0);
+        assert!(app.widget.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn keybindings_popup_documents_context_sections_and_readme_matches() -> Result<()> {
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "browser:tab".into(),
+            settings::KeyActionSpec::One("no_op".into()),
+        );
+        settings.keys.insert(
+            "picker:C-k".into(),
+            settings::KeyActionSpec::Many(vec!["clear_query".into(), "move_down".into()]),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        let _ = app.handle_slash_command("keybindings");
+        let Some(InteractiveWidget::Popup(popup)) = app.widget.as_ref() else {
+            bail!("keybindings popup should open");
+        };
+        let headings: Vec<String> = popup
+            .rows
+            .iter()
+            .filter_map(|row| row.cells.first().cloned())
+            .filter(|cell| cell.starts_with("──"))
+            .collect();
+        for title in ["Global", "Composer", "Picker", "Browser", "Queue", "Popup"] {
+            assert!(
+                headings.iter().any(|heading| heading.contains(title)),
+                "missing {title} heading in popup"
+            );
+        }
+        assert!(popup.rows.iter().any(|row| row.cells.len() == 4
+            && row.cells[1].contains("unbound")
+            && row.cells[2] == "browser"
+            && row.custom));
+        assert!(popup.rows.iter().any(|row| row.cells.len() == 4
+            && row.cells[1] == "clear_query, move_down *"
+            && row.cells[2] == "picker"
+            && row.custom));
+        assert!(popup.rows.iter().any(|row| row.cells.len() == 4
+            && row.cells[2] == "shared"
+            && row.cells[1] == "move_up"));
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 160))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        for needle in [
+            "Key",
+            "Action",
+            "Context",
+            "Description",
+            "Global",
+            "Composer",
+            "Picker",
+            "Browser",
+            "Queue",
+            "Popup",
+            "unbound *",
+            "clear_query, move_down *",
+            "widget→shared→global",
+            "Global Composer Picker Browser Queue Popup",
+        ] {
+            assert!(rendered.contains(needle), "popup missing {needle}");
+        }
+
+        let readme = include_str!("../../../README.md");
+        for heading in [
+            "### Global",
+            "### Composer",
+            "### Picker",
+            "### Browser",
+            "### Queue",
+            "### Popup",
+        ] {
+            assert!(readme.contains(heading), "README missing {heading}");
+        }
+        for needle in [
+            "Active widget binding",
+            "Shared navigation binding",
+            "Safe global binding",
+            "picker:",
+            "browser:",
+            "queue:",
+            "popup:",
+            "shared:",
+            "composer:",
+            "global:",
+        ] {
+            assert!(readme.contains(needle), "README missing {needle}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub struct Settings {
     #[builder(default)]
     pub theme: ThemeSettings,
     /// Helix-style keybinding overrides mapping key notation to command(s).
+    /// Keys can be context-qualified, for example `"picker:C-j"` or `"browser:C-a"`.
     #[builder(default)]
     pub keys: BTreeMap<String, KeyActionSpec>,
     /// Skill discovery roots and enable switch.
