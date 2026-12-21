@@ -11,6 +11,7 @@ pub(crate) mod browser;
 pub(crate) mod composer;
 pub(crate) mod confirm;
 pub(crate) mod key_hints;
+pub(crate) mod logs;
 pub(crate) mod markdown;
 pub(crate) mod mcp;
 pub(crate) mod message;

@@ -43,6 +43,7 @@ use crate::{
     context::{
         BASH_TOOL_NAME, PrefixInputs, StablePrefix, assemble_request, split_editable_and_recent,
     },
+    logging::SessionLogger,
     models_dev::SharedCatalog,
     session_store::{
         ReplaceReason, SessionMeta, SessionStore, create_dir_private, validate_messages,
@@ -74,6 +75,7 @@ struct AgentSettings {
     skills: Arc<SkillCatalog>,
     retry: RetrySettings,
     mcp: McpAgentSettings,
+    logger: SessionLogger,
 }
 
 fn emit(events: &Events, id: Id, event: Evt) {
@@ -128,6 +130,7 @@ pub fn start(
     store: Option<Arc<SessionStore>>,
     skills: Arc<SkillCatalog>,
     model_catalog: SharedCatalog,
+    logger: SessionLogger,
 ) -> Result<Client> {
     let id = request.provider.as_deref().unwrap_or(&settings.provider);
     let model = match request.model.as_deref().map(str::trim) {
@@ -177,6 +180,7 @@ pub fn start(
             state: Arc::new(tokio::sync::Mutex::new(None)),
             notices_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
+        logger,
     };
     let (sender, ops) = mpsc::channel::<OpMsg>(16);
     let (events, receiver) = mpsc::unbounded_channel();
@@ -235,7 +239,14 @@ async fn serve_session(
         let is_steer = matches!(&msg.op, Op::Steer(_));
         match msg.op {
             Op::StartSession(_) => {
-                start_session(&mut info, &mut transcript, store.as_deref(), &events, id);
+                start_session(
+                    &mut info,
+                    &mut transcript,
+                    store.as_deref(),
+                    &agent.logger,
+                    &events,
+                    id,
+                );
                 meter = Meter::default();
                 session_persisted = false;
                 session_prefix = None;
@@ -267,6 +278,7 @@ async fn serve_session(
                     &mut info,
                     &mut transcript,
                     store.as_deref(),
+                    &agent.logger,
                     &events,
                     id,
                 ) {
@@ -558,6 +570,7 @@ async fn handle_user_turn(
     .await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_user_turn_with_deferred(
     context: &TurnContext<'_>,
     meter: &mut Meter,
@@ -567,6 +580,15 @@ async fn handle_user_turn_with_deferred(
     deferred: &mut VecDeque<OpMsg>,
     updated_title: &mut TitleUpdate,
 ) -> Option<VecDeque<(Id, String)>> {
+    context.settings.logger.info(
+        "turn",
+        format!(
+            "Turn started (session={}, model={}, prompt_bytes={})",
+            context.info.session_id,
+            context.info.model.id,
+            text.len()
+        ),
+    );
     emit(context.events, id, Evt::TurnStart { turn_id: id });
     let pending = Arc::new(Mutex::new(VecDeque::new()));
     let turn = run_turn(context, meter, text, id, &pending);
@@ -596,9 +618,19 @@ async fn handle_user_turn_with_deferred(
         }
         tokio::select! {
             result = &mut turn => break match result {
-                Ok(steps) => (TurnEndStatus::Completed, steps),
+                Ok(steps) => {
+                    context
+                        .settings
+                        .logger
+                        .info("turn", format!("Turn completed in {steps} step(s)"));
+                    (TurnEndStatus::Completed, steps)
+                }
                 Err(error) => {
                     let message = format!("{error:#}");
+                    context
+                        .settings
+                        .logger
+                        .error("turn", format!("Turn failed: {message}"));
                     if let Some(store) = context.store
                         && let Err(store_error) =
                             store.record_error(&context.info.session_id, &message)
@@ -739,6 +771,7 @@ fn start_session(
     info: &mut SessionInfo,
     transcript: &mut Transcript,
     store: Option<&SessionStore>,
+    logger: &SessionLogger,
     events: &Events,
     id: Id,
 ) {
@@ -749,10 +782,36 @@ fn start_session(
             .transcript_dir(&info.session_id)
             .and_then(|dir| transcript.bind(dir))
     {
+        logger.error(
+            "session",
+            format!("Failed to bind session directory: {error}"),
+        );
         emit(events, id, Evt::Error(error.to_string().into()));
         return;
     }
+    if let Err(error) = logger.bind_path(&transcript.log_path()) {
+        emit(
+            events,
+            id,
+            Evt::Error(format!("Failed to initialize session log: {error}").into()),
+        );
+    } else {
+        logger.info(
+            "session",
+            format!(
+                "Started session {} (provider={}, model={}, cwd={})",
+                info.session_id,
+                info.provider.id,
+                info.model.id,
+                info.cwd.display()
+            ),
+        );
+    }
     if let Err(error) = transcript.save(&[]) {
+        logger.error(
+            "session",
+            format!("Failed to initialize transcript: {error}"),
+        );
         emit(events, id, Evt::Error(error.to_string().into()));
         return;
     }
@@ -1014,6 +1073,7 @@ fn resume_session(
     info: &mut SessionInfo,
     transcript: &mut Transcript,
     store: Option<&SessionStore>,
+    logger: &SessionLogger,
     events: &Events,
     id: Id,
 ) -> bool {
@@ -1031,6 +1091,16 @@ fn resume_session(
                 .and_then(|()| transcript.save(&loaded.messages));
             match saved {
                 Ok(()) => {
+                    let _ = logger.bind_path(&transcript.log_path());
+                    logger.info(
+                        "session",
+                        format!(
+                            "Resumed session {} ({} messages, source={})",
+                            info.session_id,
+                            loaded.messages.len(),
+                            loaded.path.display()
+                        ),
+                    );
                     emit(events, id, Evt::SessionStart(Box::new(info.clone())));
                     emit(
                         events,
@@ -1098,6 +1168,10 @@ impl Transcript {
 
     fn path(&self) -> PathBuf {
         self.dir.join("transcript.json")
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.dir.join("session.log")
     }
 
     fn backup_path(&self) -> PathBuf {
@@ -1487,8 +1561,20 @@ async fn run_tool_calls(
             mcp_tool(call, settings, id, events).await
         };
         let (output, is_error) = match outcome {
-            Ok(text) => (text, false),
-            Err(error) => (error.to_string(), true),
+            Ok(text) => {
+                settings.logger.info(
+                    "tool",
+                    format!("Tool {} completed ({} bytes)", call.name, text.len()),
+                );
+                (text, false)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                settings
+                    .logger
+                    .warn("tool", format!("Tool {} failed: {message}", call.name));
+                (message, true)
+            }
         };
         emit(
             events,
@@ -1524,6 +1610,7 @@ async fn stream_chat_with_retry(
     client: &dyn ChatClient,
     request: &ChatRequest,
     retry: &RetrySettings,
+    logger: &SessionLogger,
     events: &Events,
     id: Id,
 ) -> std::result::Result<ChatResponse, LlmError> {
@@ -1563,8 +1650,16 @@ async fn stream_chat_with_retry(
                     .retry_delay(attempt)
                     .filter(|_| attempt <= max_retries)
                 else {
+                    logger.error("llm", format!("LLM request failed: {error}"));
                     return Err(error);
                 };
+                logger.warn(
+                    "llm",
+                    format!(
+                        "Retrying LLM request in {}s (attempt {attempt}): {error}",
+                        delay.as_secs()
+                    ),
+                );
                 emit(
                     events,
                     id,
@@ -1648,8 +1743,15 @@ async fn run_turn_inner(
         let unbounded_request = assemble_request(prefix, &info.model, editable, recent);
         let sent_request_estimate = estimate_request_tokens(&unbounded_request);
         let request = fit_request_to_context(unbounded_request, context_limit);
-        let response = match stream_chat_with_retry(*client, &request, &settings.retry, events, id)
-            .await
+        let response = match stream_chat_with_retry(
+            *client,
+            &request,
+            &settings.retry,
+            &settings.logger,
+            events,
+            id,
+        )
+        .await
         {
             Ok(response) => response,
             Err(error) if error.kind == LlmErrorKind::ContextOverflow && !recovery_used => {
@@ -1779,11 +1881,9 @@ async fn run_turn_inner(
             edited,
         )?;
         if let Some((before, after)) = transcript_edit_counts {
-            emit(
-                events,
-                id,
-                Evt::Info(format_transcript_edit_notice(before, after).into()),
-            );
+            let notice = format_transcript_edit_notice(before, after);
+            settings.logger.info("transcript", &notice);
+            emit(events, id, Evt::Info(notice.into()));
         }
         if done {
             return Ok(step);
@@ -1821,12 +1921,20 @@ async fn recover_context_with_model(
         request.max_tokens = Some(256);
         let request = fit_request_to_context(request, context_limit);
         let request_estimate = estimate_request_tokens(&request);
-        let response =
-            match stream_chat_with_retry(client, &request, &settings.retry, events, id).await {
-                Ok(response) => response,
-                Err(error) if error.kind == LlmErrorKind::ContextOverflow => return Ok(None),
-                Err(error) => return Err(error).context("The context recovery request failed"),
-            };
+        let response = match stream_chat_with_retry(
+            client,
+            &request,
+            &settings.retry,
+            &settings.logger,
+            events,
+            id,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) if error.kind == LlmErrorKind::ContextOverflow => return Ok(None),
+            Err(error) => return Err(error).context("The context recovery request failed"),
+        };
         let last_usage = response.usage;
         let current_input_tokens = last_usage.input_tokens;
         total_usage += last_usage;
@@ -2078,6 +2186,7 @@ mod tests {
                 state: Arc::new(tokio::sync::Mutex::new(None)),
                 notices_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
+            logger: SessionLogger::new(),
         };
         let prefix = StablePrefix::build(&PrefixInputs {
             cwd: Path::new("."),
@@ -3574,7 +3683,18 @@ for raw in sys.stdin:
         };
         let mut transcript = Transcript::new(1024 * 1024, 0)?;
         let (events, _rx) = mpsc::unbounded_channel();
-        start_session(&mut info, &mut transcript, Some(&store), &events, Id::op());
+        let logger = SessionLogger::new();
+        start_session(
+            &mut info,
+            &mut transcript,
+            Some(&store),
+            &logger,
+            &events,
+            Id::op(),
+        );
+        let expected_log = store.log_path(&info.session_id)?;
+        assert!(expected_log.is_file());
+        assert!(fs::read_to_string(&expected_log)?.contains("Started session"));
         assert!(store.list_sessions(&ListFilter::default())?.is_empty());
 
         let mut persisted = false;
@@ -3623,11 +3743,13 @@ for raw in sys.stdin:
         let mut transcript = Transcript::new(1024 * 1024, 0)?;
         transcript.save(&[])?;
         let (events, _rx) = mpsc::unbounded_channel();
+        let logger = SessionLogger::new();
         let resumed = resume_session(
             saved_id,
             &mut info,
             &mut transcript,
             Some(&store),
+            &logger,
             &events,
             Id::op(),
         );
@@ -4221,7 +4343,8 @@ for raw in sys.stdin:
 
         // start_session does not emit a prefix summary.
         let (events, mut rx) = mpsc::unbounded_channel();
-        start_session(&mut info, &mut transcript, None, &events, Id::op());
+        let logger = SessionLogger::new();
+        start_session(&mut info, &mut transcript, None, &logger, &events, Id::op());
         while let Ok(msg) = rx.try_recv() {
             if let Evt::Info(text) = msg.event {
                 assert!(!text.to_string().starts_with("Context prefix"));

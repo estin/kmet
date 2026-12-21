@@ -222,6 +222,11 @@ impl SessionStore {
         Ok(self.root.join("transcripts").join(id_text))
     }
 
+    /// Persistent log file path inside the session directory.
+    pub fn log_path(&self, id: &Id) -> Result<PathBuf> {
+        Ok(self.transcript_dir(id)?.join("session.log"))
+    }
+
     /// Create a new session file and return its path.
     pub fn create_session(&self, meta: SessionMeta) -> Result<PathBuf> {
         let id = validate_session_id(&meta.id)?;

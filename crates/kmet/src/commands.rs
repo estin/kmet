@@ -141,6 +141,13 @@ pub(crate) const COMMANDS: &[SlashCommandSpec] = &[
         takes_args: false,
     },
     SlashCommandSpec {
+        name: "logs",
+        aliases: &["log"],
+        args_hint: "",
+        description: "Show recent session logs and log file path",
+        takes_args: false,
+    },
+    SlashCommandSpec {
         name: "search",
         aliases: &[],
         args_hint: "<query>",
@@ -506,5 +513,14 @@ mod tests {
         assert_eq!(suggest.inline_hint("/m", &skills), None);
         suggest.reset();
         assert_ne!(suggest.matches("/m", &skills).len(), 0);
+    }
+
+    #[test]
+    fn logs_command_uses_log_as_alias() -> anyhow::Result<()> {
+        let spec = find_command("logs").ok_or_else(|| anyhow::anyhow!("missing logs command"))?;
+        assert_eq!(spec.name, "logs");
+        assert_eq!(find_command("log"), Some(spec));
+        assert_eq!(command_label(spec), "/logs (/log)");
+        Ok(())
     }
 }

@@ -198,12 +198,13 @@ pub(crate) enum InteractiveWidget {
     Queue(QueueWidget),
     Mcp(McpWidget),
     Popup(Popup),
+    Logs(LogsWidget),
 }
 
 impl InteractiveWidget {
     pub(crate) fn placement(&self) -> WidgetPlacement {
         match self {
-            Self::Picker(_) => WidgetPlacement::Inline,
+            Self::Picker(_) | Self::Logs(_) => WidgetPlacement::Inline,
             Self::Browser(_) | Self::Queue(_) | Self::Mcp(_) => WidgetPlacement::MainSection,
             Self::Popup(_) => WidgetPlacement::Popup,
         }
@@ -215,7 +216,7 @@ impl InteractiveWidget {
             Self::Browser(_) => KeyContext::Browser,
             Self::Queue(_) => KeyContext::Queue,
             Self::Mcp(_) => KeyContext::Mcp,
-            Self::Popup(_) => KeyContext::Popup,
+            Self::Popup(_) | Self::Logs(_) => KeyContext::Popup,
         }
     }
 
@@ -230,6 +231,7 @@ impl InteractiveWidget {
             Self::Queue(queue) => queue.apply_command(command),
             Self::Mcp(mcp) => mcp.apply_command(command),
             Self::Popup(popup) => popup.apply_command(command),
+            Self::Logs(logs) => logs.apply_command(command),
         }
     }
 
@@ -247,13 +249,14 @@ impl InteractiveWidget {
         match self {
             Self::Picker(picker) => picker.handle_text_input(key),
             Self::Browser(browser) => browser.handle_text_input(key),
-            Self::Queue(_) | Self::Mcp(_) | Self::Popup(_) => WidgetEvent::None,
+            Self::Queue(_) | Self::Mcp(_) | Self::Popup(_) | Self::Logs(_) => WidgetEvent::None,
         }
     }
 
     pub(crate) fn desired_height(&self, max_height: u16) -> u16 {
         match self {
             Self::Picker(picker) => picker.desired_height(max_height),
+            Self::Logs(logs) => logs.desired_height(max_height),
             Self::Browser(_) | Self::Queue(_) | Self::Mcp(_) | Self::Popup(_) => 0,
         }
     }
@@ -262,6 +265,7 @@ impl InteractiveWidget {
         let delta = -isize::try_from(lines).unwrap_or(isize::MAX);
         match self {
             Self::Popup(popup) => popup.scroll_up(lines),
+            Self::Logs(logs) => logs.scroll_up(lines),
             Self::Browser(browser) if matches!(browser.state, BrowserState::Ready) => {
                 browser.move_selection(delta);
             }
@@ -278,6 +282,7 @@ impl InteractiveWidget {
         let delta = isize::try_from(lines).unwrap_or(isize::MAX);
         match self {
             Self::Popup(popup) => popup.scroll_down(lines),
+            Self::Logs(logs) => logs.scroll_down(lines),
             Self::Browser(browser) if matches!(browser.state, BrowserState::Ready) => {
                 browser.move_selection(delta);
             }
@@ -402,6 +407,74 @@ impl Popup {
 
     fn scroll_down(&mut self, lines: usize) {
         let max_scroll = self.rows.len().saturating_sub(self.page_size);
+        self.scroll = self.scroll.saturating_add(lines).min(max_scroll);
+    }
+}
+
+/// Full-width inline read-only log viewer widget for `/logs`.
+#[derive(Clone, Debug)]
+pub(crate) struct LogsWidget {
+    pub(crate) log_path: String,
+    pub(crate) lines: Vec<String>,
+    pub(crate) scroll: usize,
+    pub(crate) page_size: usize,
+    pub(crate) empty_message: String,
+    pub(crate) footer_hint: String,
+}
+
+impl LogsWidget {
+    const MAX_VISIBLE_LINES: usize = 8;
+    const DEFAULT_FOOTER_HINT: &'static str =
+        "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · y copy path · Esc/q close";
+
+    pub(crate) fn new(log_path: impl Into<String>, lines: Vec<String>) -> Self {
+        let scroll = lines.len().saturating_sub(Self::MAX_VISIBLE_LINES);
+        Self {
+            log_path: log_path.into(),
+            lines,
+            scroll,
+            page_size: Self::MAX_VISIBLE_LINES,
+            empty_message: "No log entries yet.".into(),
+            footer_hint: Self::DEFAULT_FOOTER_HINT.into(),
+        }
+    }
+
+    pub(crate) fn desired_height(&self, max_height: u16) -> u16 {
+        // Top border + header + log path + visible lines (at least 1 for empty message) + footer.
+        let list_rows = self.lines.len().clamp(1, Self::MAX_VISIBLE_LINES);
+        let rows = u16::try_from(list_rows + 4).unwrap_or(u16::MAX);
+        rows.min(max_height)
+    }
+
+    pub(crate) fn sync_scroll(&mut self, visible_rows: usize) {
+        self.page_size = visible_rows.max(1);
+        let max_scroll = self.lines.len().saturating_sub(self.page_size);
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    pub(crate) fn apply_command(&mut self, command: &KeyCommand) -> WidgetEvent {
+        match command {
+            KeyCommand::Cancel => return WidgetEvent::Cancel,
+            KeyCommand::CopyPopup => return WidgetEvent::CopyPopup(self.log_path.clone()),
+            KeyCommand::MoveUp => self.scroll_up(1),
+            KeyCommand::MoveDown => self.scroll_down(1),
+            KeyCommand::PageUp => self.scroll_up(self.page_size),
+            KeyCommand::PageDown => self.scroll_down(self.page_size),
+            KeyCommand::Home => self.scroll = 0,
+            KeyCommand::End => {
+                self.scroll = self.lines.len().saturating_sub(self.page_size);
+            }
+            _ => {}
+        }
+        WidgetEvent::None
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        let max_scroll = self.lines.len().saturating_sub(self.page_size);
         self.scroll = self.scroll.saturating_add(lines).min(max_scroll);
     }
 }

@@ -41,6 +41,7 @@ mod headless;
 mod herdr;
 mod history;
 mod keybindings;
+mod logging;
 mod models_dev;
 pub mod session_store;
 mod settings;
@@ -57,6 +58,7 @@ use keybindings::{
     KeyBindings, KeyCommand, KeyContext, KeyHints, KeyStroke, SequenceResolution,
     format_key_sequence,
 };
+use logging::SessionLogger;
 use session_store::{
     ExportFormat, ListFilter, LoadedSession, SearchHit, SearchQuery, SessionStore,
     SessionStoreConfig, SessionSummary,
@@ -66,7 +68,7 @@ use skills::{Skill, SkillCatalog, skill_prompt};
 use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
 use widget::{
-    Browser, BrowserColumn, BrowserItem, BrowserMode, InteractiveWidget, McpServerItem,
+    Browser, BrowserColumn, BrowserItem, BrowserMode, InteractiveWidget, LogsWidget, McpServerItem,
     McpToolItem, McpWidget, Picker, PickerItem, Popup, PopupRow, QueueItem, QueueWidget,
     WidgetEvent, WidgetLoad, WidgetTarget, WidgetUpdate,
 };
@@ -308,6 +310,7 @@ struct PastedText {
 
 const PASTE_PLACEHOLDER_MIN_ROWS: usize = 5;
 const PASTE_PLACEHOLDER_MIN_CHARS: usize = 300;
+const LOGS_PREVIEW_HISTORY: usize = 200;
 
 pub(crate) struct App {
     base_request: SessionRequest,
@@ -359,6 +362,7 @@ pub(crate) struct App {
     catalog_base_url: Option<String>,
     keybindings: KeyBindings,
     pub(crate) skills: Arc<SkillCatalog>,
+    logger: SessionLogger,
 }
 
 impl App {
@@ -430,6 +434,7 @@ impl App {
             catalog_base_url: settings.compatible_base_url(),
             keybindings,
             skills: Arc::new(SkillCatalog::default()),
+            logger: SessionLogger::new(),
         };
         if let Some(error) = theme_error {
             app.push_entry(EntryKind::Error(format!("Theme configuration: {error}")));
@@ -444,6 +449,11 @@ impl App {
 
     fn with_store(mut self, store: Option<Arc<SessionStore>>) -> Self {
         self.store = store;
+        self
+    }
+
+    fn with_logger(mut self, logger: SessionLogger) -> Self {
+        self.logger = logger;
         self
     }
 
@@ -885,6 +895,7 @@ impl App {
             MouseEventKind::ScrollUp => {
                 if let Some(
                     widget @ (InteractiveWidget::Popup(_)
+                    | InteractiveWidget::Logs(_)
                     | InteractiveWidget::Browser(_)
                     | InteractiveWidget::Queue(_)),
                 ) = self.widget.as_mut()
@@ -897,7 +908,9 @@ impl App {
             }
             MouseEventKind::ScrollDown => {
                 if let Some(
-                    widget @ (InteractiveWidget::Popup(_) | InteractiveWidget::Browser(_)),
+                    widget @ (InteractiveWidget::Popup(_)
+                    | InteractiveWidget::Logs(_)
+                    | InteractiveWidget::Browser(_)),
                 ) = self.widget.as_mut()
                 {
                     widget.scroll_down(Self::MOUSE_SCROLL_LINES);
@@ -917,6 +930,7 @@ impl App {
                     self.widget,
                     Some(
                         InteractiveWidget::Popup(_)
+                            | InteractiveWidget::Logs(_)
                             | InteractiveWidget::Browser(_)
                             | InteractiveWidget::Queue(_),
                     )
@@ -1520,6 +1534,8 @@ impl App {
                     | "queued"
                     | "mcp"
                     | "info"
+                    | "logs"
+                    | "log"
                     | "rename"
                     | "name"
                     | "keybindings"
@@ -1616,6 +1632,10 @@ impl App {
             "resume" => self.command_resume(rest),
             "info" => {
                 self.command_info();
+                Action::None
+            }
+            "logs" | "log" => {
+                self.command_logs();
                 Action::None
             }
             "search" => self.command_search(rest),
@@ -1789,6 +1809,7 @@ impl App {
                     .cloned(),
                 InteractiveWidget::Picker(_)
                 | InteractiveWidget::Popup(_)
+                | InteractiveWidget::Logs(_)
                 | InteractiveWidget::Queue(_)
                 | InteractiveWidget::Mcp(_) => None,
             })
@@ -2156,6 +2177,39 @@ impl App {
                 "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · y copy · Esc/q close",
             ),
         ));
+    }
+
+    fn resolved_log_path(&self) -> Option<PathBuf> {
+        if let Some(path) = self.logger.path() {
+            return Some(path);
+        }
+        let store = self.store.as_ref()?;
+        let session_id = self.active_session?;
+        store
+            .log_path(&session_id)
+            .ok()
+            .map(|path| logging::absolute_path(&path))
+    }
+
+    fn command_logs(&mut self) {
+        let Some(path) = self.resolved_log_path() else {
+            self.push_entry(EntryKind::Info("No session log file available yet.".into()));
+            return;
+        };
+        let lines = match logging::read_tail_lines(&path, LOGS_PREVIEW_HISTORY) {
+            Ok(lines) => lines,
+            Err(error) => {
+                self.push_entry(EntryKind::Error(format!(
+                    "Failed to read log file {}: {error}",
+                    path.display()
+                )));
+                return;
+            }
+        };
+        self.widget = Some(InteractiveWidget::Logs(LogsWidget::new(
+            path.display().to_string(),
+            lines,
+        )));
     }
 
     fn command_help(&mut self) {
@@ -3375,12 +3429,14 @@ pub async fn run() -> Result<()> {
     tokio::spawn(async move {
         let _ = models_dev::load_shared(&catalog_target).await;
     });
+    let logger = SessionLogger::new();
     let mut client = freehand::start(
         &request,
         &settings,
         store.clone(),
         Arc::clone(&skills),
         model_catalog.clone(),
+        logger.clone(),
     )?;
     let initial_session = match async {
         if let Some(id) = resume_id {
@@ -3423,7 +3479,8 @@ pub async fn run() -> Result<()> {
         &mut client,
         App::new(&project_path, &settings, request)
             .with_store(store)
-            .with_skills(skills),
+            .with_skills(skills)
+            .with_logger(logger),
         &settings,
         initial_session,
         model_catalog,
@@ -8323,6 +8380,68 @@ mod tests {
             .collect();
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("invalid frontmatter"));
+        Ok(())
+    }
+
+    #[test]
+    fn slash_logs_opens_full_width_viewer_with_path_and_tail_lines() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let logger = SessionLogger::new();
+        let log_path = logger.bind_path(&temp.path().join("ses_test").join("session.log"))?;
+        for idx in 1..=10 {
+            logger.info("session", format!("log line {idx}"));
+        }
+
+        let mut app = test_app().with_logger(logger);
+        let action = app.handle_slash_command("logs");
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Logs(_))));
+        assert_eq!(
+            app.widget.as_ref().map(InteractiveWidget::placement),
+            Some(widget::WidgetPlacement::Inline)
+        );
+
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("Logs ("));
+        assert!(rendered.contains(&format!("File: {}", log_path.display())));
+        assert!(rendered.contains("log line 10"));
+
+        let copy = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let Action::CopyPopup(copied) = copy else {
+            bail!("logs widget y binding should copy log path");
+        };
+        assert_eq!(copied, log_path.display().to_string());
+
+        let close = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(close, Action::None));
+        assert!(app.widget.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn slash_logs_works_while_busy_and_handles_missing_log_path() -> Result<()> {
+        let temp = tempfile::TempDir::new()?;
+        let logger = SessionLogger::new();
+        logger.bind_path(&temp.path().join("session.log"))?;
+        logger.info("turn", "busy log entry");
+
+        let mut app = busy_app_with_turn().with_logger(logger);
+        app.set_input("/log".into());
+        app.cursor = app.input.len();
+        let action = app.submit_input();
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Logs(_))));
+        assert_eq!(app.queued_message_count(), 0);
+
+        let mut uninitialized = test_app();
+        let action = uninitialized.handle_slash_command("logs");
+        assert!(matches!(action, Action::None));
+        assert!(uninitialized.widget.is_none());
+        assert!(uninitialized.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Info(text) if text == "No session log file available yet."
+        )));
         Ok(())
     }
 }

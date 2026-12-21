@@ -61,6 +61,9 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
                 InteractiveWidget::Picker(picker) => {
                     components::picker::draw(frame, area, picker, styles, symbols);
                 }
+                InteractiveWidget::Logs(logs) => {
+                    components::logs::draw(frame, area, logs, styles);
+                }
                 InteractiveWidget::Browser(_)
                 | InteractiveWidget::Queue(_)
                 | InteractiveWidget::Mcp(_)

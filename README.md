@@ -465,6 +465,7 @@ access and environment, not in a sandbox.
 - `/rename <name>` (or `/name <name>`): rename the current session. It runs immediately even while a turn or tool call is running
 - `/resume [id]`: open the session browser without an id, or resume a saved session by id
 - `/info`: show current session id, model, effort, context usage, project, and branch. It opens immediately even while a turn or tool call is running. Press `y` in the popup to copy the info text
+- `/logs` (or `/log`): show recent session log lines and the absolute path to the session log file (`session.log` in the session directory) in a full-width viewer. It opens immediately even while a turn or tool call is running. Press `y` to copy the log file path
 - `/search <query>`: search session content
 - `/delete <id>`: delete a saved session
 - `/export <id> <md|json|jsonl> [path]`: export a session
