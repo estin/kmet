@@ -1514,7 +1514,7 @@ impl App {
                 .split_whitespace()
                 .next()
                 .unwrap_or_default();
-            if !matches!(command, "queue" | "queued" | "mcp") {
+            if !matches!(command, "queue" | "queued" | "mcp" | "info") {
                 self.push_entry(EntryKind::Info(
                     "Commands are not available while a turn is running.".into(),
                 ));
@@ -8130,6 +8130,44 @@ mod tests {
         let action = app.submit_input();
         assert!(matches!(action, Action::None));
         assert_eq!(app.queued_message_count(), 0);
+    }
+
+    #[test]
+    fn slash_info_opens_immediately_while_busy_without_queueing() {
+        for state in [
+            RunState::Thinking,
+            RunState::ExecutingTool,
+            RunState::WaitingForTool,
+        ] {
+            let mut app = busy_app_with_turn();
+            app.state = state;
+            app.set_input("/info".into());
+            let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(action, Action::None));
+            assert_eq!(app.input, "");
+            assert_eq!(app.queued_message_count(), 0);
+            assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+            let Some(InteractiveWidget::Popup(popup)) = app.widget.as_ref() else {
+                continue;
+            };
+            assert!(
+                popup
+                    .rows
+                    .iter()
+                    .any(|row| row.cells.first().map(String::as_str) == Some("Provider"))
+            );
+            assert!(
+                popup
+                    .rows
+                    .iter()
+                    .any(|row| row.cells.first().map(String::as_str) == Some("Model"))
+            );
+            assert!(!app.entries.iter().any(|entry| matches!(
+                &entry.kind,
+                EntryKind::Info(text)
+                    if text == "Commands are not available while a turn is running."
+            )));
+        }
     }
 
     #[test]
