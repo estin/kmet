@@ -20,6 +20,28 @@ impl fmt::Display for Closed {
 
 impl std::error::Error for Closed {}
 
+/// Local notice that does not go through the shared Ante event protocol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Notice {
+    /// A validated display summary for one Bash tool call.
+    ToolSummary {
+        /// Session that owns the tool call.
+        session_id: Id,
+        /// Tool call id to update.
+        tool_use_id: String,
+        /// One-line summary text.
+        summary: String,
+    },
+}
+
+/// One event consumed by the TUI loop.
+pub(crate) enum ClientEvent {
+    /// Agent protocol event, or `None` when the event channel closed.
+    Agent(Option<EventMsg>),
+    /// Kmet-local notice.
+    Notice(Notice),
+}
+
 /// Sends ops to the local agent loop.
 #[derive(Clone)]
 pub(crate) struct OpSender {
@@ -40,6 +62,7 @@ impl OpSender {
 pub(crate) struct Client {
     sender: OpSender,
     receiver: mpsc::UnboundedReceiver<EventMsg>,
+    notices: Option<mpsc::UnboundedReceiver<Notice>>,
     backend: Option<Arc<dyn ChatClient>>,
     closed: bool,
 }
@@ -52,9 +75,16 @@ impl Client {
         Self {
             sender,
             receiver,
+            notices: None,
             backend: None,
             closed: false,
         }
+    }
+
+    /// Attach the local notice channel owned by this agent session.
+    pub(crate) fn with_notices(mut self, notices: mpsc::UnboundedReceiver<Notice>) -> Self {
+        self.notices = Some(notices);
+        self
     }
 
     pub(crate) fn with_backend(mut self, backend: Arc<dyn ChatClient>) -> Self {
@@ -74,9 +104,47 @@ impl Client {
         Ok(id)
     }
 
-    /// Wait for the next event, or `None` when the agent loop has stopped.
+    /// Wait for the next agent event and discard local notices.
     pub(crate) async fn next_event(&mut self) -> Option<EventMsg> {
-        self.receiver.recv().await
+        loop {
+            let Self {
+                receiver, notices, ..
+            } = self;
+            if let Some(notice_rx) = notices.as_mut() {
+                tokio::select! {
+                    message = receiver.recv() => return message,
+                    note = notice_rx.recv() => {
+                        if note.is_none() {
+                            *notices = None;
+                        }
+                    }
+                }
+            } else {
+                return receiver.recv().await;
+            }
+        }
+    }
+
+    /// Wait for the next TUI event, including local notices.
+    pub(crate) async fn next_ui_event(&mut self) -> ClientEvent {
+        loop {
+            let Self {
+                receiver, notices, ..
+            } = self;
+            if let Some(notice_rx) = notices.as_mut() {
+                tokio::select! {
+                    message = receiver.recv() => return ClientEvent::Agent(message),
+                    note = notice_rx.recv() => {
+                        if let Some(note) = note {
+                            return ClientEvent::Notice(note);
+                        }
+                        *notices = None;
+                    }
+                }
+            } else {
+                return ClientEvent::Agent(receiver.recv().await);
+            }
+        }
     }
 
     /// Stop the agent loop and wait for its final `Goodbye`.

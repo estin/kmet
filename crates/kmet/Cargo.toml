@@ -12,6 +12,11 @@ path = "src/lib.rs"
 name = "kmet"
 path = "src/main.rs"
 
+[features]
+default = []
+# Optional local Bash command summaries and session auto-naming.
+local-command-summaries = ["kmet-command-summary/inference"]
+
 [dependencies]
 aho-corasick.workspace = true
 ante-exec.workspace = true
@@ -21,6 +26,7 @@ anyhow.workspace = true
 bonfig.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
+kmet-command-summary.workspace = true
 kmet-mcp.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true

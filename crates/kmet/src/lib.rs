@@ -32,6 +32,7 @@ use ratatui::{DefaultTerminal, layout::Rect};
 
 mod client;
 mod clipboard;
+mod command_summary;
 mod commands;
 mod context;
 mod editor;
@@ -50,7 +51,7 @@ mod ui;
 mod widget;
 
 use chrono::{DateTime, Local, Utc};
-use client::Client;
+use client::{Client, ClientEvent, Notice};
 use commands::SlashSuggest;
 use headless::OutputFormat;
 use history::PromptHistory;
@@ -96,6 +97,7 @@ pub(crate) struct ToolEntry {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) command: String,
+    pub(crate) summary: Option<String>,
     pub(crate) output: String,
     pub(crate) status: ToolStatus,
     pub(crate) duration: Option<Duration>,
@@ -312,12 +314,21 @@ const PASTE_PLACEHOLDER_MIN_ROWS: usize = 5;
 const PASTE_PLACEHOLDER_MIN_CHARS: usize = 300;
 const LOGS_PREVIEW_HISTORY: usize = 200;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionTitleSource {
+    None,
+    FirstPrompt,
+    Summary,
+    Explicit,
+}
+
 pub(crate) struct App {
     base_request: SessionRequest,
     project_path: PathBuf,
     store: Option<Arc<SessionStore>>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) session_name: Option<String>,
+    session_title_source: SessionTitleSource,
     pub(crate) provider_id: String,
     pub(crate) model_id: String,
     pub(crate) project_name: String,
@@ -363,6 +374,7 @@ pub(crate) struct App {
     keybindings: KeyBindings,
     pub(crate) skills: Arc<SkillCatalog>,
     logger: SessionLogger,
+    command_summary: Arc<command_summary::CommandSummaryHandle>,
 }
 
 impl App {
@@ -390,6 +402,7 @@ impl App {
             store: None,
             entries: Vec::new(),
             session_name: None,
+            session_title_source: SessionTitleSource::None,
             provider_id: settings.provider.clone(),
             model_id: settings.model.clone(),
             project_name,
@@ -435,6 +448,9 @@ impl App {
             keybindings,
             skills: Arc::new(SkillCatalog::default()),
             logger: SessionLogger::new(),
+            command_summary: Arc::new(command_summary::CommandSummaryHandle::new(
+                settings.command_summary.clone(),
+            )),
         };
         if let Some(error) = theme_error {
             app.push_entry(EntryKind::Error(format!("Theme configuration: {error}")));
@@ -470,6 +486,14 @@ impl App {
         self
     }
 
+    fn with_command_summary(
+        mut self,
+        command_summary: Arc<command_summary::CommandSummaryHandle>,
+    ) -> Self {
+        self.command_summary = command_summary;
+        self
+    }
+
     fn restore_session(&mut self, session: &LoadedSession) {
         self.active_session = Some(session.meta.id);
         self.session_name = session.title.clone().or_else(|| {
@@ -482,6 +506,11 @@ impl App {
                 Some(first.to_string())
             })
         });
+        self.session_title_source = if self.session_name.is_some() {
+            SessionTitleSource::Explicit
+        } else {
+            SessionTitleSource::None
+        };
         self.entries = entries_from_messages(&session.messages);
         if let Some(error) = &session.last_error {
             self.entries.push(Entry {
@@ -807,6 +836,7 @@ impl App {
             id: tool.id,
             name: tool.name,
             command,
+            summary: None,
             output: String::new(),
             status: ToolStatus::Running,
             duration: None,
@@ -853,6 +883,21 @@ impl App {
             tool.duration = tool.started.take().map(|started| started.elapsed());
         }
         self.state = RunState::WaitingForTool;
+    }
+
+    fn set_tool_summary(&mut self, tool_use_id: &str, summary: &str) {
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return;
+        }
+        for entry in self.entries.iter_mut().rev() {
+            if let EntryKind::Tool(tool) = &mut entry.kind
+                && tool.id == tool_use_id
+            {
+                tool.summary = Some(summary.to_owned());
+                break;
+            }
+        }
     }
 
     fn finish_running_tools(&mut self, interrupted: bool) {
@@ -1561,6 +1606,7 @@ impl App {
             let first_line = trimmed.lines().next().unwrap_or_default().trim();
             if !first_line.is_empty() {
                 self.session_name = Some(first_line.to_string());
+                self.session_title_source = SessionTitleSource::FirstPrompt;
             }
         }
         self.input.clear();
@@ -1606,6 +1652,7 @@ impl App {
                     self.widget = None;
                 }
                 self.session_name = None;
+                self.session_title_source = SessionTitleSource::None;
                 self.context = None;
                 self.usage = None;
                 self.streaming = false;
@@ -2096,6 +2143,7 @@ impl App {
         ));
     }
 
+    #[allow(clippy::too_many_lines)]
     fn command_info(&mut self) {
         let mut rows = Vec::new();
         let mut add = |field: &str, value: String| {
@@ -2160,6 +2208,79 @@ impl App {
             self.store.as_ref().map_or_else(
                 || "disabled".to_string(),
                 |store| store.root().display().to_string(),
+            ),
+        );
+        let summary = self.command_summary.status();
+        add(
+            "Summaries",
+            if summary.enabled {
+                "enabled".to_string()
+            } else {
+                "disabled".to_string()
+            },
+        );
+        let is_http_mode = summary.mode.trim() == "http";
+        add("Summary mode", summary.mode);
+        if is_http_mode {
+            add(
+                "Summary URL",
+                summary.base_url.unwrap_or_else(|| "(not set)".to_string()),
+            );
+            add(
+                "Summary model",
+                summary.model.unwrap_or_else(|| "(default)".to_string()),
+            );
+        } else {
+            add(
+                "Summary model",
+                summary
+                    .model_dir
+                    .as_ref()
+                    .map_or_else(|| "(not set)".to_string(), |p| p.display().to_string()),
+            );
+        }
+        add(
+            "Summary socket",
+            summary
+                .socket
+                .as_ref()
+                .map_or_else(|| "(not used)".to_string(), |p| p.display().to_string()),
+        );
+        add(
+            "Summary daemon",
+            if summary.socket_live {
+                "connected/listening".to_string()
+            } else if summary.socket.is_some() {
+                "not connected".to_string()
+            } else {
+                "(n/a)".to_string()
+            },
+        );
+        add(
+            "Summary loaded",
+            if summary.loaded {
+                "yes".to_string()
+            } else {
+                "no".to_string()
+            },
+        );
+        add(
+            "Summary status",
+            if summary.failed {
+                "disabled for session".to_string()
+            } else if let Some(secs) = summary.paused_remaining_secs {
+                format!("paused ({secs}s left)")
+            } else {
+                "ok".to_string()
+            },
+        );
+        add(
+            "Summary gate",
+            format!(
+                "min command {}s · slow {}ms · pause {}s",
+                summary.min_command_duration_secs,
+                summary.slow_inference_ms,
+                summary.pause_after_slow_secs
             ),
         );
         let columns = vec![
@@ -2553,6 +2674,7 @@ impl App {
             return Action::None;
         }
         self.session_name = Some(title.clone());
+        self.session_title_source = SessionTitleSource::Explicit;
         self.push_entry(EntryKind::Info(format!("Session renamed to {title}")));
         Action::send(Op::UpdateSession(SessionUpdate {
             title: Some(title),
@@ -2719,6 +2841,42 @@ impl App {
         self.on_event_with_parent(event, None);
     }
 
+    fn on_notice(&mut self, notice: Notice) -> Action {
+        match notice {
+            Notice::ToolSummary {
+                session_id,
+                tool_use_id,
+                summary,
+            } => {
+                if self.active_session != Some(session_id) {
+                    return Action::None;
+                }
+                self.set_tool_summary(&tool_use_id, &summary);
+                self.maybe_title_from_summary(session_id, &summary)
+            }
+        }
+    }
+
+    fn maybe_title_from_summary(&mut self, session_id: Id, summary: &str) -> Action {
+        if !matches!(
+            self.session_title_source,
+            SessionTitleSource::None | SessionTitleSource::FirstPrompt
+        ) || self.active_session != Some(session_id)
+        {
+            return Action::None;
+        }
+        let title = summary.trim();
+        if title.is_empty() {
+            return Action::None;
+        }
+        self.session_name = Some(title.to_owned());
+        self.session_title_source = SessionTitleSource::Summary;
+        Action::send(Op::UpdateSession(SessionUpdate {
+            title: Some(title.to_owned()),
+            ..Default::default()
+        }))
+    }
+
     fn on_event_with_parent(&mut self, event: Evt, parent: Option<Id>) {
         match event {
             Evt::SessionStart(info) | Evt::SessionUpdated(info) => self.apply_session_info(&info),
@@ -2838,8 +2996,11 @@ impl App {
             .title
             .as_deref()
             .filter(|title| !title.trim().is_empty())
+            && !(self.session_title_source == SessionTitleSource::Summary
+                && self.session_name.as_deref() == Some(title))
         {
             self.session_name = Some(title.to_string());
+            self.session_title_source = SessionTitleSource::Explicit;
         }
         if !info.provider.id.is_empty() {
             self.provider_id.clone_from(&info.provider.id);
@@ -3313,6 +3474,7 @@ fn entries_from_messages(messages: &[Message]) -> Vec<Entry> {
                                     id: call.id.clone(),
                                     name: call.name.clone(),
                                     command,
+                                    summary: None,
                                     output: String::new(),
                                     status: ToolStatus::Completed,
                                     duration: None,
@@ -3430,6 +3592,14 @@ pub async fn run() -> Result<()> {
         let _ = models_dev::load_shared(&catalog_target).await;
     });
     let logger = SessionLogger::new();
+    let command_summary = Arc::new(
+        command_summary::CommandSummaryHandle::new(if noninteractive {
+            crate::settings::CommandSummarySettings::default()
+        } else {
+            settings.command_summary.clone()
+        })
+        .with_logger(logger.clone()),
+    );
     let mut client = freehand::start(
         &request,
         &settings,
@@ -3437,6 +3607,7 @@ pub async fn run() -> Result<()> {
         Arc::clone(&skills),
         model_catalog.clone(),
         logger.clone(),
+        Arc::clone(&command_summary),
     )?;
     let initial_session = match async {
         if let Some(id) = resume_id {
@@ -3484,6 +3655,7 @@ pub async fn run() -> Result<()> {
         &settings,
         initial_session,
         model_catalog,
+        command_summary,
     )
     .await;
     let _ = execute!(
@@ -3537,6 +3709,13 @@ async fn open_external_editor(
     Ok(keys)
 }
 
+fn handle_client_event(app: &mut App, event: ClientEvent) -> Action {
+    match event {
+        ClientEvent::Agent(message) => handle_agent_event(app, message),
+        ClientEvent::Notice(notice) => app.on_notice(notice),
+    }
+}
+
 fn handle_agent_event(app: &mut App, message: Option<EventMsg>) -> Action {
     if let Some(message) = message {
         app.on_event_with_parent(message.event, message.parent);
@@ -3556,10 +3735,13 @@ async fn run_ui(
     settings: &Settings,
     initial_session: Option<LoadedSession>,
     model_catalog: models_dev::SharedCatalog,
+    command_summary: Arc<command_summary::CommandSummaryHandle>,
 ) -> Result<()> {
     let history =
         PromptHistory::default_path().map_or_else(PromptHistory::new, PromptHistory::load);
-    app = app.with_history(history);
+    app = app
+        .with_history(history)
+        .with_command_summary(command_summary);
     if let Some(session) = &initial_session {
         app.restore_session(session);
     }
@@ -3578,7 +3760,7 @@ async fn run_ui(
         let tick = tokio::time::sleep(Duration::from_millis(100));
         tokio::pin!(tick);
         let action = tokio::select! {
-            message = client.next_event() => handle_agent_event(&mut app, message),
+            event = client.next_ui_event() => handle_client_event(&mut app, event),
             Some(update) = widget_rx.recv() => {
                 let catalog = model_catalog.cached();
                 app.apply_widget_update(update, catalog.as_deref())
@@ -5992,6 +6174,7 @@ mod tests {
             id: "t1".into(),
             name: "Bash".into(),
             command: "cd /tmp && echo hi".into(),
+            summary: None,
             output,
             status: ToolStatus::Completed,
             duration: Some(Duration::from_millis(58400)),
@@ -6002,6 +6185,7 @@ mod tests {
             id: "t2".into(),
             name: "Bash".into(),
             command: "echo first\necho second".into(),
+            summary: None,
             output: "second output".into(),
             status: ToolStatus::Completed,
             duration: Some(Duration::from_millis(1200)),
@@ -6293,6 +6477,7 @@ mod tests {
                 id: "t1".into(),
                 name: "Bash".into(),
                 command: "sleep 10".into(),
+                summary: None,
                 output: String::new(),
                 status: ToolStatus::Running,
                 duration: None,
@@ -8493,6 +8678,193 @@ mod tests {
             &entry.kind,
             EntryKind::Info(text) if text == "No session log file available yet."
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn first_command_summary_replaces_first_prompt_title_and_emits_update() {
+        let mut app = test_app();
+        let session_id = Id::ses();
+        app.active_session = Some(session_id);
+        app.set_input("check the workspace status".into());
+        let _ = app.submit_input();
+        assert_eq!(
+            app.session_name.as_deref(),
+            Some("check the workspace status")
+        );
+
+        app.entries.push(Entry {
+            kind: EntryKind::Tool(ToolEntry {
+                id: "tool-1".into(),
+                name: "Bash".into(),
+                command: "git status".into(),
+                summary: None,
+                output: String::new(),
+                status: ToolStatus::Completed,
+                duration: None,
+                expanded: None,
+                started: None,
+            }),
+        });
+
+        let action = handle_client_event(
+            &mut app,
+            ClientEvent::Notice(Notice::ToolSummary {
+                session_id,
+                tool_use_id: "tool-1".into(),
+                summary: "Check git status".into(),
+            }),
+        );
+        assert_eq!(app.session_name.as_deref(), Some("Check git status"));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                *op,
+                Op::UpdateSession(SessionUpdate {
+                    title: Some(ref title),
+                    ..
+                }) if title == "Check git status"
+            )
+        ));
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry {
+                kind: EntryKind::Tool(tool)
+            }) if tool.summary.as_deref() == Some("Check git status")
+        ));
+
+        // A second summary updates the tool row but does not replace the first summary title.
+        app.entries.push(Entry {
+            kind: EntryKind::Tool(ToolEntry {
+                id: "tool-2".into(),
+                name: "Bash".into(),
+                command: "cargo test".into(),
+                summary: None,
+                output: String::new(),
+                status: ToolStatus::Completed,
+                duration: None,
+                expanded: None,
+                started: None,
+            }),
+        });
+        let second = handle_client_event(
+            &mut app,
+            ClientEvent::Notice(Notice::ToolSummary {
+                session_id,
+                tool_use_id: "tool-2".into(),
+                summary: "Run workspace tests".into(),
+            }),
+        );
+        assert!(matches!(second, Action::None));
+        assert_eq!(app.session_name.as_deref(), Some("Check git status"));
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry {
+                kind: EntryKind::Tool(tool)
+            }) if tool.summary.as_deref() == Some("Run workspace tests")
+        ));
+    }
+
+    #[test]
+    fn command_summary_preserves_renamed_and_restored_titles_and_ignores_stale_session()
+    -> Result<()> {
+        let mut app = test_app();
+        let session_id = Id::ses();
+        app.active_session = Some(session_id);
+        app.set_input("/rename My explicit title".into());
+        let _ = app.submit_input();
+        let action = handle_client_event(
+            &mut app,
+            ClientEvent::Notice(Notice::ToolSummary {
+                session_id,
+                tool_use_id: "tool-1".into(),
+                summary: "Check git status".into(),
+            }),
+        );
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.session_name.as_deref(), Some("My explicit title"));
+
+        let temp = tempfile::TempDir::new()?;
+        let store = SessionStore::open(session_store::SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?;
+        let restored_id = Id::ses();
+        store.create_session(session_store::SessionMeta {
+            id: restored_id,
+            created_at: Utc::now(),
+            cwd: PathBuf::from("/tmp/kmet"),
+            git_branch: None,
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-5-20250929".into(),
+            effort: None,
+            title: None,
+        })?;
+        store.append_messages(&restored_id, &[Message::user_text("old prompt".into())])?;
+        let loaded = store.load_transcript(&restored_id)?;
+        let mut restored = test_app();
+        restored.restore_session(&loaded);
+        assert_eq!(restored.session_name.as_deref(), Some("old prompt"));
+        let action = handle_client_event(
+            &mut restored,
+            ClientEvent::Notice(Notice::ToolSummary {
+                session_id: restored_id,
+                tool_use_id: "tool-1".into(),
+                summary: "Run tests".into(),
+            }),
+        );
+        assert!(matches!(action, Action::None));
+        assert_eq!(restored.session_name.as_deref(), Some("old prompt"));
+
+        // Notice from a different session is ignored completely.
+        let mut stale_app = test_app();
+        let active_id = Id::ses();
+        let other_id = Id::ses();
+        stale_app.active_session = Some(active_id);
+        stale_app.entries.push(Entry {
+            kind: EntryKind::Tool(ToolEntry {
+                id: "tool-1".into(),
+                name: "Bash".into(),
+                command: "git status".into(),
+                summary: None,
+                output: String::new(),
+                status: ToolStatus::Completed,
+                duration: None,
+                expanded: None,
+                started: None,
+            }),
+        });
+        let stale = handle_client_event(
+            &mut stale_app,
+            ClientEvent::Notice(Notice::ToolSummary {
+                session_id: other_id,
+                tool_use_id: "tool-1".into(),
+                summary: "Stale summary".into(),
+            }),
+        );
+        assert!(matches!(stale, Action::None));
+        assert_eq!(stale_app.session_name, None);
+        assert!(matches!(
+            stale_app.entries.last(),
+            Some(Entry {
+                kind: EntryKind::Tool(tool)
+            }) if tool.summary.is_none()
+        ));
+
+        // Notice arriving before a new session has an active_session id is also ignored.
+        let mut reset_app = test_app();
+        reset_app.active_session = None;
+        let reset_notice = handle_client_event(
+            &mut reset_app,
+            ClientEvent::Notice(Notice::ToolSummary {
+                session_id: other_id,
+                tool_use_id: "tool-1".into(),
+                summary: "Stale summary after reset".into(),
+            }),
+        );
+        assert!(matches!(reset_notice, Action::None));
+        assert_eq!(reset_app.session_name, None);
         Ok(())
     }
 }

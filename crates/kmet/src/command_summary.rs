@@ -1,0 +1,489 @@
+//! Lazy loader, client-side timing, logging, and fallback path for Bash command summaries.
+//!
+//! Every failure returns `None` so Kmet falls back to the raw Bash command.
+//! A missing model, runtime, tokenizer, or invalid configuration prints one
+//! warning per session and disables summaries for the rest of the session.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use kmet_command_summary::{
+    CacheConfig, CommandSummarizer, Limits, SummaryConfig, SummaryError, SummaryMode,
+};
+use tokio::sync::Mutex;
+
+use crate::logging::SessionLogger;
+use crate::settings::CommandSummarySettings;
+
+const LOG_TARGET: &str = "command_summary";
+
+/// Result of one summary attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SummaryOutput {
+    pub summary: String,
+    pub duration_ms: u64,
+}
+
+/// Status shown by `/info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct SummaryStatus {
+    pub enabled: bool,
+    pub mode: String,
+    pub model_dir: Option<std::path::PathBuf>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub socket: Option<std::path::PathBuf>,
+    pub socket_live: bool,
+    pub loaded: bool,
+    pub failed: bool,
+    pub paused_remaining_secs: Option<u64>,
+    pub min_command_duration_secs: u64,
+    pub slow_inference_ms: u64,
+    pub pause_after_slow_secs: u64,
+}
+
+/// Lazily loaded command summarizer for one Kmet session.
+pub(crate) struct CommandSummaryHandle {
+    settings: CommandSummarySettings,
+    logger: SessionLogger,
+    warned: AtomicBool,
+    warning: std::sync::Mutex<Option<String>>,
+    paused_until: std::sync::Mutex<Option<Instant>>,
+    pause_notice_sent: AtomicBool,
+    state: Mutex<LoadState>,
+}
+
+enum LoadState {
+    Unloaded,
+    Ready(Arc<CommandSummarizer>),
+    Failed,
+}
+
+impl CommandSummaryHandle {
+    /// Create a handle. No model, socket, or runtime is touched here.
+    pub(crate) fn new(settings: CommandSummarySettings) -> Self {
+        Self {
+            settings,
+            logger: SessionLogger::new(),
+            warned: AtomicBool::new(false),
+            warning: std::sync::Mutex::new(None),
+            paused_until: std::sync::Mutex::new(None),
+            pause_notice_sent: AtomicBool::new(false),
+            state: Mutex::new(LoadState::Unloaded),
+        }
+    }
+
+    /// Attach the session logger for recording significant command summary events.
+    pub(crate) fn with_logger(mut self, logger: SessionLogger) -> Self {
+        self.logger = logger;
+        self
+    }
+
+    /// True when summaries are enabled in the settings.
+    pub(crate) fn is_active(&self) -> bool {
+        self.settings.is_active()
+    }
+
+    /// Settings used by this handle.
+    pub(crate) fn settings(&self) -> &CommandSummarySettings {
+        &self.settings
+    }
+
+    /// Current status for the `/info` popup.
+    pub(crate) fn status(&self) -> SummaryStatus {
+        let paused_remaining_secs = self
+            .paused_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .and_then(|until| {
+                let now = Instant::now();
+                (until > now).then(|| until.duration_since(now).as_secs().max(1))
+            });
+        let loaded = self
+            .state
+            .try_lock()
+            .is_ok_and(|state| matches!(&*state, LoadState::Ready(_)));
+        let failed = self
+            .state
+            .try_lock()
+            .is_ok_and(|state| matches!(&*state, LoadState::Failed));
+        let socket = self.socket_path();
+        let socket_live = socket.as_deref().is_some_and(command_summary_socket_live);
+        SummaryStatus {
+            enabled: self.settings.enabled,
+            mode: self.settings.mode.clone(),
+            model_dir: self.settings.model_dir.clone(),
+            base_url: self.settings.base_url.clone(),
+            model: self.settings.model.clone(),
+            socket,
+            socket_live,
+            loaded,
+            failed,
+            paused_remaining_secs,
+            min_command_duration_secs: self.settings.min_command_duration_secs,
+            slow_inference_ms: self.settings.slow_inference_ms,
+            pause_after_slow_secs: self.settings.pause_after_slow_secs,
+        }
+    }
+
+    fn socket_path(&self) -> Option<std::path::PathBuf> {
+        if !self.settings.is_active() {
+            return None;
+        }
+        match self.settings.mode.trim() {
+            "daemon" => Some(
+                self.settings
+                    .socket_path
+                    .clone()
+                    .unwrap_or_else(kmet_command_summary::socket::default_socket_path),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Return a short summary for a Bash command, or `None` on any failure.
+    pub(crate) async fn summarize(
+        &self,
+        command: &str,
+        cwd: Option<&Path>,
+    ) -> Option<SummaryOutput> {
+        if !self.is_active() || command.trim().is_empty() {
+            return None;
+        }
+        if self.is_paused() {
+            return None;
+        }
+        let client = self.client().await?;
+        let started = Instant::now();
+        let outcome = client.summarize_in(command, cwd).await;
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let summary = match outcome {
+            Ok(summary) if !summary.is_empty() => summary,
+            Ok(_) => {
+                self.logger.warn(
+                    LOG_TARGET,
+                    format!("Command summary request returned empty output after {duration_ms} ms"),
+                );
+                return None;
+            }
+            Err(error) => {
+                if matches!(error, SummaryError::Timeout) {
+                    self.logger.warn(
+                        LOG_TARGET,
+                        format!(
+                            "Command summary request timed out after {duration_ms} ms: {error}"
+                        ),
+                    );
+                    self.maybe_pause_after_slow_request(duration_ms);
+                } else {
+                    self.logger.error(
+                        LOG_TARGET,
+                        format!(
+                            "Command summary request failed after {duration_ms} ms ({}): {error}",
+                            error.code()
+                        ),
+                    );
+                }
+                return None;
+            }
+        };
+        self.maybe_pause_after_slow_request(duration_ms);
+        Some(SummaryOutput {
+            summary,
+            duration_ms,
+        })
+    }
+
+    fn is_paused(&self) -> bool {
+        let mut guard = self
+            .paused_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(until) = *guard else {
+            return false;
+        };
+        if Instant::now() < until {
+            return true;
+        }
+        *guard = None;
+        self.pause_notice_sent.store(false, Ordering::SeqCst);
+        false
+    }
+
+    fn maybe_pause_after_slow_request(&self, duration_ms: u64) {
+        let threshold = self.settings.slow_inference_ms;
+        if threshold == 0 || duration_ms <= threshold {
+            return;
+        }
+        let pause_secs = self.settings.pause_after_slow_secs;
+        if pause_secs == 0 {
+            self.logger.warn(
+                LOG_TARGET,
+                format!("Slow command summary request ({duration_ms} ms > {threshold} ms)"),
+            );
+            return;
+        }
+        self.logger.warn(
+            LOG_TARGET,
+            format!(
+                "Slow command summary request ({duration_ms} ms > {threshold} ms); pausing summaries for {pause_secs}s"
+            ),
+        );
+        let until = Instant::now() + Duration::from_secs(pause_secs);
+        *self
+            .paused_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(until);
+        if !self.pause_notice_sent.swap(true, Ordering::SeqCst) {
+            let text = format!(
+                "Command summaries paused for {pause_secs}s after slow request ({duration_ms} ms > {threshold} ms)."
+            );
+            *self
+                .warning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+        }
+    }
+
+    async fn client(&self) -> Option<Arc<CommandSummarizer>> {
+        let mut state = self.state.lock().await;
+        match &*state {
+            LoadState::Ready(client) => return Some(Arc::clone(client)),
+            LoadState::Failed => return None,
+            LoadState::Unloaded => {}
+        }
+        let settings = self.settings.clone();
+        let mode = settings.mode.trim().to_owned();
+        let loaded = tokio::task::spawn_blocking(move || load_client(&settings)).await;
+        match loaded {
+            Ok(Ok(Some(client))) => {
+                self.logger.info(
+                    LOG_TARGET,
+                    format!("Loaded command summarizer (mode={mode})"),
+                );
+                let client = Arc::new(client);
+                *state = LoadState::Ready(Arc::clone(&client));
+                return Some(client);
+            }
+            Ok(Ok(None)) => {
+                *state = LoadState::Failed;
+                return None;
+            }
+            Ok(Err(error)) => {
+                self.logger.error(
+                    LOG_TARGET,
+                    format!("Failed to load command summarizer (mode={mode}): {error}"),
+                );
+            }
+            Err(error) => {
+                self.logger.error(
+                    LOG_TARGET,
+                    format!("Command summarizer loader panicked (mode={mode}): {error}"),
+                );
+            }
+        }
+        *state = LoadState::Failed;
+        self.warn_once();
+        None
+    }
+
+    /// Return and clear the one session warning, if any.
+    ///
+    /// Callers show the text as `Evt::Info` after the first lazy load, instead
+    /// of writing to stderr while the TUI owns the terminal.
+    pub(crate) fn take_warning(&self) -> Option<String> {
+        self.warning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn warn_once(&self) {
+        if !self.warned.swap(true, Ordering::SeqCst) {
+            let text = "Command summaries disabled for this session. Check [command_summary] settings (mode, model_dir, base_url, or local-command-summaries feature).".to_owned();
+            *self
+                .warning
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
+        }
+    }
+}
+
+fn load_client(
+    settings: &CommandSummarySettings,
+) -> Result<Option<CommandSummarizer>, SummaryError> {
+    let mode = match settings.mode.trim() {
+        "local" => SummaryMode::Local,
+        "daemon" => SummaryMode::Daemon,
+        "http" => SummaryMode::Http,
+        "disabled" | "" => return Ok(None),
+        other => {
+            return Err(SummaryError::Protocol(format!(
+                "unknown command summary mode: {other}"
+            )));
+        }
+    };
+    let config = SummaryConfig {
+        enabled: settings.enabled,
+        mode,
+        model_dir: settings.model_dir.clone(),
+        base_url: settings.base_url.clone(),
+        api_key: settings
+            .api_key
+            .as_ref()
+            .map(|secret| secret.expose().clone()),
+        model: settings.model.clone(),
+        limits: Limits {
+            max_input_tokens: settings.max_input_tokens,
+            max_new_tokens: settings.max_new_tokens,
+            max_chars: settings.max_chars,
+            timeout_ms: settings.timeout_ms,
+        },
+        worker_threads: settings.worker_threads,
+        socket_path: settings.socket_path.clone(),
+        cache: CacheConfig::default(),
+        ..SummaryConfig::default()
+    };
+    let client = CommandSummarizer::load(config)?;
+    Ok(Some(client))
+}
+
+pub(crate) fn command_summary_socket_live(path: &Path) -> bool {
+    kmet_command_summary::socket::socket_is_live(path)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::logging::read_tail_lines;
+    use kmet_command_summary::protocol::{
+        chat_completions_response, read_http_request, write_http_json_response,
+    };
+    use tempfile::TempDir;
+    use tokio::io::BufReader;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn disabled_handle_returns_none() {
+        let handle = CommandSummaryHandle::new(CommandSummarySettings::default());
+        assert!(!handle.is_active());
+        assert!(handle.summarize("ls -la", None).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn enabled_handle_fails_once_logs_and_falls_back() {
+        let temp = TempDir::new().unwrap();
+        let logger = SessionLogger::new();
+        let log_path = logger.bind_path(&temp.path().join("session.log")).unwrap();
+        let settings = CommandSummarySettings {
+            enabled: true,
+            mode: "local".to_owned(),
+            ..CommandSummarySettings::default()
+        };
+        let handle = CommandSummaryHandle::new(settings).with_logger(logger);
+        assert!(handle.is_active());
+        assert!(handle.summarize("ls -la", None).await.is_none());
+        assert!(handle.summarize("git status", None).await.is_none());
+        assert!(handle.warned.load(Ordering::SeqCst));
+        assert!(handle.take_warning().is_some());
+        assert!(handle.take_warning().is_none());
+
+        let lines = read_tail_lines(&log_path, 10).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("ERROR [command_summary] Failed to load"))
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_mode_falls_back_without_panic() {
+        let settings = CommandSummarySettings {
+            enabled: true,
+            mode: "remote".to_owned(),
+            ..CommandSummarySettings::default()
+        };
+        let handle = CommandSummaryHandle::new(settings);
+        assert!(handle.summarize("ls", None).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn logs_slow_requests_and_errors_from_http_source() {
+        let temp = TempDir::new().unwrap();
+        let logger = SessionLogger::new();
+        let log_path = logger.bind_path(&temp.path().join("session.log")).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Request 1: slow 200 OK (60ms > 20ms threshold)
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let _ = read_http_request(&mut reader).await.unwrap().unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let resp = chat_completions_response(
+                "chatcmpl-1".to_owned(),
+                "test-model".to_owned(),
+                "Inspect repository status".to_owned(),
+            );
+            write_http_json_response(&mut write_half, 200, "OK", &resp)
+                .await
+                .unwrap();
+
+            // Request 2: 500 error
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let _ = read_http_request(&mut reader).await.unwrap().unwrap();
+            let err = serde_json::json!({
+                "error": { "message": "upstream failure", "type": "server_error" }
+            });
+            write_http_json_response(&mut write_half, 500, "Internal Server Error", &err)
+                .await
+                .unwrap();
+        });
+
+        let settings = CommandSummarySettings {
+            enabled: true,
+            mode: "http".to_owned(),
+            base_url: Some(format!("http://{addr}")),
+            model: Some("test-model".to_owned()),
+            timeout_ms: 2_000,
+            slow_inference_ms: 20,
+            pause_after_slow_secs: 0,
+            ..CommandSummarySettings::default()
+        };
+        let handle = CommandSummaryHandle::new(settings).with_logger(logger);
+
+        let first = handle.summarize("git status", None).await.unwrap();
+        assert_eq!(first.summary, "Inspect repository status");
+        assert!(first.duration_ms >= 50);
+
+        let second = handle.summarize("cargo test", None).await;
+        assert!(second.is_none());
+
+        server.await.unwrap();
+
+        let lines = read_tail_lines(&log_path, 20).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("INFO [command_summary] Loaded command summarizer"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("WARN [command_summary] Slow command summary request"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("ERROR [command_summary] Command summary request failed"))
+        );
+    }
+}

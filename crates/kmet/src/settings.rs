@@ -90,6 +90,9 @@ pub struct Settings {
     /// Retry policy for LLM provider requests.
     #[builder(default)]
     pub retry: RetrySettings,
+    /// Local Bash command summaries and automatic session titles.
+    #[builder(default)]
+    pub command_summary: CommandSummarySettings,
 }
 
 /// One keybinding target in `[keys]`: a command, a command list, or a nested key chain.
@@ -256,6 +259,61 @@ pub struct RetrySettings {
     pub max_retries: u32,
 }
 
+/// Bash command summary settings. Disabled by default.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct CommandSummarySettings {
+    /// Enable command summaries.
+    #[builder(default = false)]
+    pub enabled: bool,
+    /// Summary mode: `disabled`, `local`, `daemon`, or `http`.
+    #[builder(default = "disabled")]
+    pub mode: String,
+    /// Local directory with the ONNX model and `tokenizer.json`.
+    pub model_dir: Option<PathBuf>,
+    /// Base URL for an external OpenAI-compatible HTTP endpoint (`mode = "http"`).
+    pub base_url: Option<String>,
+    /// Optional API key sent as `Authorization: Bearer <key>` for `mode = "http"`.
+    pub api_key: Option<Secret<String>>,
+    /// Optional model name sent in `/v1/chat/completions` requests.
+    pub model: Option<String>,
+    /// Total request deadline in milliseconds.
+    #[builder(default = 750)]
+    pub timeout_ms: u64,
+    /// Maximum tokenizer input length.
+    #[builder(default = 256)]
+    pub max_input_tokens: usize,
+    /// Maximum generated summary tokens.
+    #[builder(default = 24)]
+    pub max_new_tokens: usize,
+    /// Maximum summary length in characters.
+    #[builder(default = 60)]
+    pub max_chars: usize,
+    /// ONNX Runtime worker threads.
+    #[builder(default = 1)]
+    pub worker_threads: usize,
+    /// Explicit daemon Unix socket path.
+    pub socket_path: Option<PathBuf>,
+    /// Only summarize commands that ran at least this many seconds.
+    #[builder(default = 3)]
+    pub min_command_duration_secs: u64,
+    /// Pause summarization when a request takes longer than this.
+    #[builder(default = 1500)]
+    pub slow_inference_ms: u64,
+    /// How long to pause summarization after a slow request.
+    #[builder(default = 300)]
+    pub pause_after_slow_secs: u64,
+}
+
+impl CommandSummarySettings {
+    /// True when summaries are enabled and the mode is not `disabled` or empty.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled && !matches!(self.mode.trim(), "" | "disabled")
+    }
+}
+
 /// Skill discovery settings.
 #[bonfig::settings]
 #[derive(Debug, Clone)]
@@ -381,6 +439,88 @@ mod tests {
     fn max_steps_defaults_to_120() {
         let settings = Settings::default();
         assert_eq!(settings.max_steps, 120);
+    }
+
+    #[test]
+    fn command_summary_defaults_and_overrides() -> bonfig::Result<()> {
+        let defaults = Settings::default();
+        assert!(!defaults.command_summary.enabled);
+        assert_eq!(defaults.command_summary.mode, "disabled");
+        assert_eq!(defaults.command_summary.timeout_ms, 750);
+        assert_eq!(defaults.command_summary.max_input_tokens, 256);
+        assert_eq!(defaults.command_summary.max_new_tokens, 24);
+        assert_eq!(defaults.command_summary.max_chars, 60);
+        assert_eq!(defaults.command_summary.worker_threads, 1);
+        assert_eq!(defaults.command_summary.min_command_duration_secs, 3);
+        assert_eq!(defaults.command_summary.slow_inference_ms, 1500);
+        assert_eq!(defaults.command_summary.pause_after_slow_secs, 300);
+        assert!(!defaults.command_summary.is_active());
+
+        let settings = Settings::from_toml(
+            r#"
+model = "m"
+
+[command_summary]
+enabled = true
+mode = "daemon"
+model_dir = "/models/smollm2"
+timeout_ms = 500
+max_input_tokens = 128
+max_new_tokens = 16
+max_chars = 40
+worker_threads = 2
+socket_path = "/run/user/1000/kmet/command-summary.sock"
+min_command_duration_secs = 4
+slow_inference_ms = 900
+pause_after_slow_secs = 120
+"#,
+        )?;
+        let summary = &settings.command_summary;
+        assert!(summary.is_active());
+        assert_eq!(summary.mode, "daemon");
+        assert_eq!(
+            summary.model_dir.as_deref(),
+            Some(std::path::Path::new("/models/smollm2"))
+        );
+        assert_eq!(summary.timeout_ms, 500);
+        assert_eq!(summary.max_input_tokens, 128);
+        assert_eq!(summary.max_new_tokens, 16);
+        assert_eq!(summary.max_chars, 40);
+        assert_eq!(summary.worker_threads, 2);
+        assert!(summary.socket_path.is_some());
+        assert_eq!(summary.min_command_duration_secs, 4);
+        assert_eq!(summary.slow_inference_ms, 900);
+
+        let http_toml = r#"
+model = "m"
+
+[command_summary]
+enabled = true
+mode = "http"
+base_url = "https://api.example.com/v1"
+api_key = "sk-summary-test"
+model = "gpt-4o-mini"
+"#;
+        let http_settings = Settings::from_toml(http_toml)?;
+        assert_eq!(http_settings.command_summary.mode, "http");
+        assert_eq!(
+            http_settings.command_summary.base_url.as_deref(),
+            Some("https://api.example.com/v1")
+        );
+        assert_eq!(
+            http_settings
+                .command_summary
+                .api_key
+                .as_ref()
+                .map(|secret| secret.expose().as_str()),
+            Some("sk-summary-test")
+        );
+        assert_eq!(
+            http_settings.command_summary.model.as_deref(),
+            Some("gpt-4o-mini")
+        );
+        assert_eq!(summary.pause_after_slow_secs, 120);
+        Ok(())
     }
 
     #[test]

@@ -39,7 +39,8 @@ use tempfile::{NamedTempFile, TempDir};
 use tokio::sync::mpsc;
 
 use crate::{
-    client::{Client, OpSender},
+    client::{Client, Notice, OpSender},
+    command_summary::CommandSummaryHandle,
     context::{
         BASH_TOOL_NAME, PrefixInputs, StablePrefix, assemble_request, split_editable_and_recent,
     },
@@ -76,6 +77,9 @@ struct AgentSettings {
     retry: RetrySettings,
     mcp: McpAgentSettings,
     logger: SessionLogger,
+    command_summary: crate::settings::CommandSummarySettings,
+    summaries: Arc<CommandSummaryHandle>,
+    notices: mpsc::UnboundedSender<Notice>,
 }
 
 fn emit(events: &Events, id: Id, event: Evt) {
@@ -131,8 +135,16 @@ pub fn start(
     skills: Arc<SkillCatalog>,
     model_catalog: SharedCatalog,
     logger: SessionLogger,
+    summaries: Arc<CommandSummaryHandle>,
 ) -> Result<Client> {
     let id = request.provider.as_deref().unwrap_or(&settings.provider);
+    let summaries = if request.terminal == Some(true) {
+        summaries
+    } else {
+        Arc::new(CommandSummaryHandle::new(
+            crate::settings::CommandSummarySettings::default(),
+        ))
+    };
     let model = match request.model.as_deref().map(str::trim) {
         Some(model) if !model.is_empty() => model.to_string(),
         _ => settings.model_id()?,
@@ -158,6 +170,7 @@ pub fn start(
         .unwrap_or(&settings.system_prompt)
         .to_string();
     let mcp_timeout = Duration::from_secs(settings.mcp.timeout_secs.max(1));
+    let (notice_tx, notice_rx) = mpsc::unbounded_channel::<Notice>();
     let agent = AgentSettings {
         base_url: settings.compatible_base_url(),
         default_context_limit,
@@ -181,6 +194,9 @@ pub fn start(
             notices_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
         logger,
+        command_summary: summaries.settings().clone(),
+        summaries,
+        notices: notice_tx,
     };
     let (sender, ops) = mpsc::channel::<OpMsg>(16);
     let (events, receiver) = mpsc::unbounded_channel();
@@ -195,7 +211,9 @@ pub fn start(
         ops,
         store,
     ));
-    Ok(Client::from_parts(OpSender::new(sender), receiver).with_backend(backend))
+    Ok(Client::from_parts(OpSender::new(sender), receiver)
+        .with_backend(backend)
+        .with_notices(notice_rx))
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1547,6 +1565,7 @@ async fn run_tool_calls(
     reply: &Message,
     transcript: &Transcript,
     cwd: &Path,
+    session_id: Id,
     id: Id,
     events: &Events,
     settings: &AgentSettings,
@@ -1556,7 +1575,7 @@ async fn run_tool_calls(
     for call in reply.content.tool_uses() {
         ran_tool = true;
         let outcome = if call.name == BASH_TOOL_NAME {
-            bash(call, transcript, cwd, id, events, settings).await
+            bash(call, transcript, cwd, session_id, id, events, settings).await
         } else {
             mcp_tool(call, settings, id, events).await
         };
@@ -1771,6 +1790,7 @@ async fn run_turn_inner(
                     context_limit,
                     transcript,
                     &info.cwd,
+                    info.session_id,
                     id,
                     events,
                     settings,
@@ -1829,8 +1849,16 @@ async fn run_turn_inner(
         let reply = response.message;
         let text = reply.content.as_text();
         emit(events, id, Evt::AgentMessage(text));
-        let (mut results, ran_tool) =
-            run_tool_calls(&reply, transcript, &info.cwd, id, events, settings).await;
+        let (mut results, ran_tool) = run_tool_calls(
+            &reply,
+            transcript,
+            &info.cwd,
+            info.session_id,
+            id,
+            events,
+            settings,
+        )
+        .await;
         // Accept only complete editable history. Keep recent context and the current step intact.
         let edited = if ran_tool {
             apply_edited_transcript(transcript, id, events, editable, recent, &mut results)
@@ -1903,6 +1931,7 @@ async fn recover_context_with_model(
     context_limit: Option<u32>,
     transcript: &Transcript,
     cwd: &Path,
+    session_id: Id,
     id: Id,
     events: &Events,
     settings: &AgentSettings,
@@ -1941,7 +1970,7 @@ async fn recover_context_with_model(
         let reply = response.message;
         emit(events, id, Evt::AgentMessage(reply.content.as_text()));
         let (mut results, ran_tool) =
-            run_tool_calls(&reply, transcript, cwd, id, events, settings).await;
+            run_tool_calls(&reply, transcript, cwd, session_id, id, events, settings).await;
         if !ran_tool {
             return Ok(None);
         }
@@ -2053,6 +2082,44 @@ fn stream_output(bytes: &[u8], head_bytes: usize, omitted_bytes: usize) -> Strin
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_command_summary(
+    call: &ToolUse,
+    command: &str,
+    cwd: &Path,
+    session_id: Id,
+    turn_id: Id,
+    command_duration: Duration,
+    events: &Events,
+    settings: &AgentSettings,
+) {
+    if !settings.summaries.is_active() {
+        return;
+    }
+    let min_duration = Duration::from_secs(settings.command_summary.min_command_duration_secs);
+    if command_duration < min_duration {
+        return;
+    }
+    let handle = Arc::clone(&settings.summaries);
+    let notices = settings.notices.clone();
+    let events = events.clone();
+    let tool_use_id = call.id.clone();
+    let command = command.to_owned();
+    let cwd = cwd.to_path_buf();
+    tokio::spawn(async move {
+        if let Some(result) = handle.summarize(&command, Some(&cwd)).await {
+            let _ = notices.send(Notice::ToolSummary {
+                session_id,
+                tool_use_id,
+                summary: result.summary,
+            });
+        }
+        if let Some(warning) = handle.take_warning() {
+            emit(&events, turn_id, Evt::Info(warning.into()));
+        }
+    });
+}
+
 fn format_bash_output(output: &ante_exec::RunOutput) -> String {
     let stdout = stream_output(
         &output.stdout,
@@ -2101,6 +2168,7 @@ async fn bash(
     call: &ToolUse,
     transcript: &Transcript,
     cwd: &Path,
+    session_id: Id,
     id: Id,
     events: &Events,
     settings: &AgentSettings,
@@ -2118,6 +2186,7 @@ async fn bash(
     } else {
         cwd
     };
+    let started = Instant::now();
     let output = run_with_timeout(
         CommandOptions::new("bash", cwd)
             .args(["-c", command])
@@ -2127,12 +2196,16 @@ async fn bash(
         settings.bash_output_bytes,
     )
     .await?;
+    let elapsed = started.elapsed();
     let text = format_bash_output(&output);
     ensure!(!output.timed_out, "Bash timed out: {text}");
     ensure!(
         output.exit_code == Some(0),
         "Bash exited with {:?}: {text}",
         output.exit_code
+    );
+    spawn_command_summary(
+        call, command, cwd, session_id, id, elapsed, events, settings,
     );
     Ok(text)
 }
@@ -2187,6 +2260,11 @@ mod tests {
                 notices_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             logger: SessionLogger::new(),
+            command_summary: crate::settings::CommandSummarySettings::default(),
+            summaries: Arc::new(CommandSummaryHandle::new(
+                crate::settings::CommandSummarySettings::default(),
+            )),
+            notices: mpsc::unbounded_channel().0,
         };
         let prefix = StablePrefix::build(&PrefixInputs {
             cwd: Path::new("."),
@@ -4687,7 +4765,16 @@ for raw in sys.stdin:
             "Bash",
             json!({"command": "pwd; printf out; printf err >&2"}),
         );
-        let output = bash(&call, &transcript, dir.path(), Id::op(), &events, &settings).await?;
+        let output = bash(
+            &call,
+            &transcript,
+            dir.path(),
+            Id::ses(),
+            Id::op(),
+            &events,
+            &settings,
+        )
+        .await?;
         assert!(output.contains(&dir.path().display().to_string()));
         assert!(output.starts_with("stdout:\n"));
         assert!(output.contains("stderr:\nerr"));
@@ -4698,7 +4785,16 @@ for raw in sys.stdin:
             "Bash",
             json!({"command": "head -c 100 /dev/zero | tr '\\0' a; head -c 100 /dev/zero | tr '\\0' b >&2"}),
         );
-        let output = bash(&call, &transcript, dir.path(), Id::op(), &events, &settings).await?;
+        let output = bash(
+            &call,
+            &transcript,
+            dir.path(),
+            Id::ses(),
+            Id::op(),
+            &events,
+            &settings,
+        )
+        .await?;
         assert!(output.contains("stdout:\n"));
         assert!(output.contains("stderr:\n"));
         assert!(output.contains("truncated"));

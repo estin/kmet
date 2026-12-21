@@ -1,0 +1,52 @@
+[package]
+name = "kmet-command-summary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Short local summaries for Bash commands, with an optional shared daemon."
+
+[lib]
+name = "kmet_command_summary"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kmet-command-summaryd"
+path = "src/bin/kmet-command-summaryd.rs"
+required-features = ["inference"]
+
+[features]
+default = []
+# Local ONNX inference. Off by default so normal builds and CI do not need ONNX Runtime.
+inference = ["dep:ort", "dep:tokenizers", "dep:half"]
+# Explicit model download helper. Never used during a turn.
+model-fetch = ["dep:hf-hub"]
+
+[dependencies]
+half = { workspace = true, optional = true }
+hf-hub = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["rustls", "json"] }
+serde.workspace = true
+serde_json.workspace = true
+tokenizers = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+missing_errors_doc = { level = "allow", priority = 1 }
+missing_panics_doc = { level = "allow", priority = 1 }
+
+[[bin]]
+name = "kmet-command-summary-probe"
+path = "src/bin/kmet-command-summary-probe.rs"

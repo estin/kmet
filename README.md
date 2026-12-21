@@ -305,6 +305,48 @@ max_retries = 3
 `max_retries` counts retries after the first request attempt. Set
 `enabled = false` to fail on the first error.
 
+## Command summaries
+
+Kmet can add a short one-line summary to each Bash call and use the first
+valid summary as a fallback session title. The feature is off by default.
+`daemon` and `http` modes work in standard builds; `local` mode and the
+`kmet-command-summaryd` binary need the optional `local-command-summaries`
+feature:
+
+```toml
+[command_summary]
+enabled = false
+mode = "disabled" # disabled, local, daemon, or http
+# model_dir = "/path/to/model"
+# base_url = "https://api.openai.com/v1"
+# api_key = "sk-..."
+# model = "gpt-4o-mini"
+timeout_ms = 750
+max_input_tokens = 256
+max_new_tokens = 24
+max_chars = 60
+worker_threads = 1
+# socket_path = "/run/user/1000/kmet/command-summary.sock"
+min_command_duration_secs = 3
+slow_inference_ms = 1500
+pause_after_slow_secs = 300
+```
+
+`local` mode loads one ONNX model and tokenizer per Kmet process. `daemon`
+mode sends OpenAI `/v1/chat/completions` requests to a shared
+`kmet-command-summaryd` process over a Unix socket under
+`$XDG_RUNTIME_DIR/kmet/`, starts it on first use, and keeps one model and one
+shared cache for all Kmet processes. `http` mode sends `/v1/chat/completions`
+requests to an external OpenAI-compatible HTTP endpoint configured with
+`base_url`, optional `api_key`, and optional `model`. Kmet summarizes only
+commands that run at least `min_command_duration_secs`, measures request
+duration on the Kmet side, and logs load failures, request errors, and slow
+requests to the session log under `[command_summary]`. If a request takes
+longer than `slow_inference_ms`, Kmet pauses new summary requests for
+`pause_after_slow_secs` (5 minutes by default) to reduce load. The raw Bash
+command always stays in the transcript, and any failure falls back to the raw
+command.
+
 ## Sessions
 
 Kmet saves conversations as JSONL files under `~/.local/share/kmet/sessions`
