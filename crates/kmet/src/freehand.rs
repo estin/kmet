@@ -880,7 +880,7 @@ fn resume_session(
 
 struct Transcript {
     dir: PathBuf,
-    _temp: Option<TempDir>,
+    temp: Option<TempDir>,
     limit: u64,
     recent_messages: usize,
 }
@@ -897,7 +897,7 @@ impl Transcript {
         let temp = dir.tempdir()?;
         Ok(Self {
             dir: temp.path().to_path_buf(),
-            _temp: Some(temp),
+            temp: Some(temp),
             limit,
             recent_messages,
         })
@@ -906,7 +906,8 @@ impl Transcript {
     fn bind(&mut self, dir: PathBuf) -> Result<()> {
         create_dir_private(&dir)?;
         self.dir = dir;
-        self._temp = None;
+        let old_temp = self.temp.take();
+        drop(old_temp);
         Ok(())
     }
 
@@ -3277,9 +3278,9 @@ for raw in sys.stdin:
             cwd: PathBuf::from("."),
             ..SessionInfo::default()
         };
-        let transcript = Transcript::new(1024 * 1024, 0)?;
+        let mut transcript = Transcript::new(1024 * 1024, 0)?;
         let (events, _rx) = mpsc::unbounded_channel();
-        start_session(&mut info, &transcript, &events, Id::op());
+        start_session(&mut info, &mut transcript, Some(&store), &events, Id::op());
         assert!(store.list_sessions(&ListFilter::default())?.is_empty());
 
         let mut persisted = false;
@@ -3325,13 +3326,13 @@ for raw in sys.stdin:
         };
         info.provider.id = "active-provider".into();
         info.model.id = "active-model".into();
-        let transcript = Transcript::new(1024 * 1024, 0)?;
+        let mut transcript = Transcript::new(1024 * 1024, 0)?;
         transcript.save(&[])?;
         let (events, _rx) = mpsc::unbounded_channel();
         let resumed = resume_session(
             saved_id,
             &mut info,
-            &transcript,
+            &mut transcript,
             Some(&store),
             &events,
             Id::op(),
@@ -3638,7 +3639,7 @@ for raw in sys.stdin:
     #[tokio::test]
     async fn prefix_is_built_lazily_and_summary_emits_only_on_first_input_of_new_session()
     -> Result<()> {
-        let transcript = Transcript::new(1024 * 1024, 2)?;
+        let mut transcript = Transcript::new(1024 * 1024, 2)?;
         let mut info = SessionInfo {
             cwd: PathBuf::from("."),
             ..SessionInfo::default()
@@ -3647,7 +3648,7 @@ for raw in sys.stdin:
 
         // start_session does not emit a prefix summary.
         let (events, mut rx) = mpsc::unbounded_channel();
-        start_session(&mut info, &transcript, &events, Id::op());
+        start_session(&mut info, &mut transcript, None, &events, Id::op());
         while let Ok(msg) = rx.try_recv() {
             if let Evt::Info(text) = msg.event {
                 assert!(!text.to_string().starts_with("Context prefix"));
