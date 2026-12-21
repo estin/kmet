@@ -44,6 +44,8 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
             components::browser::draw(frame, regions.conversation, browser, styles, symbols);
         } else if let Some(InteractiveWidget::Queue(queue)) = app.widget.as_mut() {
             components::queue::draw(frame, regions.conversation, queue, styles, symbols);
+        } else if let Some(InteractiveWidget::Mcp(mcp)) = app.widget.as_mut() {
+            components::mcp::draw(frame, regions.conversation, mcp, styles, symbols);
         }
     } else {
         draw_conversation(frame, regions.conversation, app, styles);
@@ -61,6 +63,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
                 }
                 InteractiveWidget::Browser(_)
                 | InteractiveWidget::Queue(_)
+                | InteractiveWidget::Mcp(_)
                 | InteractiveWidget::Popup(_) => {}
             }
         } else if !app.is_busy() {

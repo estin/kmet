@@ -177,6 +177,10 @@ impl Styles {
         Style::new().fg(self.palette.border)
     }
 
+    pub(crate) fn success(self) -> Style {
+        Style::new().fg(self.palette.success)
+    }
+
     pub(crate) fn status_text(self) -> Style {
         Style::new().fg(self.palette.secondary)
     }

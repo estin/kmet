@@ -50,6 +50,7 @@ pub struct PrefixSummary {
     pub project_agents: Vec<PrefixSource>,
     pub skills: usize,
     pub tools: Vec<String>,
+    pub mcp_servers: Vec<String>,
     pub environment: Option<EnvironmentInfo>,
 }
 
@@ -72,7 +73,13 @@ impl PrefixSummary {
             let _ = write!(out, "\n  Skills: {}", self.skills);
         }
 
-        if self.tools.is_empty() {
+        let tools: Vec<&str> = self
+            .tools
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !name.starts_with("mcp__"))
+            .collect();
+        if tools.is_empty() {
             out.push_str(
                 "
   Tools: none",
@@ -82,7 +89,15 @@ impl PrefixSummary {
                 out,
                 "
   Tools: {}",
-                self.tools.join(", ")
+                tools.join(", ")
+            );
+        }
+        if !self.mcp_servers.is_empty() {
+            let _ = write!(
+                out,
+                "
+  MCP: {}",
+                self.mcp_servers.join(", ")
             );
         }
         if let Some(environment) = &self.environment {
@@ -351,6 +366,15 @@ impl StablePrefix {
         inputs: &PrefixInputs<'_>,
         extra_tools: &[ToolDefinition],
     ) -> Result<Self> {
+        Self::build_with_mcp_tools(inputs, extra_tools, &[])
+    }
+
+    /// Build a stable prefix with extra tools and the enabled MCP server names for the summary.
+    pub fn build_with_mcp_tools(
+        inputs: &PrefixInputs<'_>,
+        extra_tools: &[ToolDefinition],
+        mcp_servers: &[String],
+    ) -> Result<Self> {
         let cache_ttl = parse_cache_ttl(&inputs.context.cache_ttl)?;
         let mut tools = build_tools(&inputs.context.tools, inputs.cwd)?;
         for tool in extra_tools {
@@ -446,6 +470,7 @@ impl StablePrefix {
             project_agents,
             skills: inputs.skills.len(),
             tools: tools.iter().map(|tool| tool.name.clone()).collect(),
+            mcp_servers: mcp_servers.to_vec(),
             environment,
         };
 
@@ -1052,7 +1077,7 @@ mod tests {
                 "required": ["text"]
             }),
         };
-        let prefix = StablePrefix::build_with_extra_tools(
+        let prefix = StablePrefix::build_with_mcp_tools(
             &PrefixInputs {
                 cwd: Path::new("."),
                 transcript_path: Path::new("/tmp/transcript.json"),
@@ -1061,14 +1086,19 @@ mod tests {
                 skills: &SkillCatalog::default(),
             },
             std::slice::from_ref(&extra),
+            &["fake".into()],
         )?;
         let names: Vec<&str> = prefix.tools.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(names, vec!["Bash", "mcp__fake__echo"]);
         assert_eq!(prefix.summary.tools, names);
+        assert_eq!(prefix.summary.mcp_servers, vec!["fake"]);
         assert_eq!(
             prefix.tools[1].input_schema["properties"]["text"]["type"],
             "string"
         );
+        let summary = prefix.summary.format_message();
+        assert!(summary.contains("Tools: Bash\n  MCP: fake"));
+        assert!(!summary.contains("mcp__fake__echo"));
         Ok(())
     }
 

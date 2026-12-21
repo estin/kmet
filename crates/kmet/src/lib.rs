@@ -12,8 +12,8 @@ use std::{
 
 use ante_llm::types::{ContentPart, Message, Role};
 use ante_protocol_shape::{
-    ContextWindow, Effort, EventMsg, Evt, Id, ModelSpec, Op, SessionInfo, SessionRequest,
-    SessionUpdate, ToolEnd, ToolUpdate, ToolUse, TurnEndStatus, Usage,
+    ContextWindow, Effort, EventMsg, Evt, Id, McpServerInfo, ModelSpec, Op, SessionInfo,
+    SessionRequest, SessionUpdate, ToolEnd, ToolUpdate, ToolUse, TurnEndStatus, Usage,
 };
 use anyhow::{Context as _, Result, bail};
 use crossterm::{
@@ -62,8 +62,9 @@ use skills::{Skill, SkillCatalog, skill_prompt};
 use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
 use widget::{
-    Browser, BrowserColumn, BrowserItem, BrowserMode, InteractiveWidget, Picker, PickerItem, Popup,
-    PopupRow, QueueItem, QueueWidget, WidgetEvent, WidgetLoad, WidgetTarget, WidgetUpdate,
+    Browser, BrowserColumn, BrowserItem, BrowserMode, InteractiveWidget, McpServerItem,
+    McpToolItem, McpWidget, Picker, PickerItem, Popup, PopupRow, QueueItem, QueueWidget,
+    WidgetEvent, WidgetLoad, WidgetTarget, WidgetUpdate,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +175,16 @@ pub(crate) struct QueueConfirm {
 }
 
 const QUEUE_CANCEL_STEER_PREFIX: &str = "\0kmet-cancel-steer:";
+const MCP_DISCONNECT_PREFIX: &str = "\0kmet-mcp-disconnect:";
+
+pub(crate) fn encode_mcp_disconnect(name: &str) -> String {
+    format!("{MCP_DISCONNECT_PREFIX}{name}")
+}
+
+pub(crate) fn decode_mcp_disconnect(text: &str) -> Option<&str> {
+    text.strip_prefix(MCP_DISCONNECT_PREFIX)
+        .filter(|name| !name.is_empty())
+}
 
 pub(crate) fn encode_cancel_steer(ids: &[Id]) -> String {
     let ids = ids
@@ -245,6 +256,7 @@ pub(crate) struct App {
     next_queued_id: u64,
     awaiting_queue_id: Option<u64>,
     pub(crate) queue_confirm: Option<QueueConfirm>,
+    mcp_servers: Vec<McpServerItem>,
     pub(crate) scroll: usize,
     pub(crate) follow_tail: bool,
     pub(crate) max_scroll: usize,
@@ -311,6 +323,7 @@ impl App {
             next_queued_id: 1,
             awaiting_queue_id: None,
             queue_confirm: None,
+            mcp_servers: Vec::new(),
             scroll: 0,
             follow_tail: true,
             max_scroll: 0,
@@ -1108,6 +1121,7 @@ impl App {
             }
             WidgetEvent::QueueRemove { id } => self.request_queue_remove(id),
             WidgetEvent::QueueRemoveAll => self.request_queue_remove_all(),
+            WidgetEvent::McpDisconnect { name } => self.request_mcp_disconnect(&name),
             WidgetEvent::Search { target, query } => self.start_widget_search(target, &query),
         }
     }
@@ -1241,7 +1255,8 @@ impl App {
             | KeyCommand::DeleteSelected
             | KeyCommand::QueueRemove
             | KeyCommand::QueueRemoveAll
-            | KeyCommand::ShowDetails => {}
+            | KeyCommand::ShowDetails
+            | KeyCommand::Disconnect => {}
             KeyCommand::OpenEditor => return Action::OpenEditor,
             KeyCommand::ToggleOutput => self.toggle_all_output(),
             KeyCommand::NextTheme => self.next_theme(),
@@ -1295,7 +1310,7 @@ impl App {
                 .split_whitespace()
                 .next()
                 .unwrap_or_default();
-            if !matches!(command, "queue" | "queued") {
+            if !matches!(command, "queue" | "queued" | "mcp") {
                 self.push_entry(EntryKind::Info(
                     "Commands are not available while a turn is running.".into(),
                 ));
@@ -1377,6 +1392,7 @@ impl App {
             "model" | "models" => self.command_model(rest),
             "session" | "sessions" => self.command_sessions(rest),
             "queue" | "queued" => self.command_queue(),
+            "mcp" => self.command_mcp(),
             "rename" => self.command_rename(rest),
             "resume" => self.command_resume(rest),
             "info" => {
@@ -1554,7 +1570,8 @@ impl App {
                     .cloned(),
                 InteractiveWidget::Picker(_)
                 | InteractiveWidget::Popup(_)
-                | InteractiveWidget::Queue(_) => None,
+                | InteractiveWidget::Queue(_)
+                | InteractiveWidget::Mcp(_) => None,
             })
             .unwrap_or_else(|| id.to_string());
         let name = if title == "(untitled)" {
@@ -1834,7 +1851,7 @@ impl App {
                 rows,
             )
             .with_footer_hint(
-                "widget→shared→global · Global Composer Picker Browser Queue Popup · * custom",
+                "widget→shared→global · Global Composer Picker Browser Queue MCP Popup · * custom",
             ),
         ));
     }
@@ -2021,6 +2038,72 @@ impl App {
         let items = self.queue_items();
         self.widget = Some(InteractiveWidget::Queue(QueueWidget::new(items)));
         Action::None
+    }
+
+    fn command_mcp(&mut self) -> Action {
+        if self.mcp_servers.is_empty() {
+            self.push_entry(EntryKind::Info("No MCP servers configured.".into()));
+            return Action::None;
+        }
+        let items = self.mcp_servers.clone();
+        self.widget = Some(InteractiveWidget::Mcp(McpWidget::new(items)));
+        Action::None
+    }
+
+    fn apply_mcp_refreshed(&mut self, servers: &[McpServerInfo]) {
+        self.mcp_servers = servers
+            .iter()
+            .map(|server| McpServerItem {
+                name: server.name.clone(),
+                connected: !server.tools.is_empty(),
+                tools: server
+                    .tools
+                    .iter()
+                    .map(|tool| McpToolItem {
+                        qualified_name: if tool.qualified_name.is_empty() {
+                            tool.name.clone()
+                        } else {
+                            tool.qualified_name.clone()
+                        },
+                        description: tool.description.clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        self.refresh_mcp_widget();
+    }
+
+    fn refresh_mcp_widget(&mut self) {
+        if !matches!(self.widget, Some(InteractiveWidget::Mcp(_))) {
+            return;
+        }
+        if self.mcp_servers.is_empty() {
+            self.widget = None;
+            return;
+        }
+        let items = self.mcp_servers.clone();
+        if let Some(InteractiveWidget::Mcp(mcp)) = self.widget.as_mut() {
+            mcp.set_items(items);
+        }
+    }
+
+    fn request_mcp_disconnect(&mut self, name: &str) -> Action {
+        let Some(server) = self
+            .mcp_servers
+            .iter_mut()
+            .find(|server| server.name == name)
+        else {
+            return Action::None;
+        };
+        if !server.connected {
+            self.push_entry(EntryKind::Info(format!(
+                "MCP server '{name}' is already disconnected."
+            )));
+            return Action::None;
+        }
+        server.connected = false;
+        self.refresh_mcp_widget();
+        Action::send(Op::Steer(encode_mcp_disconnect(name)))
     }
 
     fn attach_sent_op(&mut self, op_id: Id) {
@@ -2448,6 +2531,9 @@ impl App {
                 if let Some(context) = context {
                     self.context = Some(context);
                 }
+            }
+            Evt::ExtensionRefreshed(refreshed) => {
+                self.apply_mcp_refreshed(&refreshed.mcp_servers);
             }
             _ => {}
         }
@@ -6284,6 +6370,96 @@ mod tests {
     }
 
     #[test]
+    fn mcp_command_shows_connected_dot_tools_and_disconnects_server() -> Result<()> {
+        use ante_protocol_shape::{ExtensionRefreshed, McpToolInfo};
+
+        let mut app = test_app();
+        app.on_event(Evt::ExtensionRefreshed(Box::new(ExtensionRefreshed {
+            session_id: Id::ses(),
+            skills: Vec::new(),
+            subagents: Vec::new(),
+            mcp_servers: vec![
+                McpServerInfo {
+                    name: "files".into(),
+                    command: "python3".into(),
+                    args: vec!["server.py".into()],
+                    url: None,
+                    tools: vec![McpToolInfo {
+                        name: "read".into(),
+                        qualified_name: "mcp__files__read".into(),
+                        description: "Read a file".into(),
+                        parameters: Vec::new(),
+                    }],
+                },
+                McpServerInfo {
+                    name: "down".into(),
+                    command: "python3".into(),
+                    args: Vec::new(),
+                    url: None,
+                    tools: Vec::new(),
+                },
+            ],
+        })));
+        app.input = "/mcp".into();
+        app.cursor = app.input.len();
+        assert!(matches!(app.submit_input(), Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Mcp(_))));
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("MCP servers (2)"));
+        assert!(rendered.contains("files"));
+        assert!(rendered.contains("down"));
+        assert!(rendered.contains("connected"));
+        assert!(rendered.contains("disconnected"));
+        assert!(rendered.contains("●"));
+        assert!(rendered.contains("○"));
+        let success = app.theme().palette.success;
+        let buffer = terminal.backend().buffer();
+        let area = &buffer.area;
+        let has_green_dot = (area.y..area.bottom()).any(|y| {
+            (area.x..area.right()).any(|x| {
+                let cell = &buffer[(x, y)];
+                cell.symbol() == "●" && cell.fg == success
+            })
+        });
+        assert!(has_green_dot, "connected dot should use success color");
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("Tools (1)"));
+        assert!(rendered.contains("mcp__files__read"));
+        assert!(rendered.contains("Read a file"));
+        assert!(rendered.contains("Disconnect server"));
+        assert!(rendered.contains("d / x / Del"));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                &*op,
+                Op::Steer(text) if decode_mcp_disconnect(text) == Some("files")
+            )
+        ));
+        let Some(InteractiveWidget::Mcp(widget)) = app.widget.as_ref() else {
+            bail!("MCP widget should stay open");
+        };
+        assert!(!widget.items[0].connected);
+        assert_eq!(widget.items[0].tools.len(), 1);
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("disconnected"));
+        assert!(rendered.contains("Disconnected"));
+        assert!(!rendered.contains("Disconnect server"));
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Mcp(_))));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.widget.is_none());
+        Ok(())
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn widget_scoped_bindings_apply_only_in_their_widget_and_support_macros() -> Result<()> {
         let mut settings = Settings::default();
@@ -6559,7 +6735,9 @@ mod tests {
             .filter_map(|row| row.cells.first().cloned())
             .filter(|cell| cell.starts_with("──"))
             .collect();
-        for title in ["Global", "Composer", "Picker", "Browser", "Queue", "Popup"] {
+        for title in [
+            "Global", "Composer", "Picker", "Browser", "Queue", "MCP", "Popup",
+        ] {
             assert!(
                 headings.iter().any(|heading| heading.contains(title)),
                 "missing {title} heading in popup"
@@ -6589,11 +6767,12 @@ mod tests {
             "Picker",
             "Browser",
             "Queue",
+            "MCP",
             "Popup",
             "unbound *",
             "clear_query, move_down *",
             "widget→shared→global",
-            "Global Composer Picker Browser Queue Popup",
+            "Global Composer Picker Browser Queue MCP Popup",
         ] {
             assert!(rendered.contains(needle), "popup missing {needle}");
         }
@@ -6605,6 +6784,7 @@ mod tests {
             "### Picker",
             "### Browser",
             "### Queue",
+            "### MCP",
             "### Popup",
         ] {
             assert!(readme.contains(heading), "README missing {heading}");
@@ -6616,6 +6796,7 @@ mod tests {
             "picker:",
             "browser:",
             "queue:",
+            "mcp:",
             "popup:",
             "shared:",
             "composer:",

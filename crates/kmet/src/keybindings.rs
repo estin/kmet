@@ -187,6 +187,7 @@ pub(crate) enum KeyContext {
     Picker,
     Browser,
     Queue,
+    Mcp,
     Popup,
 }
 
@@ -198,6 +199,7 @@ impl KeyContext {
         Self::Picker,
         Self::Browser,
         Self::Queue,
+        Self::Mcp,
         Self::Popup,
     ];
 
@@ -209,6 +211,7 @@ impl KeyContext {
             "picker" => Some(Self::Picker),
             "browser" => Some(Self::Browser),
             "queue" => Some(Self::Queue),
+            "mcp" => Some(Self::Mcp),
             "popup" => Some(Self::Popup),
             _ => None,
         }
@@ -223,6 +226,7 @@ impl KeyContext {
             Self::Picker => "picker",
             Self::Browser => "browser",
             Self::Queue => "queue",
+            Self::Mcp => "mcp",
             Self::Popup => "popup",
         }
     }
@@ -236,6 +240,7 @@ impl KeyContext {
             Self::Picker => "Picker",
             Self::Browser => "Browser",
             Self::Queue => "Queue",
+            Self::Mcp => "MCP",
             Self::Popup => "Popup",
         }
     }
@@ -244,7 +249,7 @@ impl KeyContext {
     pub(crate) fn is_widget(self) -> bool {
         matches!(
             self,
-            Self::Picker | Self::Browser | Self::Queue | Self::Popup
+            Self::Picker | Self::Browser | Self::Queue | Self::Mcp | Self::Popup
         )
     }
 }
@@ -253,6 +258,7 @@ const WIDGET_CONTEXTS: &[KeyContext] = &[
     KeyContext::Picker,
     KeyContext::Browser,
     KeyContext::Queue,
+    KeyContext::Mcp,
     KeyContext::Popup,
 ];
 const COMPOSER_CONTEXTS: &[KeyContext] = &[KeyContext::Composer];
@@ -263,6 +269,7 @@ const ALL_CONTEXTS: &[KeyContext] = &[
     KeyContext::Picker,
     KeyContext::Browser,
     KeyContext::Queue,
+    KeyContext::Mcp,
     KeyContext::Popup,
 ];
 const PICKER_BROWSER_CONTEXTS: &[KeyContext] = &[KeyContext::Picker, KeyContext::Browser];
@@ -270,6 +277,8 @@ const BROWSER_QUEUE_CONTEXTS: &[KeyContext] = &[KeyContext::Browser, KeyContext:
 const PICKER_COMPOSER_CONTEXTS: &[KeyContext] = &[KeyContext::Composer, KeyContext::Picker];
 const BROWSER_CONTEXTS: &[KeyContext] = &[KeyContext::Browser];
 const QUEUE_CONTEXTS: &[KeyContext] = &[KeyContext::Queue];
+const QUEUE_MCP_CONTEXTS: &[KeyContext] = &[KeyContext::Queue, KeyContext::Mcp];
+const MCP_CONTEXTS: &[KeyContext] = &[KeyContext::Mcp];
 
 /// Bindable commands supported in `[keys]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,6 +331,7 @@ pub(crate) enum KeyCommand {
     QueueRemove,
     QueueRemoveAll,
     ShowDetails,
+    Disconnect,
 }
 
 impl KeyCommand {
@@ -391,6 +401,7 @@ impl KeyCommand {
             "show_details" | "open_details" | "open_detail" | "toggle_details" | "details" => {
                 Self::ShowDetails
             }
+            "disconnect" | "mcp_disconnect" => Self::Disconnect,
             other => bail!("unknown keybinding command '{other}'"),
         };
         Ok(command)
@@ -437,7 +448,9 @@ impl KeyCommand {
             Self::Accept | Self::ClearQuery | Self::DeleteQueryChar => PICKER_BROWSER_CONTEXTS,
             Self::ToggleSearch | Self::Archive => BROWSER_CONTEXTS,
             Self::DeleteSelected => BROWSER_QUEUE_CONTEXTS,
-            Self::QueueRemove | Self::QueueRemoveAll | Self::ShowDetails => QUEUE_CONTEXTS,
+            Self::QueueRemove | Self::QueueRemoveAll => QUEUE_CONTEXTS,
+            Self::ShowDetails => QUEUE_MCP_CONTEXTS,
+            Self::Disconnect => MCP_CONTEXTS,
         }
     }
 
@@ -507,6 +520,7 @@ impl KeyCommand {
             Self::QueueRemove => "queue_remove".into(),
             Self::QueueRemoveAll => "queue_remove_all".into(),
             Self::ShowDetails => "show_details".into(),
+            Self::Disconnect => "disconnect".into(),
         }
     }
 
@@ -581,6 +595,7 @@ impl KeyCommand {
                 Self::QueueRemove => "Remove selected queued message".into(),
                 Self::QueueRemoveAll => "Remove all queued messages after confirmation".into(),
                 Self::ShowDetails => "Open or close selected item details".into(),
+                Self::Disconnect => "Disconnect selected MCP server".into(),
             },
         }
     }
@@ -693,6 +708,13 @@ const DEFAULT_BINDINGS: &[(KeyContext, &str, &str)] = &[
     (KeyContext::Queue, "C-d", "queue_remove_all"),
     (KeyContext::Queue, "j", "move_down"),
     (KeyContext::Queue, "k", "move_up"),
+    // MCP server list.
+    (KeyContext::Mcp, "ret", "show_details"),
+    (KeyContext::Mcp, "v", "show_details"),
+    (KeyContext::Mcp, "q", "cancel"),
+    (KeyContext::Mcp, "d", "disconnect"),
+    (KeyContext::Mcp, "x", "disconnect"),
+    (KeyContext::Mcp, "del", "disconnect"),
     // Read-only popup.
     (KeyContext::Popup, "ret", "cancel"),
     (KeyContext::Popup, "q", "cancel"),

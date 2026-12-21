@@ -59,6 +59,7 @@ struct McpAgentSettings {
     config_path: Option<PathBuf>,
     options: kmet_mcp::McpOptions,
     state: Arc<tokio::sync::Mutex<Option<kmet_mcp::McpManager>>>,
+    notices_emitted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -174,6 +175,7 @@ pub fn start(
                 max_output_bytes: settings.mcp.max_output_bytes,
             },
             state: Arc::new(tokio::sync::Mutex::new(None)),
+            notices_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
     };
     let (sender, ops) = mpsc::channel::<OpMsg>(16);
@@ -192,7 +194,7 @@ pub fn start(
     Ok(Client::from_parts(OpSender::new(sender), receiver).with_backend(backend))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn serve_session(
     backend: Arc<dyn ChatClient>,
     mut info: SessionInfo,
@@ -220,12 +222,16 @@ async fn serve_session(
                 None => break 'session,
             }
         };
-        if let Op::Steer(text) = &msg.op
-            && crate::decode_cancel_steer(text).is_some()
-        {
-            continue;
-        }
         let id = msg.id;
+        if let Op::Steer(text) = &msg.op {
+            if let Some(name) = crate::decode_mcp_disconnect(text) {
+                disconnect_mcp(&agent, name, &info, &events, id).await;
+                continue;
+            }
+            if crate::decode_cancel_steer(text).is_some() {
+                continue;
+            }
+        }
         let is_steer = matches!(&msg.op, Op::Steer(_));
         match msg.op {
             Op::StartSession(_) => {
@@ -234,6 +240,13 @@ async fn serve_session(
                 session_persisted = false;
                 session_prefix = None;
                 is_new_session = true;
+                if matches!(
+                    connect_mcp_with_ops(&agent, &info, &events, id, &mut ops, &mut deferred_ops,)
+                        .await,
+                    McpWait::Shutdown
+                ) {
+                    break 'session;
+                }
             }
             Op::UpdateSession(update) => {
                 update_session(
@@ -261,6 +274,20 @@ async fn serve_session(
                     session_prefix = None;
                     is_new_session = false;
                     meter = Meter::default();
+                    if matches!(
+                        connect_mcp_with_ops(
+                            &agent,
+                            &info,
+                            &events,
+                            id,
+                            &mut ops,
+                            &mut deferred_ops,
+                        )
+                        .await,
+                        McpWait::Shutdown
+                    ) {
+                        break 'session;
+                    }
                 } else {
                     session_persisted = false;
                 }
@@ -405,6 +432,7 @@ enum TurnInput {
     Continue,
     Interrupt,
     Shutdown,
+    Disconnect(String),
 }
 
 fn handle_turn_input(
@@ -421,6 +449,9 @@ fn handle_turn_input(
             id: input_id,
             op: Op::Steer(text),
         }) => {
+            if let Some(name) = crate::decode_mcp_disconnect(&text) {
+                return TurnInput::Disconnect(name.to_string());
+            }
             if let Some(ids) = crate::decode_cancel_steer(&text) {
                 pending
                     .lock()
@@ -488,6 +519,9 @@ async fn handle_user_turn_with_deferred(
                     break 'turn (TurnEndStatus::Interrupted { reason: None }, 0);
                 }
                 TurnInput::Shutdown => return None,
+                TurnInput::Disconnect(name) => {
+                    disconnect_mcp(context.settings, &name, context.info, context.events, id).await;
+                }
             }
         }
         tokio::select! {
@@ -523,6 +557,10 @@ async fn handle_user_turn_with_deferred(
                     break 'turn (TurnEndStatus::Interrupted { reason: None }, 0);
                 }
                 TurnInput::Shutdown => return None,
+                TurnInput::Disconnect(name) => {
+                    disconnect_mcp(context.settings, &name, context.info, context.events, id)
+                        .await;
+                }
             }
         }
     };
@@ -665,7 +703,7 @@ async fn ensure_session_prefix<'a>(
     if let Some(prefix) = session_prefix {
         return Some(prefix);
     }
-    let mcp_tools = ensure_mcp_tools(agent, info, events, id).await;
+    let (mcp_tools, mcp_servers) = ensure_mcp_tools(agent, info, events, id, true).await;
     let inputs = PrefixInputs {
         cwd: &info.cwd,
         transcript_path: &transcript.path(),
@@ -673,10 +711,10 @@ async fn ensure_session_prefix<'a>(
         context: &agent.context,
         skills: agent.skills.as_ref(),
     };
-    let prefix_result = if mcp_tools.is_empty() {
+    let prefix_result = if mcp_tools.is_empty() && mcp_servers.is_empty() {
         StablePrefix::build(&inputs)
     } else {
-        StablePrefix::build_with_extra_tools(&inputs, &mcp_tools)
+        StablePrefix::build_with_mcp_tools(&inputs, &mcp_tools, &mcp_servers)
     };
     let built = match prefix_result {
         Ok(built) => built,
@@ -701,14 +739,44 @@ async fn ensure_session_prefix<'a>(
     Some(session_prefix.insert(built))
 }
 
+enum McpWait {
+    Ready,
+    Shutdown,
+    Interrupt,
+}
+
+async fn connect_mcp_with_ops(
+    agent: &AgentSettings,
+    info: &SessionInfo,
+    events: &Events,
+    id: Id,
+    ops: &mut mpsc::Receiver<OpMsg>,
+    deferred: &mut VecDeque<OpMsg>,
+) -> McpWait {
+    let connect = ensure_mcp_tools(agent, info, events, id, false);
+    tokio::pin!(connect);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut connect => return McpWait::Ready,
+            msg = ops.recv() => match msg {
+                Some(OpMsg { op: Op::Shutdown, .. }) | None => return McpWait::Shutdown,
+                Some(OpMsg { op: Op::Interrupt, .. }) => return McpWait::Interrupt,
+                Some(other) => deferred.push_back(other),
+            }
+        }
+    }
+}
+
 async fn ensure_mcp_tools(
     agent: &AgentSettings,
     info: &SessionInfo,
     events: &Events,
     id: Id,
-) -> Vec<ToolDefinition> {
+    announce_notices: bool,
+) -> (Vec<ToolDefinition>, Vec<String>) {
     if !agent.mcp.enabled {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let mut guard = agent.mcp.state.lock().await;
     if guard.is_none() {
@@ -728,23 +796,67 @@ async fn ensure_mcp_tools(
             )
             .await
         };
+        *guard = Some(manager);
+    }
+    let Some(manager) = guard.as_ref() else {
+        return (Vec::new(), Vec::new());
+    };
+    if announce_notices
+        && !agent
+            .mcp
+            .notices_emitted
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
         for notice in manager.notices() {
             emit(events, id, Evt::Info(notice.clone().into()));
         }
-        *guard = Some(manager);
     }
-    guard.as_ref().map_or_else(Vec::new, |manager| {
-        emit_extension_refreshed(info, manager, events, id);
-        manager
-            .tools()
-            .iter()
-            .map(|tool| ToolDefinition {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                input_schema: tool.input_schema.clone(),
-            })
-            .collect()
-    })
+    emit_extension_refreshed(info, manager, events, id);
+    let tools = manager
+        .tools()
+        .iter()
+        .map(|tool| ToolDefinition {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            input_schema: tool.input_schema.clone(),
+        })
+        .collect();
+    let servers = manager
+        .reports()
+        .iter()
+        .filter(|report| report.connected)
+        .map(|report| report.name.clone())
+        .collect();
+    (tools, servers)
+}
+
+async fn disconnect_mcp(
+    agent: &AgentSettings,
+    name: &str,
+    info: &SessionInfo,
+    events: &Events,
+    id: Id,
+) {
+    let mut guard = agent.mcp.state.lock().await;
+    let Some(manager) = guard.as_mut() else {
+        emit(
+            events,
+            id,
+            Evt::Info(format!("MCP server '{name}' is not connected.").into()),
+        );
+        return;
+    };
+    match manager.disconnect(name).await {
+        Ok(()) => {
+            emit_extension_refreshed(info, manager, events, id);
+            emit(
+                events,
+                id,
+                Evt::Info(format!("Disconnected MCP server '{name}'.").into()),
+            );
+        }
+        Err(error) => emit(events, id, Evt::Info(format!("{error}").into())),
+    }
 }
 
 fn emit_extension_refreshed(
@@ -1878,6 +1990,7 @@ mod tests {
                 config_path: None,
                 options: kmet_mcp::McpOptions::default(),
                 state: Arc::new(tokio::sync::Mutex::new(None)),
+                notices_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         };
         let prefix = StablePrefix::build(&PrefixInputs {
@@ -2113,6 +2226,11 @@ for raw in sys.stdin:
                         "FAKE_TOOLS": "echo,error",
                         "FAKE_PID_FILE": pid_file.display().to_string()
                     }
+                },
+                "off": {
+                    "command": "python3",
+                    "args": [script.display().to_string()],
+                    "disabled": true
                 }
             }),
         )?;
@@ -2143,11 +2261,20 @@ for raw in sys.stdin:
             "Text to echo"
         );
         let mut extension_event = None;
+        let mut prefix_summary = None;
         while let Ok(msg) = rx.try_recv() {
-            if let Evt::ExtensionRefreshed(refreshed) = msg.event {
-                extension_event = Some(*refreshed);
+            match msg.event {
+                Evt::ExtensionRefreshed(refreshed) => extension_event = Some(*refreshed),
+                Evt::Info(text) if text.to_string().starts_with("Context prefix") => {
+                    prefix_summary = Some(text.to_string());
+                }
+                _ => {}
             }
         }
+        let summary = prefix_summary.ok_or_else(|| anyhow::anyhow!("missing prefix summary"))?;
+        assert!(summary.contains("Tools: Bash\n  MCP: fake"));
+        assert!(!summary.contains("mcp__fake__echo"));
+        assert!(!summary.contains("off"));
         let refreshed = extension_event.ok_or_else(|| anyhow::anyhow!("missing MCP metadata"))?;
         assert_eq!(refreshed.mcp_servers.len(), 1);
         assert_eq!(refreshed.mcp_servers[0].name, "fake");
@@ -2449,6 +2576,87 @@ for raw in sys.stdin:
                 );
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_connects_before_first_prompt_and_disconnect_stops_server() -> Result<()> {
+        let temp = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let script = write_fake_mcp_script(temp.path())?;
+        let pid_file = temp.path().join("start.pid");
+        let config = write_mcp_config(
+            temp.path(),
+            &json!({
+                "fake": {
+                    "command": "python3",
+                    "args": [script.display().to_string()],
+                    "env": {
+                        "FAKE_TOOLS": "echo",
+                        "FAKE_PID_FILE": pid_file.display().to_string()
+                    }
+                }
+            }),
+        )?;
+        let info = SessionInfo {
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (mut agent, _) = test_agent_settings(&transcript, 0)?;
+        enable_mcp(&mut agent, config);
+        let (_ops_tx, mut ops_rx) = mpsc::channel(4);
+        let mut deferred = VecDeque::new();
+        let wait =
+            connect_mcp_with_ops(&agent, &info, &events, Id::op(), &mut ops_rx, &mut deferred)
+                .await;
+        assert!(matches!(wait, McpWait::Ready));
+        assert!(agent.mcp.state.lock().await.is_some());
+        let mut refreshed = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let Evt::ExtensionRefreshed(state) = msg.event {
+                refreshed = Some(*state);
+            }
+        }
+        let state = refreshed.ok_or_else(|| anyhow::anyhow!("missing startup refresh"))?;
+        assert_eq!(state.mcp_servers.len(), 1);
+        assert_eq!(state.mcp_servers[0].tools.len(), 1);
+        let pid = fs::read_to_string(&pid_file)?;
+        assert!(process_alive(&pid));
+
+        disconnect_mcp(&agent, "fake", &info, &events, Id::op()).await;
+        let mut refreshed_after = None;
+        let mut notice = None;
+        while let Ok(msg) = rx.try_recv() {
+            match msg.event {
+                Evt::ExtensionRefreshed(state) => refreshed_after = Some(*state),
+                Evt::Info(text) if text.to_string().contains("Disconnected MCP server") => {
+                    notice = Some(text.to_string());
+                }
+                _ => {}
+            }
+        }
+        let state = refreshed_after.ok_or_else(|| anyhow::anyhow!("missing disconnect refresh"))?;
+        assert_eq!(state.mcp_servers[0].name, "fake");
+        assert!(state.mcp_servers[0].tools.is_empty());
+        assert!(notice.is_some());
+        assert!(wait_for_process_exit(&pid).await);
+        {
+            let guard = agent.mcp.state.lock().await;
+            let manager = guard
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing manager"))?;
+            assert!(!manager.reports()[0].connected);
+            assert_eq!(manager.tools().len(), 0);
+            let error = manager
+                .call_tool("mcp__fake__echo", json!({"text": "hi"}))
+                .await
+                .err()
+                .map_or_else(String::new, |error| error.to_string());
+            assert!(error.contains("Unknown tool") || error.contains("not connected"));
+        }
+        shutdown_mcp(&agent).await;
         Ok(())
     }
 

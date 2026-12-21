@@ -180,6 +180,9 @@ pub(crate) enum WidgetEvent {
         id: u64,
     },
     QueueRemoveAll,
+    McpDisconnect {
+        name: String,
+    },
     Search {
         target: WidgetTarget,
         query: String,
@@ -192,6 +195,7 @@ pub(crate) enum InteractiveWidget {
     Picker(Picker),
     Browser(Browser),
     Queue(QueueWidget),
+    Mcp(McpWidget),
     Popup(Popup),
 }
 
@@ -199,7 +203,7 @@ impl InteractiveWidget {
     pub(crate) fn placement(&self) -> WidgetPlacement {
         match self {
             Self::Picker(_) => WidgetPlacement::Inline,
-            Self::Browser(_) | Self::Queue(_) => WidgetPlacement::MainSection,
+            Self::Browser(_) | Self::Queue(_) | Self::Mcp(_) => WidgetPlacement::MainSection,
             Self::Popup(_) => WidgetPlacement::Popup,
         }
     }
@@ -209,6 +213,7 @@ impl InteractiveWidget {
             Self::Picker(_) => KeyContext::Picker,
             Self::Browser(_) => KeyContext::Browser,
             Self::Queue(_) => KeyContext::Queue,
+            Self::Mcp(_) => KeyContext::Mcp,
             Self::Popup(_) => KeyContext::Popup,
         }
     }
@@ -222,6 +227,7 @@ impl InteractiveWidget {
             Self::Picker(picker) => picker.apply_command(command),
             Self::Browser(browser) => browser.apply_command(command),
             Self::Queue(queue) => queue.apply_command(command),
+            Self::Mcp(mcp) => mcp.apply_command(command),
             Self::Popup(popup) => popup.apply_command(command),
         }
     }
@@ -240,14 +246,14 @@ impl InteractiveWidget {
         match self {
             Self::Picker(picker) => picker.handle_text_input(key),
             Self::Browser(browser) => browser.handle_text_input(key),
-            Self::Queue(_) | Self::Popup(_) => WidgetEvent::None,
+            Self::Queue(_) | Self::Mcp(_) | Self::Popup(_) => WidgetEvent::None,
         }
     }
 
     pub(crate) fn desired_height(&self, max_height: u16) -> u16 {
         match self {
             Self::Picker(picker) => picker.desired_height(max_height),
-            Self::Browser(_) | Self::Queue(_) | Self::Popup(_) => 0,
+            Self::Browser(_) | Self::Queue(_) | Self::Mcp(_) | Self::Popup(_) => 0,
         }
     }
 
@@ -262,6 +268,7 @@ impl InteractiveWidget {
                 picker.move_selection(delta);
             }
             Self::Queue(queue) => queue.scroll_by(lines, false),
+            Self::Mcp(mcp) => mcp.scroll_by(lines, false),
             Self::Browser(_) | Self::Picker(_) => {}
         }
     }
@@ -277,6 +284,7 @@ impl InteractiveWidget {
                 picker.move_selection(delta);
             }
             Self::Queue(queue) => queue.scroll_by(lines, true),
+            Self::Mcp(mcp) => mcp.scroll_by(lines, true),
             Self::Browser(_) | Self::Picker(_) => {}
         }
     }
@@ -374,6 +382,189 @@ impl Popup {
     fn scroll_down(&mut self, lines: usize) {
         let max_scroll = self.rows.len().saturating_sub(self.page_size);
         self.scroll = self.scroll.saturating_add(lines).min(max_scroll);
+    }
+}
+
+/// One MCP tool exposed by a server, shown in the `/mcp` detail view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct McpToolItem {
+    pub qualified_name: String,
+    pub description: String,
+}
+
+/// One configured enabled MCP server shown by the `/mcp` widget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct McpServerItem {
+    pub name: String,
+    pub connected: bool,
+    pub tools: Vec<McpToolItem>,
+}
+
+/// Interactive MCP server list with connection status and a per-server tool detail view.
+#[derive(Clone, Debug)]
+pub(crate) struct McpWidget {
+    pub items: Vec<McpServerItem>,
+    pub selected: usize,
+    pub scroll: usize,
+    pub detail_open: bool,
+    pub detail_scroll: usize,
+}
+
+impl McpWidget {
+    pub(crate) fn new(items: Vec<McpServerItem>) -> Self {
+        Self {
+            items,
+            selected: 0,
+            scroll: 0,
+            detail_open: false,
+            detail_scroll: 0,
+        }
+    }
+
+    pub(crate) fn set_items(&mut self, items: Vec<McpServerItem>) {
+        let previous_name = self.selected_item().map(|item| item.name.clone());
+        self.items = items;
+        if self.items.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            self.detail_open = false;
+            self.detail_scroll = 0;
+            return;
+        }
+        self.selected = previous_name
+            .as_ref()
+            .and_then(|name| self.items.iter().position(|item| &item.name == name))
+            .unwrap_or_else(|| self.selected.min(self.items.len() - 1));
+        if previous_name.is_some_and(|name| self.items.iter().all(|item| item.name != name)) {
+            self.detail_open = false;
+            self.detail_scroll = 0;
+        }
+    }
+
+    pub(crate) fn selected_item(&self) -> Option<&McpServerItem> {
+        self.items.get(self.selected)
+    }
+
+    pub(crate) fn sync_scroll(&mut self, viewport_rows: usize) {
+        if viewport_rows == 0 || self.items.is_empty() {
+            self.scroll = 0;
+            return;
+        }
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + viewport_rows {
+            self.scroll = self.selected + 1 - viewport_rows;
+        }
+        let max_scroll = self.items.len().saturating_sub(viewport_rows);
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    pub(crate) fn apply_command(&mut self, command: &KeyCommand) -> WidgetEvent {
+        match command {
+            KeyCommand::Cancel => {
+                if self.detail_open {
+                    self.detail_open = false;
+                    self.detail_scroll = 0;
+                    return WidgetEvent::None;
+                }
+                return WidgetEvent::Cancel;
+            }
+            KeyCommand::ShowDetails => {
+                if self.detail_open {
+                    self.detail_open = false;
+                    self.detail_scroll = 0;
+                } else if !self.items.is_empty() {
+                    self.detail_open = true;
+                    self.detail_scroll = 0;
+                }
+            }
+            KeyCommand::Disconnect => {
+                if self.detail_open
+                    && let Some(item) = self.selected_item()
+                    && item.connected
+                {
+                    return WidgetEvent::McpDisconnect {
+                        name: item.name.clone(),
+                    };
+                }
+            }
+            KeyCommand::MoveUp => {
+                if self.detail_open {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                } else {
+                    self.move_selection(-1);
+                }
+            }
+            KeyCommand::MoveDown => {
+                if self.detail_open {
+                    self.detail_scroll = self.detail_scroll.saturating_add(1);
+                } else {
+                    self.move_selection(1);
+                }
+            }
+            KeyCommand::PageUp => {
+                if self.detail_open {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(10);
+                } else {
+                    self.move_selection(-10);
+                }
+            }
+            KeyCommand::PageDown => {
+                if self.detail_open {
+                    self.detail_scroll = self.detail_scroll.saturating_add(10);
+                } else {
+                    self.move_selection(10);
+                }
+            }
+            KeyCommand::Home => {
+                if self.detail_open {
+                    self.detail_scroll = 0;
+                } else {
+                    self.selected = 0;
+                    self.scroll = 0;
+                }
+            }
+            KeyCommand::End => {
+                if self.detail_open {
+                    self.detail_scroll = usize::MAX;
+                } else if !self.items.is_empty() {
+                    self.selected = self.items.len() - 1;
+                }
+            }
+            _ => {}
+        }
+        WidgetEvent::None
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        let max_index = self.items.len() - 1;
+        if delta < 0 {
+            self.selected = self.selected.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.selected = self
+                .selected
+                .saturating_add(delta.unsigned_abs())
+                .min(max_index);
+        }
+    }
+
+    pub(crate) fn scroll_by(&mut self, lines: usize, down: bool) {
+        if self.detail_open {
+            if down {
+                self.detail_scroll = self.detail_scroll.saturating_add(lines);
+            } else {
+                self.detail_scroll = self.detail_scroll.saturating_sub(lines);
+            }
+        } else if down {
+            self.move_selection(isize::try_from(lines).unwrap_or(isize::MAX));
+        } else {
+            self.move_selection(-isize::try_from(lines).unwrap_or(isize::MAX));
+        }
     }
 }
 

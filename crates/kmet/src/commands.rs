@@ -120,6 +120,13 @@ pub(crate) const COMMANDS: &[SlashCommandSpec] = &[
         takes_args: true,
     },
     SlashCommandSpec {
+        name: "mcp",
+        aliases: &[],
+        args_hint: "",
+        description: "Inspect MCP servers and disconnect them",
+        takes_args: false,
+    },
+    SlashCommandSpec {
         name: "queue",
         aliases: &["queued"],
         args_hint: "",

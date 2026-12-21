@@ -269,12 +269,18 @@ Only local stdio servers are supported. Kmet does not read project `.mcp.json`
 files. Configured server commands run with your local user privileges and are
 trusted code.
 
-When enabled, Kmet connects and discovers tools before building the stable
-prefix, so MCP tools are in the model tool list from the first request and stay
-stable for prompt caching. Presented tool names are collision-safe qualified
+When enabled, Kmet connects and discovers tools at session start and before
+building the stable prefix, so MCP tools are in the model tool list from the
+first request and stay stable for prompt caching. The first-prompt prefix notice
+lists only base tools under `Tools` and adds `MCP: <server>, <server>` for
+connected enabled servers. Presented tool names are collision-safe qualified
 names such as `mcp__files__read`. Invalid or duplicate names are reported and
 skipped without blocking Bash or other working servers. Per-server startup
 failures are shown as notices; other servers and Bash continue.
+
+Run `/mcp` to list configured enabled MCP servers. A green dot marks a server
+that is enabled and connected now. Press Enter on a server to see its exposed
+tools and the disconnect option; press `d`, `x`, or `Delete` to disconnect it.
 
 Text results from MCP tools are converted to tool results. Unsupported result
 content such as images or embedded resources returns a clear tool error. Calls
@@ -337,7 +343,7 @@ preset = "dark" # dark, midnight, or light
 
 ## Keybindings
 
-Customize keys in `[keys]` using Helix notation (`C-` for Ctrl, `A-` for Alt, `S-` for Shift). Bind a key to a command name, a sequence of commands (a macro), `no_op` to unbind a default, or `:command` to run a slash command. Prefix a key with a context to scope it: `global:`, `shared:`, `composer:` (aliases `conversation:`, `main:`), `picker:`, `browser:`, `queue:`, or `popup:`. Unqualified keys keep the existing main-conversation behavior.
+Customize keys in `[keys]` using Helix notation (`C-` for Ctrl, `A-` for Alt, `S-` for Shift). Bind a key to a command name, a sequence of commands (a macro), `no_op` to unbind a default, or `:command` to run a slash command. Prefix a key with a context to scope it: `global:`, `shared:`, `composer:` (aliases `conversation:`, `main:`), `picker:`, `browser:`, `queue:`, `mcp:`, or `popup:`. Unqualified keys keep the existing main-conversation behavior.
 
 ```toml
 [keys]
@@ -354,7 +360,7 @@ Customize keys in `[keys]` using Helix notation (`C-` for Ctrl, `A-` for Alt, `S
 "shared:C-r" = "page_down"
 ```
 
-Every binding has a context. In a picker, browser, queue, or popup, key resolution is deterministic and uses this order:
+Every binding has a context. In a picker, browser, queue, MCP list, or popup, key resolution is deterministic and uses this order:
 
 1. Active widget binding, for example `picker:C-j` or `queue:Del`
 2. Shared navigation binding, for example arrows, `PageUp`/`PageDown`, `Home`/`End`, `Esc`, or `Ctrl+C`
@@ -383,6 +389,10 @@ Session and model browser defaults: `ret` `accept`, `tab` `toggle_search`, `C-a`
 ### Queue
 
 Queued-messages list defaults: `ret`/`v` `show_details`, `q` `cancel`, `d`/`del` `queue_remove`, `D`/`C-x`/`C-d` `queue_remove_all`, `j`/`k` `move_down`/`move_up`, plus shared navigation. Removing multiline or ambiguous messages and removing all still use the queue confirmation.
+
+### MCP
+
+MCP server list defaults: `ret`/`v` `show_details`, `d`/`x`/`del` `disconnect`, `q` `cancel`, plus shared navigation. Disconnect stops the selected server process and removes its tools from later calls.
 
 ### Popup
 
@@ -413,6 +423,7 @@ access and environment, not in a sandbox.
   slider with Left/Right, and press Enter to apply both; `/model <id>` sets the
   model directly
 - `/session` (or `/sessions`): open the session browser to filter, search content, switch sessions, or archive a session with `Ctrl+A`/`Delete` after confirmation
+- `/mcp`: list configured enabled MCP servers with a green dot for enabled and connected servers, open a server's tools, and disconnect it with `d`, `x`, or `Delete`
 - `/queue` (or `/queued`): open the queued messages list, also available with `Ctrl+Q` or the `show_queue` keybinding command while a turn runs. Use `Up`/`Down` to move, `Enter` to view the full original text, `d`/`Delete` to remove the selected item, `Ctrl+X`/`Ctrl+D` or `Shift+D` to remove all, and `Esc` to close. Multiline, duplicate, long, or similar-prefix messages ask for confirmation before removal, and removing all always asks. Items are tracked by queue id, not by text, so duplicate text stays safe. A message already handed to the agent cannot be removed. The widget refreshes its count and closes when the queue becomes empty
 - `/rename <name>`: rename the current session
 - `/resume [id]`: open the session browser without an id, or resume a saved session by id

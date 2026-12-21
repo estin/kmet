@@ -433,6 +433,25 @@ impl McpManager {
         convert_call_result(name, result, self.options.max_output_bytes)
     }
 
+    /// Disconnect one connected server, stop its process, and remove its tools.
+    pub async fn disconnect(&mut self, name: &str) -> Result<()> {
+        let Some(mut server) = self.servers.remove(name) else {
+            bail!("MCP server '{name}' is not connected");
+        };
+        let _ = server
+            .client
+            .close_with_timeout(self.options.shutdown_timeout)
+            .await;
+        self.routes.retain(|_, route| route.server != name);
+        self.tools.retain(|tool| tool.server != name);
+        if let Some(report) = self.reports.iter_mut().find(|report| report.name == name) {
+            report.connected = false;
+            report.tools.clear();
+            report.error = Some("disconnected".into());
+        }
+        Ok(())
+    }
+
     /// Close all server processes and wait briefly for each running service.
     pub async fn shutdown(mut self) {
         for server in self.servers.values_mut() {
@@ -836,6 +855,39 @@ for raw in sys.stdin:
             wait_for_process_exit(&pid).await,
             "process {pid} still alive"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnect_stops_server_and_removes_tools() -> Result<()> {
+        let temp = TempDir::new()?;
+        let pid_file = temp.path().join("disconnect.pid");
+        let config = fake_config(&temp, "fake", "normal", Some("echo"), Some(&pid_file))?;
+        let mut manager = McpManager::connect_config(&config, test_options()).await;
+        assert_eq!(manager.tools().len(), 1);
+        assert_eq!(
+            manager
+                .call_tool("mcp__fake__echo", json!({"text": "hi"}))
+                .await?,
+            "echo:hi"
+        );
+        let pid = fs::read_to_string(&pid_file)?;
+        assert!(process_alive(&pid));
+        manager.disconnect("fake").await?;
+        assert_eq!(manager.tools().len(), 0);
+        assert_eq!(manager.reports().len(), 1);
+        assert!(!manager.reports()[0].connected);
+        assert_eq!(manager.reports()[0].tools.len(), 0);
+        assert_eq!(manager.reports()[0].error.as_deref(), Some("disconnected"));
+        let error = manager
+            .call_tool("mcp__fake__echo", json!({"text": "hi"}))
+            .await
+            .err()
+            .map_or_else(String::new, |error| error.to_string());
+        assert!(error.contains("Unknown tool"));
+        assert!(wait_for_process_exit(&pid).await);
+        assert!(manager.disconnect("fake").await.is_err());
+        manager.shutdown().await;
         Ok(())
     }
 
