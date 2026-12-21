@@ -379,7 +379,7 @@ pub(crate) struct App {
 
 impl App {
     fn new(project_path: &Path, settings: &Settings, base_request: SessionRequest) -> Self {
-        let branch = git_branch(project_path).unwrap_or_else(|| "-".to_string());
+        let branch = git_branch_label(project_path);
         let project_name = project_path
             .file_name()
             .and_then(|name| name.to_str())
@@ -2877,6 +2877,19 @@ impl App {
         }))
     }
 
+    pub(crate) fn set_branch(&mut self, branch: String) -> bool {
+        if self.branch == branch {
+            return false;
+        }
+        self.branch = branch;
+        true
+    }
+
+    pub(crate) fn refresh_branch(&mut self) -> bool {
+        let branch = git_branch_label(&self.project_path);
+        self.set_branch(branch)
+    }
+
     fn on_event_with_parent(&mut self, event: Evt, parent: Option<Id>) {
         match event {
             Evt::SessionStart(info) | Evt::SessionUpdated(info) => self.apply_session_info(&info),
@@ -2945,7 +2958,10 @@ impl App {
             }
             Evt::ToolStart(tool) => self.start_tool(tool),
             Evt::ToolUpdate(update) => self.update_tool(&update),
-            Evt::ToolEnd(end) => self.end_tool(&end),
+            Evt::ToolEnd(end) => {
+                self.end_tool(&end);
+                self.refresh_branch();
+            }
             Evt::Info(notice) => {
                 if self.session_name.is_some() {
                     self.push_entry(EntryKind::Info(notice.to_string()));
@@ -3266,6 +3282,40 @@ impl KeyReader {
     async fn shutdown(self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.handle.await;
+    }
+}
+
+const BRANCH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+struct BranchWatcher {
+    handle: tokio::task::JoinHandle<()>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<String>,
+}
+
+impl BranchWatcher {
+    fn spawn(project_path: PathBuf, initial: String, interval: Duration) -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(async move {
+            let mut last = initial;
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let current = git_branch_label(&project_path);
+                if current != last {
+                    last.clone_from(&current);
+                    if sender.send(current).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Self { handle, receiver }
+    }
+
+    fn shutdown(self) {
+        self.handle.abort();
     }
 }
 
@@ -3746,6 +3796,11 @@ async fn run_ui(
         app.restore_session(session);
     }
     let mut keys = KeyReader::spawn();
+    let mut branch_watcher = BranchWatcher::spawn(
+        app.project_path.clone(),
+        app.branch.clone(),
+        BRANCH_POLL_INTERVAL,
+    );
     let (widget_tx, mut widget_rx) = tokio::sync::mpsc::unbounded_channel::<WidgetUpdate>();
     let mut herdr = herdr::Herdr::start(settings.herdr);
     let mut herdr_state = Some(herdr::State::Idle);
@@ -3761,6 +3816,10 @@ async fn run_ui(
         tokio::pin!(tick);
         let action = tokio::select! {
             event = client.next_ui_event() => handle_client_event(&mut app, event),
+            Some(branch) = branch_watcher.receiver.recv() => {
+                app.set_branch(branch);
+                Action::None
+            }
             Some(update) = widget_rx.recv() => {
                 let catalog = model_catalog.cached();
                 app.apply_widget_update(update, catalog.as_deref())
@@ -3789,6 +3848,7 @@ async fn run_ui(
             }
             Action::OpenEditor => {
                 keys = open_external_editor(terminal, keys, &mut app, &mut cursor_theme).await?;
+                app.refresh_branch();
             }
             Action::Copy(text) => {
                 copy_text_feedback(&mut app, &text, "last model output");
@@ -3815,24 +3875,35 @@ async fn run_ui(
             }
         }
 
-        if app.theme().name != cursor_theme {
-            apply_cursor_theme(app.theme())?;
-            cursor_theme.clone_from(&app.theme().name);
-        }
-
-        let state = if app.is_busy() {
-            herdr::State::Working
-        } else {
-            herdr::State::Idle
-        };
-        if herdr_state != Some(state) {
-            herdr.report(state);
-            herdr_state = Some(state);
-        }
+        sync_ui_effects(&app, &mut cursor_theme, &mut herdr, &mut herdr_state)?;
     }
 
     herdr.release();
+    branch_watcher.shutdown();
     keys.shutdown().await;
+    Ok(())
+}
+
+fn sync_ui_effects(
+    app: &App,
+    cursor_theme: &mut String,
+    herdr: &mut herdr::Herdr,
+    herdr_state: &mut Option<herdr::State>,
+) -> Result<()> {
+    if app.theme().name != *cursor_theme {
+        apply_cursor_theme(app.theme())?;
+        cursor_theme.clone_from(&app.theme().name);
+    }
+
+    let state = if app.is_busy() {
+        herdr::State::Working
+    } else {
+        herdr::State::Idle
+    };
+    if *herdr_state != Some(state) {
+        herdr.report(state);
+        *herdr_state = Some(state);
+    }
     Ok(())
 }
 
@@ -4183,23 +4254,71 @@ fn reset_cursor_theme() {
     );
 }
 
-fn git_branch(path: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
+fn resolve_git_dir(path: &Path) -> Option<PathBuf> {
+    let resolved: std::borrow::Cow<'_, Path> = if path.is_absolute() {
+        std::borrow::Cow::Borrowed(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        std::borrow::Cow::Owned(cwd.join(path))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    for dir in resolved.ancestors() {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        if dot_git.is_file() {
+            let content = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir = content
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+                .trim();
+            if gitdir.is_empty() {
+                return None;
+            }
+            let gitdir_path = PathBuf::from(gitdir);
+            return Some(if gitdir_path.is_absolute() {
+                gitdir_path
+            } else {
+                dir.join(gitdir_path)
+            });
+        }
+    }
+    None
+}
+
+fn parse_git_head(contents: &str) -> Option<String> {
+    let line = contents.lines().next()?.trim();
+    if line.is_empty() {
         return None;
     }
-    let branch = String::from_utf8(output.stdout).ok()?;
-    let branch = branch.trim();
-    if branch.is_empty() {
-        None
+    if let Some(rest) = line.strip_prefix("ref:") {
+        let target = rest.trim();
+        if target.is_empty() {
+            return None;
+        }
+        if let Some(branch) = target.strip_prefix("refs/heads/") {
+            if branch.is_empty() {
+                None
+            } else {
+                Some(branch.to_string())
+            }
+        } else {
+            Some(target.strip_prefix("refs/").unwrap_or(target).to_string())
+        }
     } else {
-        Some(branch.to_string())
+        Some("HEAD".to_string())
     }
+}
+
+fn git_branch(path: &Path) -> Option<String> {
+    let git_dir = resolve_git_dir(path)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    parse_git_head(&head)
+}
+
+fn git_branch_label(path: &Path) -> String {
+    git_branch(path).unwrap_or_else(|| "-".to_string())
 }
 
 pub(crate) fn tool_command(tool: &ToolUse) -> String {
@@ -8865,6 +8984,118 @@ mod tests {
         );
         assert!(matches!(reset_notice, Action::None));
         assert_eq!(reset_app.session_name, None);
+        Ok(())
+    }
+
+    #[test]
+    fn git_branch_reads_head_for_repo_nested_dir_worktree_and_detached() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir(&git_dir)?;
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+        assert_eq!(git_branch(dir.path()).as_deref(), Some("main"));
+
+        let nested = dir.path().join("src").join("nested");
+        std::fs::create_dir_all(&nested)?;
+        assert_eq!(git_branch(&nested).as_deref(), Some("main"));
+
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat/live-branch\n")?;
+        assert_eq!(git_branch(&nested).as_deref(), Some("feat/live-branch"));
+
+        std::fs::write(
+            git_dir.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )?;
+        assert_eq!(git_branch(dir.path()).as_deref(), Some("HEAD"));
+
+        let worktree = tempfile::tempdir()?;
+        let wt_git = dir.path().join(".git").join("worktrees").join("wt1");
+        std::fs::create_dir_all(&wt_git)?;
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/wt-branch\n")?;
+        std::fs::write(
+            worktree.path().join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )?;
+        assert_eq!(git_branch(worktree.path()).as_deref(), Some("wt-branch"));
+
+        let non_repo = tempfile::tempdir()?;
+        assert_eq!(git_branch(non_repo.path()), None);
+        assert_eq!(git_branch_label(non_repo.path()), "-");
+        Ok(())
+    }
+
+    #[test]
+    fn status_line_updates_when_git_branch_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir(&git_dir)?;
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+
+        let settings = Settings::default();
+        let mut app = App::new(dir.path(), &settings, SessionRequest::default());
+        app.model_id = "test-model".into();
+        app.provider_id = "openai-compatible".into();
+        app.project_name = "kmet".into();
+        assert_eq!(app.branch, "main");
+
+        let backend = TestBackend::new(120, 12);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        assert!(buffer_text(terminal.backend().buffer()).contains("· 0% ctx · main"));
+
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat/new-branch\n")?;
+        assert!(app.refresh_branch());
+        assert!(!app.refresh_branch());
+        assert_eq!(app.branch, "feat/new-branch");
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("· 0% ctx · feat/new-branch"));
+        assert!(!text.contains("· 0% ctx · main"));
+
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/after-tool\n")?;
+        app.on_event_with_parent(
+            Evt::ToolEnd(ToolEnd {
+                tool_use_id: "tool-1".into(),
+                tool_name: "Bash".into(),
+                status: ante_protocol_shape::ToolEndStatus::Completed,
+                result_json: serde_json::Value::String("Switched to branch".into()),
+            }),
+            None,
+        );
+        assert_eq!(app.branch, "after-tool");
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        assert!(buffer_text(terminal.backend().buffer()).contains("· 0% ctx · after-tool"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn branch_watcher_emits_updates_when_head_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir(&git_dir)?;
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+
+        let mut watcher = BranchWatcher::spawn(
+            dir.path().to_path_buf(),
+            "main".to_string(),
+            Duration::from_millis(15),
+        );
+
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat/watched\n")?;
+        let updated = tokio::time::timeout(Duration::from_secs(2), watcher.receiver.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for branch update"))?;
+        assert_eq!(updated.as_deref(), Some("feat/watched"));
+
+        std::fs::remove_dir_all(&git_dir)?;
+        let cleared = tokio::time::timeout(Duration::from_secs(2), watcher.receiver.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out waiting for cleared branch"))?;
+        assert_eq!(cleared.as_deref(), Some("-"));
+
+        watcher.shutdown();
         Ok(())
     }
 }
