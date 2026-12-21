@@ -120,6 +120,13 @@ pub(crate) const COMMANDS: &[SlashCommandSpec] = &[
         takes_args: true,
     },
     SlashCommandSpec {
+        name: "queue",
+        aliases: &["queued"],
+        args_hint: "",
+        description: "Inspect and remove queued messages",
+        takes_args: false,
+    },
+    SlashCommandSpec {
         name: "info",
         aliases: &[],
         args_hint: "",

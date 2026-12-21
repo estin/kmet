@@ -1,4 +1,4 @@
-//! Centered confirmation modal for session actions.
+//! Centered confirmation modal for destructive actions.
 
 use ratatui::{
     Frame,
@@ -9,7 +9,7 @@ use ratatui::{
 
 use crate::ui::styles::Styles;
 
-pub(crate) fn draw(frame: &mut Frame, area: Rect, question: &str, styles: Styles) {
+pub(crate) fn draw(frame: &mut Frame, area: Rect, title: &str, question: &str, styles: Styles) {
     let max_width = area.width.saturating_sub(4).max(1);
     let preferred_width = ((u32::from(area.width) * 60) / 100).clamp(40, 72);
     let width = u16::try_from(preferred_width)
@@ -51,7 +51,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, question: &str, styles: Styles
     }
 
     let lines = vec![
-        Line::from(Span::styled("Archive session", styles.prompt_prefix())),
+        Line::from(Span::styled(title.to_string(), styles.prompt_prefix())),
         Line::default(),
         Line::from(Span::styled(question.to_string(), styles.primary())),
         Line::default(),

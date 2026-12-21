@@ -175,6 +175,10 @@ pub(crate) enum WidgetEvent {
         target: WidgetTarget,
         value: String,
     },
+    QueueRemove {
+        id: u64,
+    },
+    QueueRemoveAll,
     Search {
         target: WidgetTarget,
         query: String,
@@ -186,6 +190,7 @@ pub(crate) enum WidgetEvent {
 pub(crate) enum InteractiveWidget {
     Picker(Picker),
     Browser(Browser),
+    Queue(QueueWidget),
     Popup(Popup),
 }
 
@@ -193,7 +198,7 @@ impl InteractiveWidget {
     pub(crate) fn placement(&self) -> WidgetPlacement {
         match self {
             Self::Picker(_) => WidgetPlacement::Inline,
-            Self::Browser(_) => WidgetPlacement::MainSection,
+            Self::Browser(_) | Self::Queue(_) => WidgetPlacement::MainSection,
             Self::Popup(_) => WidgetPlacement::Popup,
         }
     }
@@ -202,6 +207,7 @@ impl InteractiveWidget {
         match self {
             Self::Picker(picker) => picker.handle_key(key),
             Self::Browser(browser) => browser.handle_key(key),
+            Self::Queue(queue) => queue.handle_key(key),
             Self::Popup(popup) => popup.handle_key(key),
         }
     }
@@ -209,7 +215,7 @@ impl InteractiveWidget {
     pub(crate) fn desired_height(&self, max_height: u16) -> u16 {
         match self {
             Self::Picker(picker) => picker.desired_height(max_height),
-            Self::Browser(_) | Self::Popup(_) => 0,
+            Self::Browser(_) | Self::Queue(_) | Self::Popup(_) => 0,
         }
     }
 
@@ -223,6 +229,7 @@ impl InteractiveWidget {
             Self::Picker(picker) if matches!(picker.state, PickerState::Ready) => {
                 picker.move_selection(delta);
             }
+            Self::Queue(queue) => queue.scroll_by(lines, false),
             Self::Browser(_) | Self::Picker(_) => {}
         }
     }
@@ -237,6 +244,7 @@ impl InteractiveWidget {
             Self::Picker(picker) if matches!(picker.state, PickerState::Ready) => {
                 picker.move_selection(delta);
             }
+            Self::Queue(queue) => queue.scroll_by(lines, true),
             Self::Browser(_) | Self::Picker(_) => {}
         }
     }
@@ -325,6 +333,181 @@ impl Popup {
     fn scroll_down(&mut self, lines: usize) {
         let max_scroll = self.rows.len().saturating_sub(self.page_size);
         self.scroll = self.scroll.saturating_add(lines).min(max_scroll);
+    }
+}
+
+/// One queued user message shown by the queue widget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueueItem {
+    pub(crate) id: u64,
+    pub(crate) position: usize,
+    pub(crate) preview: String,
+    pub(crate) meta: String,
+    pub(crate) detail: String,
+}
+
+/// User-controlled list of queued messages waiting for the running turn.
+#[derive(Clone, Debug)]
+pub(crate) struct QueueWidget {
+    pub(crate) items: Vec<QueueItem>,
+    pub(crate) selected: usize,
+    pub(crate) scroll: usize,
+    pub(crate) detail_open: bool,
+    pub(crate) detail_scroll: usize,
+}
+
+impl QueueWidget {
+    pub(crate) fn new(items: Vec<QueueItem>) -> Self {
+        Self {
+            items,
+            selected: 0,
+            scroll: 0,
+            detail_open: false,
+            detail_scroll: 0,
+        }
+    }
+
+    pub(crate) fn set_items(&mut self, items: Vec<QueueItem>) {
+        let previous_id = self.selected_item().map(|item| item.id);
+        self.items = items;
+        if self.items.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            self.detail_open = false;
+            self.detail_scroll = 0;
+            return;
+        }
+        self.selected = previous_id
+            .and_then(|id| self.items.iter().position(|item| item.id == id))
+            .unwrap_or_else(|| self.selected.min(self.items.len() - 1));
+        if previous_id.is_some_and(|id| self.items.iter().all(|item| item.id != id)) {
+            self.detail_open = false;
+            self.detail_scroll = 0;
+        }
+    }
+
+    pub(crate) fn selected_item(&self) -> Option<&QueueItem> {
+        self.items.get(self.selected)
+    }
+
+    pub(crate) fn sync_scroll(&mut self, viewport_rows: usize) {
+        if viewport_rows == 0 || self.items.is_empty() {
+            self.scroll = 0;
+            return;
+        }
+        if self.selected < self.scroll {
+            self.scroll = self.selected;
+        } else if self.selected >= self.scroll + viewport_rows {
+            self.scroll = self.selected + 1 - viewport_rows;
+        }
+        let max_scroll = self.items.len().saturating_sub(viewport_rows);
+        self.scroll = self.scroll.min(max_scroll);
+    }
+
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> WidgetEvent {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && key.code == KeyCode::Char('c') {
+            return WidgetEvent::Cancel;
+        }
+        if self.detail_open {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('v' | 'q') => {
+                    self.detail_open = false;
+                    self.detail_scroll = 0;
+                }
+                KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                    self.detail_scroll = self.detail_scroll.saturating_add(1);
+                }
+                KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(10),
+                KeyCode::Home => self.detail_scroll = 0,
+                _ => {}
+            }
+            return WidgetEvent::None;
+        }
+        if key.code == KeyCode::Esc || (!ctrl && !alt && key.code == KeyCode::Char('q')) {
+            return WidgetEvent::Cancel;
+        }
+        if (ctrl && matches!(key.code, KeyCode::Char('x' | 'd')))
+            || (!ctrl && !alt && key.code == KeyCode::Char('D'))
+        {
+            return if self.items.is_empty() {
+                WidgetEvent::None
+            } else {
+                WidgetEvent::QueueRemoveAll
+            };
+        }
+        if ctrl {
+            match key.code {
+                KeyCode::Char('p' | 'k') => self.move_selection(-1),
+                KeyCode::Char('n' | 'j') => self.move_selection(1),
+                _ => {}
+            }
+            return WidgetEvent::None;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if !alt => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') if !alt => self.move_selection(1),
+            KeyCode::PageUp => self.move_selection(-10),
+            KeyCode::PageDown => self.move_selection(10),
+            KeyCode::Home => {
+                self.selected = 0;
+                self.scroll = 0;
+            }
+            KeyCode::End => {
+                if !self.items.is_empty() {
+                    self.selected = self.items.len() - 1;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('v') if !alt => {
+                if !self.items.is_empty() {
+                    self.detail_open = true;
+                    self.detail_scroll = 0;
+                }
+            }
+            KeyCode::Delete | KeyCode::Char('d') if !alt => {
+                if let Some(item) = self.selected_item() {
+                    return WidgetEvent::QueueRemove { id: item.id };
+                }
+            }
+            _ => {}
+        }
+        WidgetEvent::None
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            self.selected = 0;
+            self.scroll = 0;
+            return;
+        }
+        let max_index = self.items.len() - 1;
+        if delta < 0 {
+            self.selected = self.selected.saturating_sub(delta.unsigned_abs());
+        } else {
+            self.selected = self
+                .selected
+                .saturating_add(delta.unsigned_abs())
+                .min(max_index);
+        }
+    }
+
+    pub(crate) fn scroll_by(&mut self, lines: usize, down: bool) {
+        if self.detail_open {
+            if down {
+                self.detail_scroll = self.detail_scroll.saturating_add(lines);
+            } else {
+                self.detail_scroll = self.detail_scroll.saturating_sub(lines);
+            }
+        } else if down {
+            self.move_selection(isize::try_from(lines).unwrap_or(isize::MAX));
+        } else {
+            self.move_selection(-isize::try_from(lines).unwrap_or(isize::MAX));
+        }
     }
 }
 

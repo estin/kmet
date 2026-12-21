@@ -14,6 +14,7 @@ pub(crate) mod markdown;
 pub(crate) mod message;
 pub(crate) mod picker;
 pub(crate) mod popup;
+pub(crate) mod queue;
 pub(crate) mod status_line;
 pub(crate) mod suggestions;
 pub(crate) mod thinking;
@@ -33,7 +34,7 @@ pub(crate) fn entry_paragraph(
 ) -> (Paragraph<'static>, usize) {
     let text = match &entry.kind {
         EntryKind::User(text) => message::user_text(text, symbols, styles),
-        EntryKind::QueuedUser(text) => message::queued_user_text(text, symbols, styles),
+        EntryKind::QueuedUser { text, .. } => message::queued_user_text(text, symbols, styles),
         EntryKind::Assistant(text) => {
             let text = message::assistant_text(text, width, symbols, styles, streaming);
             let height = text.lines.len().max(1);

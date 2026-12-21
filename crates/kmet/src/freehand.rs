@@ -185,6 +185,11 @@ async fn serve_session(
     let mut is_new_session = true;
     let mut meter = Meter::default();
     'session: while let Some(msg) = ops.recv().await {
+        if let Op::Steer(text) = &msg.op
+            && crate::decode_cancel_steer(text).is_some()
+        {
+            continue;
+        }
         let id = msg.id;
         let is_steer = matches!(&msg.op, Op::Steer(_));
         match msg.op {
@@ -371,10 +376,17 @@ async fn handle_user_turn(
                     id: input_id,
                     op: Op::Steer(text),
                 }) => {
-                    pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push_back((input_id, text));
+                    if let Some(ids) = crate::decode_cancel_steer(&text) {
+                        pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .retain(|(pending_id, _)| !ids.contains(pending_id));
+                    } else {
+                        pending
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push_back((input_id, text));
+                    }
                 }
                 Some(OpMsg {
                     op: Op::Shutdown,
@@ -1540,6 +1552,71 @@ mod tests {
             })
             .ok_or_else(|| anyhow::anyhow!("missing tool result in next request"))?;
         assert!(guidance > tool_result);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_steer_cancel_removes_only_the_targeted_item() -> Result<()> {
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let client = FakeModel {
+            command: "sleep 0.1 && echo tool output".into(),
+            requests: Mutex::default(),
+        };
+        let info = SessionInfo::default();
+        let (settings, prefix) = test_agent_settings(&transcript, 0)?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (ops_tx, mut ops_rx) = mpsc::channel(4);
+        let steer_tx = ops_tx.clone();
+        let steer_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let first = ante_protocol_shape::op_msg(Op::Steer("duplicate".into()));
+            let first_id = first.id;
+            let second = ante_protocol_shape::op_msg(Op::Steer("duplicate".into()));
+            let second_id = second.id;
+            let _ = steer_tx.send(first).await;
+            let _ = steer_tx.send(second).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = steer_tx
+                .send(ante_protocol_shape::op_msg(Op::Steer(
+                    crate::encode_cancel_steer(&[first_id]),
+                )))
+                .await;
+            (first_id, second_id)
+        });
+        let context = TurnContext {
+            client: &client,
+            info: &info,
+            transcript: &transcript,
+            prefix: &prefix,
+            model_catalog: None,
+            settings: &settings,
+            events: &events,
+            store: None,
+        };
+        let leftover = handle_user_turn(
+            &context,
+            &mut Meter::default(),
+            "task".into(),
+            Id::op(),
+            &mut ops_rx,
+        )
+        .await;
+        let leftover = leftover.ok_or_else(|| anyhow::anyhow!("turn should keep running"))?;
+        let (first_id, second_id) = steer_task.await?;
+        assert!(leftover.is_empty());
+        drop(events);
+        let mut emitted = Vec::new();
+        while let Some(msg) = rx.recv().await {
+            emitted.push(msg);
+        }
+        let user_inputs: Vec<_> = emitted
+            .iter()
+            .filter(|msg| matches!(&msg.event, Evt::UserInput(text) if text == "duplicate"))
+            .collect();
+        assert_eq!(user_inputs.len(), 1);
+        assert_eq!(user_inputs[0].parent, Some(second_id));
+        assert_ne!(user_inputs[0].parent, Some(first_id));
         Ok(())
     }
 

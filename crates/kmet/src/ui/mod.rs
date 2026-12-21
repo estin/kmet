@@ -42,6 +42,8 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
         let symbols = &app.symbols;
         if let Some(InteractiveWidget::Browser(browser)) = app.widget.as_mut() {
             components::browser::draw(frame, regions.conversation, browser, styles, symbols);
+        } else if let Some(InteractiveWidget::Queue(queue)) = app.widget.as_mut() {
+            components::queue::draw(frame, regions.conversation, queue, styles, symbols);
         }
     } else {
         draw_conversation(frame, regions.conversation, app, styles);
@@ -57,7 +59,9 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
                 InteractiveWidget::Picker(picker) => {
                     components::picker::draw(frame, area, picker, styles, symbols);
                 }
-                InteractiveWidget::Browser(_) | InteractiveWidget::Popup(_) => {}
+                InteractiveWidget::Browser(_)
+                | InteractiveWidget::Queue(_)
+                | InteractiveWidget::Popup(_) => {}
             }
         } else if !app.is_busy() {
             components::suggestions::draw(
@@ -75,7 +79,22 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
         components::popup::draw(frame, frame.area(), popup, styles);
     }
     if let Some(confirm) = app.archive_confirm.as_ref() {
-        components::confirm::draw(frame, frame.area(), &confirm.question, styles);
+        components::confirm::draw(
+            frame,
+            frame.area(),
+            "Archive session",
+            &confirm.question,
+            styles,
+        );
+    }
+    if let Some(confirm) = app.queue_confirm.as_ref() {
+        components::confirm::draw(
+            frame,
+            frame.area(),
+            "Queued messages",
+            &confirm.question,
+            styles,
+        );
     }
 }
 
@@ -222,7 +241,7 @@ fn entry_fingerprint(entry: &Entry) -> u64 {
             0u8.hash(&mut hasher);
             text.hash(&mut hasher);
         }
-        EntryKind::QueuedUser(text) => {
+        EntryKind::QueuedUser { text, .. } => {
             1u8.hash(&mut hasher);
             text.hash(&mut hasher);
         }

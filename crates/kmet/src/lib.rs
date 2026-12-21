@@ -63,7 +63,7 @@ use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
 use widget::{
     Browser, BrowserColumn, BrowserItem, BrowserMode, InteractiveWidget, Picker, PickerItem, Popup,
-    PopupRow, WidgetEvent, WidgetLoad, WidgetTarget, WidgetUpdate,
+    PopupRow, QueueItem, QueueWidget, WidgetEvent, WidgetLoad, WidgetTarget, WidgetUpdate,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,7 +110,10 @@ pub(crate) struct Entry {
 #[derive(Clone, Debug)]
 pub(crate) enum EntryKind {
     User(String),
-    QueuedUser(String),
+    QueuedUser {
+        id: u64,
+        text: String,
+    },
     Assistant(String),
     Thinking {
         text: String,
@@ -157,6 +160,70 @@ pub(crate) struct ArchiveConfirm {
     pub(crate) question: String,
 }
 
+#[derive(Clone, Debug)]
+struct QueuedMessage {
+    id: u64,
+    text: String,
+    op_id: Option<Id>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueueConfirm {
+    id: Option<u64>,
+    pub(crate) question: String,
+}
+
+const QUEUE_CANCEL_STEER_PREFIX: &str = "\0kmet-cancel-steer:";
+
+pub(crate) fn encode_cancel_steer(ids: &[Id]) -> String {
+    let ids = ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{QUEUE_CANCEL_STEER_PREFIX}{ids}")
+}
+
+pub(crate) fn decode_cancel_steer(text: &str) -> Option<Vec<Id>> {
+    let rest = text.strip_prefix(QUEUE_CANCEL_STEER_PREFIX)?;
+    let ids: Vec<Id> = rest
+        .split(',')
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<Id>().ok())
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+fn queue_preview(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "(blank)".to_string();
+    }
+    let chars: Vec<char> = collapsed.chars().collect();
+    if chars.len() <= 64 {
+        collapsed
+    } else {
+        let head: String = chars.iter().take(48).copied().collect();
+        let tail: String = chars.iter().skip(chars.len() - 14).copied().collect();
+        format!("{head}…{tail}")
+    }
+}
+
+fn queue_meta(text: &str) -> String {
+    let lines = text.lines().count().max(1);
+    let chars = text.chars().count();
+    format!("{lines}L · {chars}c")
+}
+
+fn queue_prefix(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(24)
+        .collect()
+}
+
 pub(crate) struct App {
     base_request: SessionRequest,
     project_path: PathBuf,
@@ -174,7 +241,10 @@ pub(crate) struct App {
     pub(crate) expanded_output: bool,
     pub(crate) input: String,
     pub(crate) cursor: usize,
-    queued_messages: VecDeque<String>,
+    queued_messages: VecDeque<QueuedMessage>,
+    next_queued_id: u64,
+    awaiting_queue_id: Option<u64>,
+    pub(crate) queue_confirm: Option<QueueConfirm>,
     pub(crate) scroll: usize,
     pub(crate) follow_tail: bool,
     pub(crate) max_scroll: usize,
@@ -238,6 +308,9 @@ impl App {
             input: String::new(),
             cursor: 0,
             queued_messages: VecDeque::new(),
+            next_queued_id: 1,
+            awaiting_queue_id: None,
+            queue_confirm: None,
             scroll: 0,
             follow_tail: true,
             max_scroll: 0,
@@ -311,6 +384,11 @@ impl App {
             });
         }
         self.queued_messages.clear();
+        self.awaiting_queue_id = None;
+        self.queue_confirm = None;
+        if matches!(self.widget, Some(InteractiveWidget::Queue(_))) {
+            self.widget = None;
+        }
         self.context = None;
         self.usage = None;
         self.state = RunState::Idle;
@@ -702,7 +780,9 @@ impl App {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 if let Some(
-                    widget @ (InteractiveWidget::Popup(_) | InteractiveWidget::Browser(_)),
+                    widget @ (InteractiveWidget::Popup(_)
+                    | InteractiveWidget::Browser(_)
+                    | InteractiveWidget::Queue(_)),
                 ) = self.widget.as_mut()
                 {
                     widget.scroll_up(Self::MOUSE_SCROLL_LINES);
@@ -731,7 +811,11 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if matches!(
                     self.widget,
-                    Some(InteractiveWidget::Popup(_) | InteractiveWidget::Browser(_))
+                    Some(
+                        InteractiveWidget::Popup(_)
+                            | InteractiveWidget::Browser(_)
+                            | InteractiveWidget::Queue(_),
+                    )
                 ) {
                     return Action::None;
                 }
@@ -935,6 +1019,9 @@ impl App {
         if self.archive_confirm.is_some() {
             return self.handle_archive_confirm_key(key);
         }
+        if self.queue_confirm.is_some() {
+            return self.handle_queue_confirm_key(key);
+        }
         if let Some(widget) = self.widget.as_mut() {
             return match widget.handle_key(key) {
                 WidgetEvent::None => Action::None,
@@ -954,6 +1041,8 @@ impl App {
                     self.begin_archive(target, &value);
                     Action::None
                 }
+                WidgetEvent::QueueRemove { id } => self.request_queue_remove(id),
+                WidgetEvent::QueueRemoveAll => self.request_queue_remove_all(),
                 WidgetEvent::Search { target, query } => self.start_widget_search(target, &query),
             };
         }
@@ -1130,6 +1219,7 @@ impl App {
             KeyCommand::ScrollDown => self.scroll_down(1),
             KeyCommand::ClearInput => self.clear_input(),
             KeyCommand::ShowKeybindings => self.command_keybindings(),
+            KeyCommand::ShowQueue => return self.command_queue(),
             KeyCommand::CopyLastOutput => return self.command_copy(),
             KeyCommand::Slash(cmd) => return self.handle_slash_command(cmd),
         }
@@ -1143,10 +1233,18 @@ impl App {
             return Action::None;
         }
         if self.is_busy() && trimmed.starts_with('/') {
-            self.push_entry(EntryKind::Info(
-                "Commands are not available while a turn is running.".into(),
-            ));
-            return Action::None;
+            let command = trimmed
+                .strip_prefix('/')
+                .unwrap_or_default()
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            if !matches!(command, "queue" | "queued") {
+                self.push_entry(EntryKind::Info(
+                    "Commands are not available while a turn is running.".into(),
+                ));
+                return Action::None;
+            }
         }
         self.history.push(&original);
         if let Some(slash) = trimmed.strip_prefix('/') {
@@ -1166,8 +1264,19 @@ impl App {
         self.scroll = 0;
         self.follow_tail = true;
         if self.is_busy() {
-            self.queued_messages.push_back(original.clone());
-            self.push_entry(EntryKind::QueuedUser(original.clone()));
+            let id = self.next_queued_id;
+            self.next_queued_id = self.next_queued_id.saturating_add(1);
+            self.queued_messages.push_back(QueuedMessage {
+                id,
+                text: original.clone(),
+                op_id: None,
+            });
+            self.awaiting_queue_id = Some(id);
+            self.push_entry(EntryKind::QueuedUser {
+                id,
+                text: original.clone(),
+            });
+            self.refresh_queue_widget();
             Action::send(Op::Steer(original))
         } else {
             self.push_entry(EntryKind::User(original.clone()));
@@ -1185,6 +1294,11 @@ impl App {
             "clear" | "new" => {
                 self.entries.clear();
                 self.queued_messages.clear();
+                self.awaiting_queue_id = None;
+                self.queue_confirm = None;
+                if matches!(self.widget, Some(InteractiveWidget::Queue(_))) {
+                    self.widget = None;
+                }
                 self.session_name = None;
                 self.context = None;
                 self.usage = None;
@@ -1206,6 +1320,7 @@ impl App {
             "copy" => self.command_copy(),
             "model" | "models" => self.command_model(rest),
             "session" | "sessions" => self.command_sessions(rest),
+            "queue" | "queued" => self.command_queue(),
             "rename" => self.command_rename(rest),
             "resume" => self.command_resume(rest),
             "info" => {
@@ -1381,7 +1496,9 @@ impl App {
                     .filter(|item| item.value == value)
                     .and_then(|item| item.cells.first())
                     .cloned(),
-                InteractiveWidget::Picker(_) | InteractiveWidget::Popup(_) => None,
+                InteractiveWidget::Picker(_)
+                | InteractiveWidget::Popup(_)
+                | InteractiveWidget::Queue(_) => None,
             })
             .unwrap_or_else(|| id.to_string());
         let name = if title == "(untitled)" {
@@ -1823,6 +1940,180 @@ impl App {
         Action::send(Op::UserInput(prompt))
     }
 
+    fn command_queue(&mut self) -> Action {
+        if self.queued_messages.is_empty() {
+            self.push_entry(EntryKind::Info("No queued messages.".into()));
+            return Action::None;
+        }
+        let items = self.queue_items();
+        self.widget = Some(InteractiveWidget::Queue(QueueWidget::new(items)));
+        Action::None
+    }
+
+    fn attach_sent_op(&mut self, op_id: Id) {
+        let Some(queue_id) = self.awaiting_queue_id.take() else {
+            return;
+        };
+        if let Some(item) = self
+            .queued_messages
+            .iter_mut()
+            .find(|queued| queued.id == queue_id)
+        {
+            item.op_id = Some(op_id);
+        }
+    }
+
+    fn clear_awaiting_queue(&mut self) {
+        self.awaiting_queue_id = None;
+    }
+
+    fn queue_items(&self) -> Vec<QueueItem> {
+        self.queued_messages
+            .iter()
+            .enumerate()
+            .map(|(index, queued)| QueueItem {
+                id: queued.id,
+                position: index + 1,
+                preview: queue_preview(&queued.text),
+                meta: queue_meta(&queued.text),
+                detail: queued.text.clone(),
+            })
+            .collect()
+    }
+
+    fn refresh_queue_widget(&mut self) {
+        if self.queued_messages.is_empty() {
+            if matches!(self.widget, Some(InteractiveWidget::Queue(_))) {
+                self.widget = None;
+                self.queue_confirm = None;
+            }
+            return;
+        }
+        let items = self.queue_items();
+        if let Some(InteractiveWidget::Queue(queue)) = self.widget.as_mut() {
+            queue.set_items(items);
+        }
+    }
+
+    fn request_queue_remove(&mut self, id: u64) -> Action {
+        let Some(item) = self.queued_messages.iter().find(|queued| queued.id == id) else {
+            self.refresh_queue_widget();
+            return Action::None;
+        };
+        if self.queue_needs_confirmation(item) {
+            let position = self
+                .queued_messages
+                .iter()
+                .position(|queued| queued.id == id)
+                .unwrap_or(0)
+                + 1;
+            let preview = queue_preview(&item.text);
+            let question = if item.text.contains(['\n', '\r']) {
+                let lines = item.text.lines().count().max(1);
+                format!("Remove multiline queued message #{position} ({lines} lines)?\n{preview}")
+            } else {
+                format!("Remove queued message #{position}?\n{preview}")
+            };
+            self.queue_confirm = Some(QueueConfirm {
+                id: Some(id),
+                question,
+            });
+            Action::None
+        } else {
+            self.remove_queued_item(id)
+        }
+    }
+
+    fn request_queue_remove_all(&mut self) -> Action {
+        if self.queued_messages.is_empty() {
+            return Action::None;
+        }
+        let count = self.queued_messages.len();
+        self.queue_confirm = Some(QueueConfirm {
+            id: None,
+            question: format!("Remove all {count} queued messages?"),
+        });
+        Action::None
+    }
+
+    fn queue_needs_confirmation(&self, item: &QueuedMessage) -> bool {
+        if item.text.contains(['\n', '\r']) || item.text.chars().count() > 80 {
+            return true;
+        }
+        let duplicate = self
+            .queued_messages
+            .iter()
+            .filter(|queued| queued.text == item.text)
+            .count()
+            > 1;
+        let prefix = queue_prefix(&item.text);
+        let similar_prefix = self.queued_messages.iter().any(|queued| {
+            queued.id != item.id && !prefix.is_empty() && queue_prefix(&queued.text) == prefix
+        });
+        duplicate || similar_prefix
+    }
+
+    fn handle_queue_confirm_key(&mut self, key: KeyEvent) -> Action {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter if !control && !alt => {
+                if let Some(confirm) = self.queue_confirm.take() {
+                    return match confirm.id {
+                        Some(id) => self.remove_queued_item(id),
+                        None => self.remove_all_queued(),
+                    };
+                }
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => self.queue_confirm = None,
+            KeyCode::Char('c' | 'C') if control => self.queue_confirm = None,
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn remove_queued_item(&mut self, id: u64) -> Action {
+        let Some(position) = self
+            .queued_messages
+            .iter()
+            .position(|queued| queued.id == id)
+        else {
+            self.refresh_queue_widget();
+            return Action::None;
+        };
+        let Some(item) = self.queued_messages.remove(position) else {
+            return Action::None;
+        };
+        self.entries.retain(|entry| {
+            !matches!(&entry.kind, EntryKind::QueuedUser { id: entry_id, .. } if *entry_id == id)
+        });
+        self.refresh_queue_widget();
+        match item.op_id {
+            Some(op_id) => Action::send(Op::Steer(encode_cancel_steer(&[op_id]))),
+            None => Action::None,
+        }
+    }
+
+    fn remove_all_queued(&mut self) -> Action {
+        let op_ids: Vec<Id> = self
+            .queued_messages
+            .iter()
+            .filter_map(|queued| queued.op_id)
+            .collect();
+        self.queued_messages.clear();
+        self.queue_confirm = None;
+        self.entries
+            .retain(|entry| !matches!(&entry.kind, EntryKind::QueuedUser { .. }));
+        if matches!(self.widget, Some(InteractiveWidget::Queue(_))) {
+            self.widget = None;
+        }
+        if op_ids.is_empty() {
+            Action::None
+        } else {
+            Action::send(Op::Steer(encode_cancel_steer(&op_ids)))
+        }
+    }
+
     fn command_rename(&mut self, rest: &str) -> Action {
         let title = rest.trim().replace(['\r', '\n'], " ");
         let title = title.trim().to_string();
@@ -1959,22 +2250,31 @@ impl App {
         }
     }
 
-    fn accept_queued_user_input(&mut self, text: &str) {
-        let Some(position) = self
-            .queued_messages
-            .iter()
-            .position(|queued| queued == text)
-        else {
+    fn accept_queued_user_input(&mut self, text: &str, parent: Option<Id>) {
+        let position = if let Some(parent) = parent {
+            self.queued_messages
+                .iter()
+                .position(|queued| queued.op_id == Some(parent))
+        } else {
+            self.queued_messages
+                .iter()
+                .position(|queued| queued.text == text)
+        };
+        let Some(position) = position else {
             return;
         };
-        self.queued_messages.remove(position);
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|entry| matches!(&entry.kind, EntryKind::QueuedUser(queued) if queued == text))
-        {
+        let Some(item) = self.queued_messages.remove(position) else {
+            return;
+        };
+        if let Some(entry) = self.entries.iter_mut().find(|entry| {
+            matches!(
+                &entry.kind,
+                EntryKind::QueuedUser { id, .. } if *id == item.id
+            )
+        }) {
             entry.kind = EntryKind::User(text.to_string());
         }
+        self.refresh_queue_widget();
         if self.is_busy() {
             self.state = RunState::Thinking;
             self.streaming = false;
@@ -1983,10 +2283,15 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     fn on_event(&mut self, event: Evt) {
+        self.on_event_with_parent(event, None);
+    }
+
+    fn on_event_with_parent(&mut self, event: Evt, parent: Option<Id>) {
         match event {
             Evt::SessionStart(info) | Evt::SessionUpdated(info) => self.apply_session_info(&info),
-            Evt::UserInput(text) => self.accept_queued_user_input(&text),
+            Evt::UserInput(text) => self.accept_queued_user_input(&text, parent),
             Evt::TurnStart { .. } => {
                 self.turn_started.get_or_insert_with(Instant::now);
                 self.state = RunState::Thinking;
@@ -2670,7 +2975,7 @@ async fn open_external_editor(
 
 fn handle_agent_event(app: &mut App, message: Option<EventMsg>) -> Action {
     if let Some(message) = message {
-        app.on_event(message.event);
+        app.on_event_with_parent(message.event, message.parent);
         Action::None
     } else {
         app.push_entry(EntryKind::Error(
@@ -2727,7 +3032,10 @@ async fn run_ui(
             Action::None => {}
             Action::Quit => break,
             Action::Send(op) => {
-                if client.send(*op).await.is_err() {
+                if let Ok(op_id) = client.send(*op).await {
+                    app.attach_sent_op(op_id);
+                } else {
+                    app.clear_awaiting_queue();
                     app.push_entry(EntryKind::Error("connection to the agent closed".into()));
                     break;
                 }
@@ -3211,6 +3519,31 @@ mod tests {
         text
     }
 
+    fn queue_message_for_test(app: &mut App, text: &str) -> Id {
+        app.set_input(text.into());
+        let action = app.submit_input();
+        assert!(
+            matches!(action, Action::Send(op) if matches!(&*op, Op::Steer(queued) if queued == text))
+        );
+        let op_id = Id::op();
+        app.attach_sent_op(op_id);
+        op_id
+    }
+
+    fn busy_app_with_turn() -> App {
+        let mut app = test_app();
+        app.set_input("first turn".into());
+        assert!(matches!(app.submit_input(), Action::Send(_)));
+        app
+    }
+
+    fn queued_entry_count(app: &App) -> usize {
+        app.entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::QueuedUser { .. }))
+            .count()
+    }
+
     #[test]
     fn cli_parses_resume_continue_and_no_sessions() -> Result<()> {
         let cli = parse_cli([
@@ -3516,10 +3849,10 @@ mod tests {
         );
         assert_eq!(app.queued_message_count(), 2);
         assert!(
-            matches!(&app.entries[1].kind, EntryKind::QueuedUser(text) if text == "second turn")
+            matches!(&app.entries[1].kind, EntryKind::QueuedUser { text, .. } if text == "second turn")
         );
         assert!(
-            matches!(&app.entries[2].kind, EntryKind::QueuedUser(text) if text == "third turn")
+            matches!(&app.entries[2].kind, EntryKind::QueuedUser { text, .. } if text == "third turn")
         );
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24))
             .expect("test terminal");
@@ -3547,6 +3880,328 @@ mod tests {
         app.on_event(Evt::UserInput("third turn".into()));
         assert_eq!(app.queued_message_count(), 0);
         assert!(matches!(&app.entries[2].kind, EntryKind::User(text) if text == "third turn"));
+    }
+
+    #[test]
+    fn queue_command_and_keybinding_open_busy_queue() -> Result<()> {
+        let mut app = test_app();
+        app.set_input("/queue".into());
+        app.cursor = app.input.len();
+        assert!(matches!(app.submit_input(), Action::None));
+        assert!(app.widget.is_none());
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry {
+                kind: EntryKind::Info(text)
+            }) if text == "No queued messages."
+        ));
+
+        let mut app = busy_app_with_turn();
+        let _ = queue_message_for_test(&mut app, "queued one");
+
+        app.set_input("/new".into());
+        app.cursor = app.input.len();
+        assert!(matches!(app.submit_input(), Action::None));
+        assert_eq!(app.input, "/new");
+        assert!(app.widget.is_none());
+
+        app.set_input("/queue".into());
+        app.cursor = app.input.len();
+        assert!(matches!(app.submit_input(), Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Queue(_))));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("Queued messages (1)"));
+        assert!(rendered.contains("queued one"));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.widget.is_none());
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(matches!(action, Action::None));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Queue(_))));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        let mut settings = Settings::default();
+        settings
+            .keys
+            .insert("C-q".into(), settings::KeyActionSpec::One("no_op".into()));
+        settings.keys.insert(
+            "A-q".into(),
+            settings::KeyActionSpec::One("show_queue".into()),
+        );
+        let mut custom = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        custom.set_input("first turn".into());
+        let _ = custom.submit_input();
+        let _ = queue_message_for_test(&mut custom, "custom queued");
+        let _ = custom.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(custom.widget.is_none());
+        let _ = custom.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT));
+        assert!(matches!(custom.widget, Some(InteractiveWidget::Queue(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn queue_widget_navigates_shows_full_detail_and_cancels_without_changes() -> Result<()> {
+        let mut app = busy_app_with_turn();
+        let multiline = "first line\nsecond line";
+        let _ = queue_message_for_test(&mut app, multiline);
+        let _ = queue_message_for_test(&mut app, "unique single");
+
+        app.set_input("/queue".into());
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("Queued messages (2)"));
+        assert!(rendered.contains("first line second line"));
+        assert!(rendered.contains("2L"));
+        assert!(rendered.contains("unique single"));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("Message #"));
+        assert!(rendered.contains("first line"));
+        assert!(rendered.contains("second line"));
+        let Some(InteractiveWidget::Queue(queue)) = app.widget.as_ref() else {
+            bail!("queue widget should be open");
+        };
+        assert_eq!(
+            queue.selected_item().map(|item| item.detail.as_str()),
+            Some(multiline)
+        );
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let Some(InteractiveWidget::Queue(queue)) = app.widget.as_ref() else {
+            bail!("first Esc only closes detail");
+        };
+        assert!(!queue.detail_open);
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("unique single"));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(app.widget.is_none());
+        assert_eq!(app.queued_message_count(), 2);
+        assert_eq!(queued_entry_count(&app), 2);
+
+        app.set_input("/queue".into());
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(action, Action::Send(op) if matches!(&*op, Op::Steer(_))));
+        assert_eq!(app.queued_message_count(), 1);
+        assert_eq!(queued_entry_count(&app), 1);
+        assert!(app.queue_confirm.is_none());
+        let Some(InteractiveWidget::Queue(queue)) = app.widget.as_ref() else {
+            bail!("widget stays open while one message remains");
+        };
+        assert_eq!(queue.items.len(), 1);
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("Queued messages (1)"));
+        assert!(rendered.contains("first line second line"));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(app.queue_confirm.is_some());
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(app.queue_confirm.is_none());
+        assert_eq!(app.queued_message_count(), 1);
+        assert!(matches!(app.widget, Some(InteractiveWidget::Queue(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn queue_remove_confirms_multiline_duplicates_and_requires_confirmation_for_all() -> Result<()>
+    {
+        let mut app = busy_app_with_turn();
+        let multiline = "line one\nline two";
+        let _ = queue_message_for_test(&mut app, multiline);
+
+        app.set_input("/queue".into());
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let Some(confirm) = app.queue_confirm.as_ref() else {
+            bail!("multiline confirmation should be open");
+        };
+        assert!(confirm.question.contains("multiline queued message #1"));
+        assert!(confirm.question.contains("2 lines"));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.queue_confirm.is_none());
+        assert_eq!(app.queued_message_count(), 1);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(action, Action::Send(op) if matches!(&*op, Op::Steer(_))));
+        assert_eq!(app.queued_message_count(), 0);
+        assert_eq!(queued_entry_count(&app), 0);
+        assert!(app.widget.is_none());
+
+        let mut app = busy_app_with_turn();
+        let first_op = queue_message_for_test(&mut app, "same prompt");
+        let second_op = queue_message_for_test(&mut app, "same prompt");
+        app.set_input("/queue".into());
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let Some(confirm) = app.queue_confirm.as_ref() else {
+            bail!("duplicate confirmation should be open");
+        };
+        assert!(confirm.question.contains("Remove queued message #1?"));
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.queued_message_count(), 2);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                &*op,
+                Op::Steer(cancel) if decode_cancel_steer(cancel) == Some(vec![first_op])
+            )
+        ));
+        assert_eq!(app.queued_message_count(), 1);
+        assert_eq!(queued_entry_count(&app), 1);
+        assert_eq!(app.queued_messages.front().map(|q| q.id), Some(2));
+        assert_eq!(
+            app.queued_messages.front().and_then(|q| q.op_id),
+            Some(second_op)
+        );
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(matches!(action, Action::None));
+        let Some(confirm) = app.queue_confirm.as_ref() else {
+            bail!("remove all confirmation should be open");
+        };
+        assert_eq!(confirm.question, "Remove all 1 queued messages?");
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(app.queued_message_count(), 1);
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                &*op,
+                Op::Steer(cancel) if decode_cancel_steer(cancel) == Some(vec![second_op])
+            )
+        ));
+        assert_eq!(app.queued_message_count(), 0);
+        assert_eq!(queued_entry_count(&app), 0);
+        assert!(app.widget.is_none());
+        assert!(app.queue_confirm.is_none());
+
+        let mut app = busy_app_with_turn();
+        let op1 = queue_message_for_test(&mut app, "same prompt");
+        let op2 = queue_message_for_test(&mut app, "same prompt");
+        app.set_input("/queue".into());
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(
+                &*op,
+                Op::Steer(cancel) if decode_cancel_steer(cancel) == Some(vec![op1, op2])
+            )
+        ));
+        assert!(app.widget.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn queued_identity_handles_duplicates_interrupt_clear_resume_and_handoff() {
+        let mut app = busy_app_with_turn();
+        let first_op = queue_message_for_test(&mut app, "dup");
+        let second_op = queue_message_for_test(&mut app, "dup");
+        let interrupt = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(matches!(interrupt, Action::Send(op) if matches!(*op, Op::Interrupt)));
+        assert_eq!(app.queued_message_count(), 2);
+        assert_eq!(queued_entry_count(&app), 2);
+
+        let first_id = app.queued_messages.front().map(|q| q.id);
+        app.on_event_with_parent(Evt::UserInput("dup".into()), Some(second_op));
+        assert_eq!(app.queued_message_count(), 1);
+        assert_eq!(
+            app.queued_messages.front().and_then(|q| q.op_id),
+            Some(first_op)
+        );
+        assert_eq!(app.queued_messages.front().map(|q| q.id), first_id);
+        assert_eq!(queued_entry_count(&app), 1);
+        assert!(matches!(
+            app.entries.iter().rev().find(|entry| matches!(entry.kind, EntryKind::User(_))),
+            Some(Entry { kind: EntryKind::User(text) }) if text == "dup"
+        ));
+
+        let handed_id = app.next_queued_id.saturating_sub(1);
+        let action = app.request_queue_remove(handed_id);
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.queued_message_count(), 1);
+
+        let action = app.request_queue_remove(first_id.unwrap_or_default());
+        assert!(matches!(action, Action::Send(_)));
+        assert_eq!(app.queued_message_count(), 0);
+        assert!(app.widget.is_none());
+
+        let mut app = busy_app_with_turn();
+        let _ = queue_message_for_test(&mut app, "first queued");
+        let _ = queue_message_for_test(&mut app, "second queued");
+        let clear = app.handle_slash_command("clear");
+        assert!(matches!(clear, Action::Send(op) if matches!(*op, Op::StartSession(_))));
+        assert_eq!(app.queued_message_count(), 0);
+        assert_eq!(queued_entry_count(&app), 0);
+        assert!(app.entries.is_empty());
+        assert!(app.widget.is_none());
+
+        let mut app = busy_app_with_turn();
+        let _ = queue_message_for_test(&mut app, "before resume");
+        app.set_input("/queue".into());
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        assert!(matches!(app.widget, Some(InteractiveWidget::Queue(_))));
+        let session_id = Id::ses();
+        let loaded = session_store::LoadedSession {
+            meta: session_store::SessionMeta {
+                id: session_id,
+                created_at: Utc::now(),
+                cwd: PathBuf::from("/tmp/project"),
+                git_branch: None,
+                provider: "p".into(),
+                model: "m".into(),
+                effort: None,
+                title: Some("Saved".into()),
+            },
+            last_turn_at: Utc::now(),
+            title: Some("Saved".into()),
+            messages: vec![Message::user_text("saved message".into())],
+            last_error: None,
+            path: PathBuf::from("/tmp/session.jsonl"),
+        };
+        app.restore_session(&loaded);
+        assert_eq!(app.queued_message_count(), 0);
+        assert_eq!(queued_entry_count(&app), 0);
+        assert!(app.widget.is_none());
+        assert!(app.queue_confirm.is_none());
+        assert_eq!(app.active_session, Some(session_id));
+
+        let mut app = busy_app_with_turn();
+        let op = queue_message_for_test(&mut app, "line one\nline two");
+        app.set_input("/queue".into());
+        app.cursor = app.input.len();
+        let _ = app.submit_input();
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(app.queue_confirm.is_some());
+        app.on_event_with_parent(Evt::UserInput("line one\nline two".into()), Some(op));
+        assert_eq!(app.queued_message_count(), 0);
+        assert!(app.widget.is_none());
+        assert!(app.queue_confirm.is_none());
+
+        let op_a = Id::op();
+        let op_b = Id::op();
+        let encoded = encode_cancel_steer(&[op_a, op_b]);
+        assert_eq!(decode_cancel_steer(&encoded), Some(vec![op_a, op_b]));
+        assert_eq!(decode_cancel_steer("plain guidance"), None);
     }
 
     #[test]

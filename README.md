@@ -294,6 +294,7 @@ Customize keys in `[keys]` using Helix notation (`C-` for Ctrl, `A-` for Alt, `S
 "A-t" = "next_theme"
 "C-p" = ":model"
 "C-s" = ":sessions"
+"C-q" = "show_queue"
 "C-k" = ["clear_input", ":clear"]
 ```
 
@@ -310,6 +311,7 @@ access and environment, not in a sandbox.
 - `Shift+Enter` or `Alt+Enter`: insert a newline
 - `Ctrl+G`: edit the draft prompt in `$VISUAL` or `$EDITOR`
 - `Ctrl+O`: expand or collapse thinking summaries and tool output
+- `Ctrl+Q`: open the queued messages list while a turn runs
 - `Esc`: interrupt a running turn or clear the draft
 - `Ctrl+C`: interrupt a running turn, or exit when idle
 - `Ctrl+T`: cycle Dark, Midnight, and Light themes
@@ -323,6 +325,7 @@ access and environment, not in a sandbox.
   slider with Left/Right, and press Enter to apply both; `/model <id>` sets the
   model directly
 - `/session` (or `/sessions`): open the session browser to filter, search content, switch sessions, or archive a session with `Ctrl+A`/`Delete` after confirmation
+- `/queue` (or `/queued`): open the queued messages list, also available with `Ctrl+Q` or the `show_queue` keybinding command while a turn runs. Use `Up`/`Down` to move, `Enter` to view the full original text, `d`/`Delete` to remove the selected item, `Ctrl+X`/`Ctrl+D` or `Shift+D` to remove all, and `Esc` to close. Multiline, duplicate, long, or similar-prefix messages ask for confirmation before removal, and removing all always asks. Items are tracked by queue id, not by text, so duplicate text stays safe. A message already handed to the agent cannot be removed. The widget refreshes its count and closes when the queue becomes empty
 - `/rename <name>`: rename the current session
 - `/resume [id]`: open the session browser without an id, or resume a saved session by id
 - `/info`: show current session id, model, effort, context usage, project, and branch
