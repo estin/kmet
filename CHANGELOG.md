@@ -2,6 +2,19 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.1.3 (2026-12-21)
+
+### Features
+
+- Add environment data to the stable context prefix
+- Add fuzzy ranking to widget filters
+- Add queued message management widget
+- Add widget-scoped keybindings
+
+### Bug Fixes
+
+- Recover context overflow with model transcript edits
+
 ## v0.1.2 (2026-12-20)
 
 ### Features
