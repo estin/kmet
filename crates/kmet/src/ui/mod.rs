@@ -99,6 +99,9 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
             styles,
         );
     }
+    if let Some(hints) = app.pending_key_hints() {
+        components::key_hints::draw(frame, frame.area(), &hints, styles);
+    }
 }
 
 #[allow(clippy::too_many_lines)]

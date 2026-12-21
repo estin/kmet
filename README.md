@@ -345,6 +345,39 @@ preset = "dark" # dark, midnight, or light
 
 Customize keys in `[keys]` using Helix notation (`C-` for Ctrl, `A-` for Alt, `S-` for Shift). Bind a key to a command name, a sequence of commands (a macro), `no_op` to unbind a default, or `:command` to run a slash command. Prefix a key with a context to scope it: `global:`, `shared:`, `composer:` (aliases `conversation:`, `main:`), `picker:`, `browser:`, `queue:`, `mcp:`, or `popup:`. Unqualified keys keep the existing main-conversation behavior.
 
+Split key strokes with spaces to make a key chain, or use a nested table like Helix. For example both forms below bind `g` followed by `g` to line start and `g` followed by `e` to line end:
+
+```toml
+[keys]
+"composer:g g" = "move_line_start"
+"composer:g e" = "move_line_end"
+
+[keys."composer:z"]
+"z" = "clear_input"
+"x" = "clear_input"
+```
+
+Context names can also be section tables, for example:
+
+```toml
+[keys.global]
+"C-c C-c" = "no_op"
+"C-c C-x" = "exit"
+
+[keys.composer]
+"A-x" = "exit"
+```
+
+Nested chain tables also work inside a context section:
+
+```toml
+[keys.global."C-c"]
+"C-c" = "no_op"
+"C-x" = "exit"
+```
+
+When the first stroke of a chain is pending, a popup in the top-right corner lists the remaining strokes and their commands. A stroke that does not match any continuation cancels the chain and is handled normally. A shorter binding may share its prefix with longer chains: the shorter binding runs on the first stroke and the chains remain available for the next stroke. Bind a chain to `no_op` to remove it.
+
 ```toml
 [keys]
 "C-t" = "no_op"                 # legacy unqualified main binding
@@ -368,13 +401,13 @@ Every binding has a context. In a picker, browser, queue, MCP list, or popup, ke
 
 An explicit `no_op` in a higher layer stops resolution instead of falling through. Printable text in a picker or browser edits the query unless the active widget context binds that key first. Plain-character global bindings do not fire inside widgets, and a binding for another context never runs in the active widget. Invalid context/action pairs, such as `picker:C-a = "archive"`, are rejected at startup with a `Keybindings configuration` error and the defaults remain active. Macros are accepted when every command is valid in the binding context. Destructive bindings still go through the existing confirmation flow.
 
-The `/keybindings` (or `/keys`) popup lists the same context sections as the registry, with key, action, context, and description columns. `*` marks custom overrides; an unbound default is shown as `unbound *`.
+The `/keybindings` (or `/keys`) popup lists the same context sections as the registry, with key, action, context, and description columns. `*` marks custom overrides; an unbound default is shown as `unbound *`. Chain bindings show all strokes separated by spaces, such as `g g`.
 
 ### Global
 
-Actions available in the composer and, where safe, in widgets: `C-c` `interrupt_or_quit` (interrupt once, press twice quickly to exit), `C-o` `toggle_output`, `C-q` `show_queue`, `C-t` `next_theme`, `A-.` `increase_effort`, `A-,` `decrease_effort`.
+Actions available in the composer and, where safe, in widgets: `C-c` `interrupt`, `C-c C-c` `exit`, `C-o` `toggle_output`, `C-q` `show_queue`, `C-t` `next_theme`, `A-.` `increase_effort`, `A-,` `decrease_effort`.
 
-Exit is configurable in `[keys]`: bind `exit` (alias `quit`) for direct exit, or `interrupt_or_quit` (alias `interrupt_or_exit`) for interrupt plus double-press exit. For example `"global:C-x" = "exit"` or `"composer:A-x" = "interrupt_or_quit"`.
+The default exit gesture is the key chain `C-c C-c` (`"global:C-c C-c" = "exit"`). Change it to another chain such as `"global:C-c C-x" = "exit"`, or bind a single key such as `"global:C-x" = "exit"`. To remove the default chain, set `"global:C-c C-c" = "no_op"`. `quit` and `exit_kmet` are aliases for `exit`; `interrupt_or_quit` and `interrupt_or_exit` are aliases for `interrupt`.
 
 ### Composer
 
@@ -414,7 +447,7 @@ access and environment, not in a sandbox.
 - Paste large text into the composer: 5 or more lines or 300 or more characters collapse to a token such as `[Pasted text #1 +8 lines]`, and submit expands the original text
 - `Ctrl+Q`: open the queued messages list while a turn runs
 - `Esc`: interrupt a running turn or clear the draft
-- `Ctrl+C`: interrupt a running turn; press twice in a row to exit (or use `/exit`)
+- `Ctrl+C`: interrupt a running turn. The default `Ctrl+C` then `Ctrl+C` chain exits (or use `/exit`). Configure the exit chain in `[keys]`
 - `Ctrl+T`: cycle Dark, Midnight, and Light themes
 - `Alt+.` / `Alt+,`: increase or decrease model reasoning effort
 - `PgUp` / `PgDn`: scroll the conversation

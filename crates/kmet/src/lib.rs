@@ -53,7 +53,10 @@ use client::Client;
 use commands::SlashSuggest;
 use headless::OutputFormat;
 use history::PromptHistory;
-use keybindings::{KeyBindings, KeyCommand, KeyContext};
+use keybindings::{
+    KeyBindings, KeyCommand, KeyContext, KeyHints, KeyStroke, SequenceResolution,
+    format_key_sequence,
+};
 use session_store::{
     ExportFormat, ListFilter, LoadedSession, SearchHit, SearchQuery, SessionStore,
     SessionStoreConfig, SessionSummary,
@@ -304,7 +307,6 @@ struct PastedText {
 
 const PASTE_PLACEHOLDER_MIN_ROWS: usize = 5;
 const PASTE_PLACEHOLDER_MIN_CHARS: usize = 300;
-const EXIT_DOUBLE_PRESS_WINDOW: Duration = Duration::from_secs(1);
 
 pub(crate) struct App {
     base_request: SessionRequest,
@@ -329,7 +331,8 @@ pub(crate) struct App {
     pasted_texts: Vec<PastedText>,
     next_pasted_id: u64,
     pub(crate) queue_confirm: Option<QueueConfirm>,
-    exit_armed_at: Option<Instant>,
+    pending_keys: Vec<KeyStroke>,
+    pending_context: Option<KeyContext>,
     mcp_servers: Vec<McpServerItem>,
     pub(crate) scroll: usize,
     pub(crate) follow_tail: bool,
@@ -399,7 +402,8 @@ impl App {
             pasted_texts: Vec::new(),
             next_pasted_id: 1,
             queue_confirm: None,
-            exit_armed_at: None,
+            pending_keys: Vec::new(),
+            pending_context: None,
             mcp_servers: Vec::new(),
             scroll: 0,
             follow_tail: true,
@@ -476,6 +480,7 @@ impl App {
         self.queued_messages.clear();
         self.awaiting_queue_id = None;
         self.queue_confirm = None;
+        self.clear_pending_keys();
         if matches!(self.widget, Some(InteractiveWidget::Queue(_))) {
             self.widget = None;
         }
@@ -1112,31 +1117,70 @@ impl App {
         }
     }
 
+    fn clear_pending_keys(&mut self) {
+        self.pending_keys.clear();
+        self.pending_context = None;
+    }
+
+    fn active_key_context(&self) -> Option<KeyContext> {
+        if self.archive_confirm.is_some() || self.queue_confirm.is_some() {
+            return None;
+        }
+        if let Some(widget) = self.widget.as_ref() {
+            Some(widget.context())
+        } else {
+            Some(KeyContext::Composer)
+        }
+    }
+
+    pub(crate) fn pending_key_hints(&self) -> Option<KeyHints> {
+        if self.pending_keys.is_empty() {
+            return None;
+        }
+        let context = self.active_key_context()?;
+        if self.pending_context != Some(context) {
+            return None;
+        }
+        let entries = self.keybindings.pending_hints(context, &self.pending_keys);
+        if entries.is_empty() {
+            None
+        } else {
+            Some(KeyHints {
+                prefix: format_key_sequence(&self.pending_keys),
+                entries,
+            })
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent) -> Action {
         self.selection = None;
         if self.archive_confirm.is_some() {
-            self.exit_armed_at = None;
+            self.clear_pending_keys();
             return self.handle_archive_confirm_key(key);
         }
         if self.queue_confirm.is_some() {
-            self.exit_armed_at = None;
+            self.clear_pending_keys();
             return self.handle_queue_confirm_key(key);
         }
         if self.widget.is_some() {
-            self.exit_armed_at = None;
             return self.handle_widget_key(key);
         }
-        if !self.is_busy()
+        let had_pending = !self.pending_keys.is_empty();
+        if !had_pending
+            && !self.is_busy()
             && let Some(action) = self.handle_suggest_key(key)
         {
-            self.exit_armed_at = None;
             return action;
         }
-        if let Some(resolved) = self.keybindings.resolve(key, KeyContext::Composer) {
-            let commands = resolved.commands.to_vec();
-            return self.execute_key_commands(&commands);
+        if let Some(action) = self.dispatch_sequence_key(key, KeyContext::Composer) {
+            return action;
         }
-        self.exit_armed_at = None;
+        if had_pending
+            && !self.is_busy()
+            && let Some(action) = self.handle_suggest_key(key)
+        {
+            return action;
+        }
         if !key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
             && let KeyCode::Char(ch) = key.code
@@ -1148,19 +1192,11 @@ impl App {
 
     fn handle_widget_key(&mut self, key: KeyEvent) -> Action {
         let Some(context) = self.widget.as_ref().map(InteractiveWidget::context) else {
+            self.clear_pending_keys();
             return Action::None;
         };
-        if let Some(resolved) = self.keybindings.resolve(key, context) {
-            let source = resolved.context;
-            let commands = resolved.commands.to_vec();
-            if source == KeyContext::Global {
-                return self.execute_key_commands(&commands);
-            }
-            let event = match self.widget.as_mut() {
-                Some(widget) => widget.apply_commands(&commands),
-                None => WidgetEvent::None,
-            };
-            return self.apply_widget_event(event);
+        if let Some(action) = self.dispatch_sequence_key(key, context) {
+            return action;
         }
         if self
             .widget
@@ -1174,6 +1210,81 @@ impl App {
             return self.apply_widget_event(event);
         }
         Action::None
+    }
+
+    fn dispatch_sequence_key(&mut self, key: KeyEvent, context: KeyContext) -> Option<Action> {
+        enum Outcome {
+            Complete(Vec<KeyCommand>, KeyContext),
+            CompleteAndPending(Vec<KeyCommand>, KeyContext),
+            Pending,
+            None,
+        }
+
+        if self
+            .pending_context
+            .is_some_and(|pending| pending != context)
+        {
+            self.clear_pending_keys();
+        }
+        let stroke = KeyStroke::from_key_event(key);
+        let had_pending = !self.pending_keys.is_empty();
+        let mut candidate = self.pending_keys.clone();
+        candidate.push(stroke);
+        let mut retried = false;
+        loop {
+            let outcome = match self.keybindings.resolve_sequence(context, &candidate) {
+                SequenceResolution::Complete(resolved) => {
+                    Outcome::Complete(resolved.commands.to_vec(), resolved.context)
+                }
+                SequenceResolution::CompleteAndPending(resolved) => {
+                    Outcome::CompleteAndPending(resolved.commands.to_vec(), resolved.context)
+                }
+                SequenceResolution::Pending => Outcome::Pending,
+                SequenceResolution::None => Outcome::None,
+            };
+            match outcome {
+                Outcome::Complete(commands, source) => {
+                    self.clear_pending_keys();
+                    return Some(self.execute_resolved_sequence(context, source, &commands));
+                }
+                Outcome::CompleteAndPending(commands, source) => {
+                    self.pending_keys = candidate;
+                    self.pending_context = Some(context);
+                    return Some(self.execute_resolved_sequence(context, source, &commands));
+                }
+                Outcome::Pending => {
+                    self.pending_keys = candidate;
+                    self.pending_context = Some(context);
+                    return Some(Action::None);
+                }
+                Outcome::None => {
+                    if had_pending && !retried {
+                        self.clear_pending_keys();
+                        retried = true;
+                        candidate = vec![stroke];
+                        continue;
+                    }
+                    self.clear_pending_keys();
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn execute_resolved_sequence(
+        &mut self,
+        context: KeyContext,
+        source: KeyContext,
+        commands: &[KeyCommand],
+    ) -> Action {
+        if context == KeyContext::Composer || source == KeyContext::Global {
+            return self.execute_key_commands(commands);
+        }
+        let event = match self.widget.as_mut() {
+            Some(widget) => widget.apply_commands(commands),
+            None => WidgetEvent::None,
+        };
+        self.apply_widget_event(event)
     }
 
     fn execute_key_commands(&mut self, commands: &[KeyCommand]) -> Action {
@@ -1307,30 +1418,17 @@ impl App {
         }
     }
 
-    fn interrupt_or_quit(&mut self) -> Action {
-        let now = Instant::now();
-        if let Some(armed_at) = self.exit_armed_at
-            && now.duration_since(armed_at) <= EXIT_DOUBLE_PRESS_WINDOW
-        {
-            self.exit_armed_at = None;
-            return Action::Quit;
-        }
-        self.exit_armed_at = Some(now);
-        if self.is_busy() {
-            Action::send(Op::Interrupt)
-        } else {
-            Action::None
-        }
-    }
-
     fn execute_key_command(&mut self, command: &KeyCommand) -> Action {
-        if !matches!(command, KeyCommand::InterruptOrQuit) {
-            self.exit_armed_at = None;
-        }
         match command {
             KeyCommand::Submit => return self.submit_input(),
             KeyCommand::InsertNewline => self.insert('\n'),
-            KeyCommand::InterruptOrQuit => return self.interrupt_or_quit(),
+            KeyCommand::Interrupt => {
+                return if self.is_busy() {
+                    Action::send(Op::Interrupt)
+                } else {
+                    Action::None
+                };
+            }
             KeyCommand::InterruptOrClear => {
                 if self.is_busy() {
                     return Action::send(Op::Interrupt);
@@ -1472,6 +1570,7 @@ impl App {
                 self.queued_messages.clear();
                 self.awaiting_queue_id = None;
                 self.queue_confirm = None;
+                self.clear_pending_keys();
                 if matches!(self.widget, Some(InteractiveWidget::Queue(_))) {
                     self.widget = None;
                 }
@@ -2688,7 +2787,7 @@ impl App {
 
     /// Insert terminal bracketed-paste text. Large multiline pastes collapse to a token.
     pub(crate) fn handle_paste(&mut self, text: &str) -> Action {
-        self.exit_armed_at = None;
+        self.clear_pending_keys();
         if text.is_empty() || self.widget.is_some() {
             return Action::None;
         }
@@ -4716,29 +4815,38 @@ mod tests {
     }
 
     #[test]
-    fn double_ctrl_c_exits_when_idle_or_after_interrupting_a_turn() {
+    fn default_ctrl_c_chain_exits_when_idle_or_after_interrupting_a_turn() {
         let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         let mut app = test_app();
         assert!(matches!(app.handle_key(ctrl_c()), Action::None));
-        assert!(app.exit_armed_at.is_some());
+        let hints = app.pending_key_hints().unwrap_or_else(|| KeyHints {
+            prefix: String::new(),
+            entries: Vec::new(),
+        });
+        assert_eq!(hints.prefix, "C-c");
+        assert!(
+            hints
+                .entries
+                .iter()
+                .any(|entry| entry.key == "C-c" && entry.command == "exit")
+        );
         let action = app.handle_key(ctrl_c());
         assert!(matches!(action, Action::Quit));
-        assert!(app.exit_armed_at.is_none());
+        assert!(app.pending_key_hints().is_none());
 
         let mut busy = busy_app_with_turn();
         let action = busy.handle_key(ctrl_c());
         assert!(matches!(action, Action::Send(op) if matches!(*op, Op::Interrupt)));
-        assert!(busy.exit_armed_at.is_some());
+        assert!(busy.pending_key_hints().is_some());
         let action = busy.handle_key(ctrl_c());
         assert!(matches!(action, Action::Quit));
-        assert!(busy.exit_armed_at.is_none());
+        assert!(busy.pending_key_hints().is_none());
     }
 
     #[test]
-    fn exit_double_press_requires_consecutive_recent_presses() {
+    fn exit_chain_requires_consecutive_strokes_and_resets_on_other_input() {
         let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
 
-        // Typing another character resets the armed exit.
         let mut app = test_app();
         assert!(matches!(app.handle_key(ctrl_c()), Action::None));
         assert!(matches!(
@@ -4746,42 +4854,42 @@ mod tests {
             Action::None
         ));
         assert_eq!(app.input, "a");
-        assert!(app.exit_armed_at.is_none());
+        assert!(app.pending_key_hints().is_none());
         assert!(matches!(app.handle_key(ctrl_c()), Action::None));
         assert!(matches!(app.handle_key(ctrl_c()), Action::Quit));
 
-        // Another key command resets the armed exit.
         let mut app = test_app();
+        let initial_theme = app.theme().name.clone();
         assert!(matches!(app.handle_key(ctrl_c()), Action::None));
         assert!(matches!(
             app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
             Action::None
         ));
-        assert!(app.exit_armed_at.is_none());
+        assert_ne!(app.theme().name, initial_theme);
+        assert!(app.pending_key_hints().is_none());
         assert!(matches!(app.handle_key(ctrl_c()), Action::None));
 
-        // A press outside the double-press window starts a fresh exit gesture.
-        let mut app = test_app();
-        app.exit_armed_at =
-            Instant::now().checked_sub(EXIT_DOUBLE_PRESS_WINDOW + Duration::from_millis(1));
-        assert!(app.exit_armed_at.is_some());
-        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
-        assert!(app.exit_armed_at.is_some());
-        assert!(matches!(app.handle_key(ctrl_c()), Action::Quit));
-
-        // Pasting also resets the armed exit.
         let mut app = test_app();
         assert!(matches!(app.handle_key(ctrl_c()), Action::None));
         let _ = app.handle_paste("pasted text");
-        assert!(app.exit_armed_at.is_none());
+        assert!(app.pending_key_hints().is_none());
         assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+        assert!(app.pending_key_hints().is_some());
+        assert!(matches!(app.handle_key(ctrl_c()), Action::Quit));
     }
 
     #[test]
-    fn exit_keybindings_are_configurable_with_aliases() {
+    fn exit_keybindings_are_configurable_with_chains_and_aliases() {
+        let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let ctrl_x = || KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+
         let mut settings = Settings::default();
         settings.keys.insert(
             "global:C-c".into(),
+            settings::KeyActionSpec::One("no_op".into()),
+        );
+        settings.keys.insert(
+            "global:C-c C-c".into(),
             settings::KeyActionSpec::One("no_op".into()),
         );
         settings.keys.insert(
@@ -4789,11 +4897,28 @@ mod tests {
             settings::KeyActionSpec::One("exit".into()),
         );
         let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
-        let ctrl_c = || KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert!(matches!(app.handle_key(ctrl_c()), Action::None));
         assert!(matches!(app.handle_key(ctrl_c()), Action::None));
-        let action = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(app.pending_key_hints().is_none());
+        let action = app.handle_key(ctrl_x());
         assert!(matches!(action, Action::Quit));
+
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "global:C-c C-x".into(),
+            settings::KeyActionSpec::One("exit".into()),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        assert!(matches!(app.handle_key(ctrl_c()), Action::None));
+        let hints = app.pending_key_hints();
+        assert!(hints.is_some_and(|hints| {
+            hints.entries.iter().any(|entry| {
+                entry.key == "C-x" && entry.command == "exit" && !entry.description.is_empty()
+            })
+        }));
+        let action = app.handle_key(ctrl_x());
+        assert!(matches!(action, Action::Quit));
+        assert!(app.pending_key_hints().is_none());
 
         let mut settings = Settings::default();
         settings.keys.insert(
@@ -4803,8 +4928,148 @@ mod tests {
         let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
         let alt_x = || KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT);
         assert!(matches!(app.handle_key(alt_x()), Action::None));
-        let action = app.handle_key(alt_x());
-        assert!(matches!(action, Action::Quit));
+        assert!(matches!(app.handle_key(alt_x()), Action::None));
+        assert!(app.pending_key_hints().is_none());
+    }
+
+    #[test]
+    fn key_chain_hint_renders_top_right_and_runs_on_completion() -> Result<()> {
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "composer:z z".into(),
+            settings::KeyActionSpec::One("clear_input".into()),
+        );
+        settings.keys.insert(
+            "composer:z t".into(),
+            settings::KeyActionSpec::One("next_theme".into()),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        app.set_input("draft".into());
+        let initial_theme = app.theme().name.clone();
+        let z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+
+        assert!(matches!(app.handle_key(z), Action::None));
+        assert_eq!(app.input, "draft");
+        let hints = app
+            .pending_key_hints()
+            .ok_or_else(|| anyhow::anyhow!("missing key chain hints"))?;
+        assert_eq!(hints.prefix, "z");
+        assert_eq!(hints.entries.len(), 2);
+        assert!(hints.entries.iter().any(|entry| {
+            entry.key == "z" && entry.command == "clear_input" && !entry.description.is_empty()
+        }));
+        assert!(hints.entries.iter().any(|entry| {
+            entry.key == "t" && entry.command == "next_theme" && !entry.description.is_empty()
+        }));
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        let hint_line = rendered
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("Next keys: z"))
+            .ok_or_else(|| anyhow::anyhow!("missing top-right key hint header"))?;
+        assert!(hint_line.0 <= 2);
+        let column = hint_line
+            .1
+            .find("Next keys: z")
+            .ok_or_else(|| anyhow::anyhow!("missing hint column"))?;
+        assert!(
+            column > 40,
+            "key hint should sit on the right, column {column}"
+        );
+        assert!(rendered.contains("z  clear_input"));
+        assert!(rendered.contains("t  next_theme"));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert_ne!(app.theme().name, initial_theme);
+        assert!(app.pending_key_hints().is_none());
+
+        assert!(matches!(app.handle_key(z), Action::None));
+        assert!(matches!(app.handle_key(z), Action::None));
+        assert_eq!(app.input, "");
+        assert!(app.pending_key_hints().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn key_chain_mismatch_resets_and_processes_the_key_normally() {
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "composer:z z".into(),
+            settings::KeyActionSpec::One("clear_input".into()),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        app.set_input("draft".into());
+        let z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+
+        assert!(matches!(app.handle_key(z), Action::None));
+        assert!(app.pending_key_hints().is_some());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.input, "draftx");
+        assert!(app.pending_key_hints().is_none());
+
+        assert!(matches!(app.handle_key(z), Action::None));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.input, "");
+        assert!(app.pending_key_hints().is_none());
+    }
+
+    #[test]
+    fn key_chains_work_in_widgets_before_text_input() -> Result<()> {
+        let mut settings = Settings::default();
+        settings.keys.insert(
+            "picker:z z".into(),
+            settings::KeyActionSpec::One("move_down".into()),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        let items = ["one", "two", "three"]
+            .into_iter()
+            .map(|name| PickerItem {
+                value: name.into(),
+                label: name.into(),
+                detail: None,
+                active: false,
+                supported_efforts: None,
+                effort: None,
+            })
+            .collect();
+        app.widget = Some(InteractiveWidget::Picker(Picker::ready(
+            WidgetTarget::Model,
+            "Select model",
+            "No models",
+            items,
+        )));
+        let z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+
+        assert!(matches!(app.handle_key(z), Action::None));
+        assert!(app.pending_key_hints().is_some());
+        let Some(InteractiveWidget::Picker(picker)) = app.widget.as_ref() else {
+            bail!("picker should stay open");
+        };
+        assert_eq!(picker.filter, "");
+        assert_eq!(picker.selected, 0);
+
+        assert!(matches!(app.handle_key(z), Action::None));
+        assert!(app.pending_key_hints().is_none());
+        let Some(InteractiveWidget::Picker(picker)) = app.widget.as_ref() else {
+            bail!("picker should stay open");
+        };
+        assert_eq!(picker.filter, "");
+        assert_eq!(picker.selected, 1);
+
+        assert!(matches!(app.handle_key(z), Action::None));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(app.pending_key_hints().is_none());
+        let Some(InteractiveWidget::Picker(picker)) = app.widget.as_ref() else {
+            bail!("picker should stay open");
+        };
+        assert_eq!(picker.filter, "q");
+        Ok(())
     }
 
     #[test]

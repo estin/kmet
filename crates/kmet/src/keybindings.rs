@@ -141,6 +141,51 @@ impl KeyStroke {
     }
 }
 
+/// One or more keystrokes that form a keybinding chord.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct KeySequence(Vec<KeyStroke>);
+
+impl KeySequence {
+    fn parse(spec: &str) -> Result<Self> {
+        let mut strokes = Vec::new();
+        for token in spec.split_whitespace() {
+            strokes.push(KeyStroke::parse(token)?);
+        }
+        ensure!(!strokes.is_empty(), "keybinding key must not be empty");
+        Ok(Self(strokes))
+    }
+
+    fn concat(&self, other: &Self) -> Self {
+        let mut strokes = self.0.clone();
+        strokes.extend_from_slice(&other.0);
+        Self(strokes)
+    }
+
+    fn as_slice(&self) -> &[KeyStroke] {
+        &self.0
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn starts_with(&self, prefix: &[KeyStroke]) -> bool {
+        self.0.starts_with(prefix)
+    }
+
+    fn display(&self) -> String {
+        format_key_sequence(&self.0)
+    }
+}
+
+pub(crate) fn format_key_sequence(strokes: &[KeyStroke]) -> String {
+    strokes
+        .iter()
+        .map(|stroke| stroke.display())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn parse_key_code(name: &str) -> Result<KeyCode> {
     let mut chars = name.chars();
     if let (Some(ch), None) = (chars.next(), chars.next()) {
@@ -285,7 +330,7 @@ const MCP_CONTEXTS: &[KeyContext] = &[KeyContext::Mcp];
 pub(crate) enum KeyCommand {
     Submit,
     InsertNewline,
-    InterruptOrQuit,
+    Interrupt,
     InterruptOrClear,
     Quit,
     QuitIfEmpty,
@@ -353,7 +398,7 @@ impl KeyCommand {
         let command = match trimmed {
             "submit" => Self::Submit,
             "insert_newline" => Self::InsertNewline,
-            "interrupt_or_quit" | "interrupt_or_exit" => Self::InterruptOrQuit,
+            "interrupt" | "interrupt_or_quit" | "interrupt_or_exit" => Self::Interrupt,
             "interrupt_or_clear" => Self::InterruptOrClear,
             "quit" | "exit" | "exit_kmet" => Self::Quit,
             "quit_if_empty" => Self::QuitIfEmpty,
@@ -427,7 +472,7 @@ impl KeyCommand {
             | Self::ScrollUp
             | Self::ScrollDown
             | Self::ClearInput => COMPOSER_CONTEXTS,
-            Self::InterruptOrQuit | Self::Quit | Self::ShowKeybindings | Self::ShowQueue => {
+            Self::Interrupt | Self::Quit | Self::ShowKeybindings | Self::ShowQueue => {
                 GLOBAL_COMPOSER_CONTEXTS
             }
             Self::Slash(_) => GLOBAL_COMPOSER_CONTEXTS,
@@ -475,7 +520,7 @@ impl KeyCommand {
         match self {
             Self::Submit => "submit".into(),
             Self::InsertNewline => "insert_newline".into(),
-            Self::InterruptOrQuit => "interrupt_or_quit".into(),
+            Self::Interrupt => "interrupt".into(),
             Self::InterruptOrClear => "interrupt_or_clear".into(),
             Self::Quit => "exit".into(),
             Self::QuitIfEmpty => "quit_if_empty".into(),
@@ -546,7 +591,7 @@ impl KeyCommand {
             _ => match self {
                 Self::Submit => "Send the prompt".into(),
                 Self::InsertNewline => "Insert a newline".into(),
-                Self::InterruptOrQuit => "Interrupt running turn, or press twice to exit".into(),
+                Self::Interrupt => "Interrupt the running turn".into(),
                 Self::InterruptOrClear => "Interrupt running turn, or clear the draft".into(),
                 Self::Quit => "Exit Kmet".into(),
                 Self::QuitIfEmpty => "Exit when idle and draft is empty".into(),
@@ -626,6 +671,40 @@ pub(crate) struct ResolvedBinding<'a> {
     pub(crate) context: KeyContext,
 }
 
+/// Result of feeding a partial key chain to the keybinding table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SequenceResolution<'a> {
+    Complete(ResolvedBinding<'a>),
+    CompleteAndPending(ResolvedBinding<'a>),
+    Pending,
+    None,
+}
+
+/// One available next keystroke shown by the key-chain hint popup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyHintEntry {
+    pub(crate) key: String,
+    pub(crate) command: String,
+    pub(crate) description: String,
+}
+
+/// Owned hint view rendered in the top-right key-chain popup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyHints {
+    pub(crate) prefix: String,
+    pub(crate) entries: Vec<KeyHintEntry>,
+}
+
+enum LayerMatch<'a> {
+    Exact {
+        commands: &'a [KeyCommand],
+        longer: Vec<(&'a KeySequence, &'a StoredBinding)>,
+    },
+    Pending(Vec<(&'a KeySequence, &'a StoredBinding)>),
+    Blocked,
+    Miss,
+}
+
 #[derive(Clone, Debug)]
 struct StoredBinding {
     /// `None` means the default or custom binding was explicitly unbound with `no_op`.
@@ -638,12 +717,13 @@ struct StoredBinding {
 /// Active keybinding table combining built-in defaults with `[keys]` overrides.
 #[derive(Clone, Debug)]
 pub(crate) struct KeyBindings {
-    map: HashMap<(KeyContext, KeyStroke), StoredBinding>,
+    map: HashMap<(KeyContext, KeySequence), StoredBinding>,
 }
 
 const DEFAULT_BINDINGS: &[(KeyContext, &str, &str)] = &[
     // Global actions. These are available in the composer and, where safe, in widgets.
-    (KeyContext::Global, "C-c", "interrupt_or_quit"),
+    (KeyContext::Global, "C-c", "interrupt"),
+    (KeyContext::Global, "C-c C-c", "exit"),
     (KeyContext::Global, "C-o", "toggle_output"),
     (KeyContext::Global, "C-q", "show_queue"),
     (KeyContext::Global, "C-t", "next_theme"),
@@ -732,9 +812,9 @@ impl KeyBindings {
     pub(crate) fn defaults() -> Self {
         let mut map = HashMap::with_capacity(DEFAULT_BINDINGS.len());
         for (order, &(context, key, cmd)) in DEFAULT_BINDINGS.iter().enumerate() {
-            if let (Ok(stroke), Ok(command)) = (KeyStroke::parse(key), KeyCommand::parse(cmd)) {
+            if let (Ok(sequence), Ok(command)) = (KeySequence::parse(key), KeyCommand::parse(cmd)) {
                 map.insert(
-                    (context, stroke),
+                    (context, sequence),
                     StoredBinding {
                         commands: Some(vec![command.clone()]),
                         default_command: Some(command),
@@ -750,22 +830,29 @@ impl KeyBindings {
     /// Build keybindings by overlaying `[keys]` config onto built-in defaults.
     ///
     /// A key may be prefixed with a context name, for example `"picker:C-j"` or
-    /// `"browser:C-a"`. Unqualified keys keep the old global/main behavior.
+    /// `"browser:C-a"`. Multiple whitespace-separated strokes form a key chain,
+    /// for example `"composer:g g"`. Nested tables are expanded into chains too.
     pub(crate) fn from_settings(overrides: &BTreeMap<String, KeyActionSpec>) -> Result<Self> {
+        let parsed = parse_override_entries(overrides)?;
+
         let mut bindings = Self::defaults();
         let mut next_order = DEFAULT_BINDINGS.len();
-        for (raw_key, spec) in overrides {
-            let (explicit_context, stroke) = parse_binding_key(raw_key)?;
-            let commands = parse_action_spec(spec)?;
+        for binding in parsed {
+            let ParsedBindingOverride {
+                raw_key,
+                explicit_context,
+                sequence,
+                commands,
+            } = binding;
             let context = if let Some(context) = explicit_context {
-                validate_commands(context, &commands, raw_key)?;
+                validate_commands(context, &commands, &raw_key)?;
                 context
             } else {
-                let context = infer_legacy_context(stroke, &commands, raw_key)?;
-                validate_commands(context, &commands, raw_key)?;
+                let context = infer_legacy_context(&sequence, &commands, &raw_key)?;
+                validate_commands(context, &commands, &raw_key)?;
                 context
             };
-            let key = (context, stroke);
+            let key = (context, sequence.clone());
             let existing_order = bindings.map.get(&key).map(|slot| slot.order);
             let default_command = bindings
                 .map
@@ -788,18 +875,18 @@ impl KeyBindings {
                     let inherited_default = if context.is_widget() {
                         bindings
                             .map
-                            .get(&(KeyContext::Shared, stroke))
+                            .get(&(KeyContext::Shared, sequence.clone()))
                             .and_then(|slot| slot.default_command.clone())
                             .or_else(|| {
                                 bindings
                                     .map
-                                    .get(&(KeyContext::Global, stroke))
+                                    .get(&(KeyContext::Global, sequence.clone()))
                                     .and_then(|slot| slot.default_command.clone())
                             })
                     } else if context == KeyContext::Composer {
                         bindings
                             .map
-                            .get(&(KeyContext::Global, stroke))
+                            .get(&(KeyContext::Global, sequence.clone()))
                             .and_then(|slot| slot.default_command.clone())
                     } else {
                         None
@@ -829,70 +916,161 @@ impl KeyBindings {
         Ok(bindings)
     }
 
-    /// Resolve a key press in a context.
+    /// Resolve a single key press in a context.
     ///
     /// Widget contexts use this order: active widget binding, shared navigation
     /// binding, then a safe global binding. A binding in a higher layer that is
     /// explicitly unbound with `no_op` stops resolution and does not fall through.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn resolve(
         &self,
         key: KeyEvent,
         context: KeyContext,
     ) -> Option<ResolvedBinding<'_>> {
         let stroke = KeyStroke::from_key_event(key);
-        match context {
-            KeyContext::Global | KeyContext::Shared => self
-                .active_commands(context, stroke)
-                .map(|commands| ResolvedBinding { commands, context }),
-            KeyContext::Composer => {
-                if let Some(slot) = self.map.get(&(KeyContext::Composer, stroke)) {
-                    return slot.commands.as_deref().map(|commands| ResolvedBinding {
+        match self.resolve_sequence(context, &[stroke]) {
+            SequenceResolution::Complete(binding)
+            | SequenceResolution::CompleteAndPending(binding) => Some(binding),
+            SequenceResolution::Pending | SequenceResolution::None => None,
+        }
+    }
+
+    /// Resolve a partial or complete key chain in a context.
+    #[must_use]
+    pub(crate) fn resolve_sequence<'a>(
+        &'a self,
+        context: KeyContext,
+        prefix: &[KeyStroke],
+    ) -> SequenceResolution<'a> {
+        let Some(first) = prefix.first().copied() else {
+            return SequenceResolution::None;
+        };
+        for layer in Self::resolution_layers(context, first) {
+            match self.match_layer(layer, context, prefix) {
+                LayerMatch::Exact { commands, longer } => {
+                    let resolved = ResolvedBinding {
                         commands,
-                        context: KeyContext::Composer,
-                    });
+                        context: layer,
+                    };
+                    return if longer.is_empty() {
+                        SequenceResolution::Complete(resolved)
+                    } else {
+                        SequenceResolution::CompleteAndPending(resolved)
+                    };
                 }
-                let slot = self.map.get(&(KeyContext::Global, stroke))?;
-                let commands = slot.commands.as_deref()?;
-                commands
-                    .iter()
-                    .all(|command| command.valid_in(KeyContext::Composer))
-                    .then_some(ResolvedBinding {
-                        commands,
-                        context: KeyContext::Global,
-                    })
+                LayerMatch::Pending(_) => return SequenceResolution::Pending,
+                LayerMatch::Blocked => return SequenceResolution::None,
+                LayerMatch::Miss => {}
             }
-            widget if widget.is_widget() => {
-                if let Some(slot) = self.map.get(&(widget, stroke)) {
-                    return slot.commands.as_deref().map(|commands| ResolvedBinding {
-                        commands,
-                        context: widget,
-                    });
-                }
-                if let Some(slot) = self.map.get(&(KeyContext::Shared, stroke)) {
+        }
+        SequenceResolution::None
+    }
+
+    /// Return available next strokes for a pending key chain.
+    #[must_use]
+    pub(crate) fn pending_hints(
+        &self,
+        context: KeyContext,
+        prefix: &[KeyStroke],
+    ) -> Vec<KeyHintEntry> {
+        let Some(first) = prefix.first().copied() else {
+            return Vec::new();
+        };
+        for layer in Self::resolution_layers(context, first) {
+            let mut candidates = match self.match_layer(layer, context, prefix) {
+                LayerMatch::Exact { longer, .. } if !longer.is_empty() => longer,
+                LayerMatch::Pending(candidates) => candidates,
+                LayerMatch::Exact { .. } | LayerMatch::Blocked => return Vec::new(),
+                LayerMatch::Miss => continue,
+            };
+            candidates.sort_by(|(seq_a, slot_a), (seq_b, slot_b)| {
+                slot_a
+                    .order
+                    .cmp(&slot_b.order)
+                    .then_with(|| seq_a.display().cmp(&seq_b.display()))
+            });
+            return candidates
+                .into_iter()
+                .filter_map(|(sequence, slot)| {
                     let commands = slot.commands.as_deref()?;
-                    return commands
+                    let remaining = sequence.as_slice().get(prefix.len()..)?;
+                    let command = commands
                         .iter()
-                        .all(|command| command.valid_in(widget))
-                        .then_some(ResolvedBinding {
-                            commands,
-                            context: KeyContext::Shared,
-                        });
-                }
-                if !global_fallback_key_allowed(key) {
-                    return None;
-                }
-                let slot = self.map.get(&(KeyContext::Global, stroke))?;
-                let commands = slot.commands.as_deref()?;
-                commands
-                    .iter()
-                    .all(|command| command.valid_in(widget))
-                    .then_some(ResolvedBinding {
-                        commands,
-                        context: KeyContext::Global,
+                        .map(KeyCommand::label)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let description = commands
+                        .iter()
+                        .map(|command| command.description_for(context))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    Some(KeyHintEntry {
+                        key: format_key_sequence(remaining),
+                        command,
+                        description,
                     })
+                })
+                .collect();
+        }
+        Vec::new()
+    }
+
+    fn resolution_layers(context: KeyContext, first: KeyStroke) -> Vec<KeyContext> {
+        match context {
+            KeyContext::Global | KeyContext::Shared => vec![context],
+            KeyContext::Composer => vec![KeyContext::Composer, KeyContext::Global],
+            widget if widget.is_widget() => {
+                let mut layers = vec![widget, KeyContext::Shared];
+                if global_fallback_stroke_allowed(first) {
+                    layers.push(KeyContext::Global);
+                }
+                layers
             }
-            _ => None,
+            _ => vec![context],
+        }
+    }
+
+    fn match_layer<'a>(
+        &'a self,
+        layer: KeyContext,
+        target: KeyContext,
+        prefix: &[KeyStroke],
+    ) -> LayerMatch<'a> {
+        let mut exact = None;
+        let mut longer = Vec::new();
+        for ((slot_context, sequence), slot) in &self.map {
+            if *slot_context != layer
+                || sequence.len() < prefix.len()
+                || !sequence.starts_with(prefix)
+            {
+                continue;
+            }
+            if sequence.len() == prefix.len() {
+                exact = Some(slot);
+            } else if let Some(commands) = slot.commands.as_deref()
+                && commands.iter().all(|command| command.valid_in(target))
+            {
+                longer.push((sequence, slot));
+            }
+        }
+        if let Some(slot) = exact {
+            if let Some(commands) = slot.commands.as_deref() {
+                return if commands.iter().all(|command| command.valid_in(target)) {
+                    LayerMatch::Exact { commands, longer }
+                } else {
+                    LayerMatch::Blocked
+                };
+            }
+            if !longer.is_empty() {
+                return LayerMatch::Pending(longer);
+            }
+            return LayerMatch::Blocked;
+        }
+        if longer.is_empty() {
+            LayerMatch::Miss
+        } else {
+            LayerMatch::Pending(longer)
         }
     }
 
@@ -902,12 +1080,6 @@ impl KeyBindings {
     pub(crate) fn lookup(&self, key: KeyEvent) -> Option<&[KeyCommand]> {
         self.resolve(key, KeyContext::Composer)
             .map(|resolved| resolved.commands)
-    }
-
-    fn active_commands(&self, context: KeyContext, stroke: KeyStroke) -> Option<&[KeyCommand]> {
-        self.map
-            .get(&(context, stroke))
-            .and_then(|slot| slot.commands.as_deref())
     }
 
     /// Return all active keybindings in stable display order.
@@ -942,10 +1114,13 @@ impl KeyBindings {
                     .map
                     .keys()
                     .filter(|(binding_context, _)| *binding_context == context)
-                    .map(|(_, stroke)| *stroke)
+                    .map(|(_, sequence)| sequence.clone())
                     .collect::<Vec<_>>();
-                for (_, stroke, entry) in self.context_rows(KeyContext::Shared) {
-                    if !overridden.contains(&stroke) {
+                for (_, sequence, entry) in self.context_rows(KeyContext::Shared) {
+                    if !overridden
+                        .iter()
+                        .any(|widget_sequence| sequences_overlap(widget_sequence, &sequence))
+                    {
                         entries.push(entry);
                     }
                 }
@@ -956,7 +1131,7 @@ impl KeyBindings {
     }
 
     #[cfg(test)]
-    fn active_rows(&self) -> Vec<(usize, KeyStroke, KeyBindingEntry)> {
+    fn active_rows(&self) -> Vec<(usize, KeySequence, KeyBindingEntry)> {
         let mut rows = Vec::new();
         for &context in KeyContext::DOCUMENTED
             .iter()
@@ -977,13 +1152,17 @@ impl KeyBindings {
         rows
     }
 
-    fn context_rows(&self, context: KeyContext) -> Vec<(usize, KeyStroke, KeyBindingEntry)> {
+    fn context_rows(&self, context: KeyContext) -> Vec<(usize, KeySequence, KeyBindingEntry)> {
         let mut rows = Vec::new();
-        for ((slot_context, stroke), slot) in &self.map {
+        for ((slot_context, sequence), slot) in &self.map {
             if *slot_context != context {
                 continue;
             }
-            rows.push((slot.order, *stroke, binding_entry(context, *stroke, slot)));
+            rows.push((
+                slot.order,
+                sequence.clone(),
+                binding_entry(context, sequence, slot),
+            ));
         }
         rows.sort_by(|left, right| {
             left.0
@@ -994,8 +1173,12 @@ impl KeyBindings {
     }
 }
 
-fn binding_entry(context: KeyContext, stroke: KeyStroke, slot: &StoredBinding) -> KeyBindingEntry {
-    let key = stroke.display();
+fn binding_entry(
+    context: KeyContext,
+    sequence: &KeySequence,
+    slot: &StoredBinding,
+) -> KeyBindingEntry {
+    let key = sequence.display();
     if let Some(commands) = &slot.commands {
         let command = commands
             .iter()
@@ -1031,7 +1214,97 @@ fn binding_entry(context: KeyContext, stroke: KeyStroke, slot: &StoredBinding) -
     }
 }
 
-fn parse_binding_key(raw: &str) -> Result<(Option<KeyContext>, KeyStroke)> {
+struct ParsedBindingOverride {
+    raw_key: String,
+    explicit_context: Option<KeyContext>,
+    sequence: KeySequence,
+    commands: Vec<KeyCommand>,
+}
+
+fn parse_override_entries(
+    overrides: &BTreeMap<String, KeyActionSpec>,
+) -> Result<Vec<ParsedBindingOverride>> {
+    let mut parsed = Vec::new();
+    for (raw_key, spec) in overrides {
+        if let Some(context) = KeyContext::parse(raw_key) {
+            let KeyActionSpec::Chain(children) = spec else {
+                bail!("keybinding context '{raw_key}' must contain a table of keys");
+            };
+            ensure!(
+                !children.is_empty(),
+                "keybinding context '{raw_key}' must not be empty"
+            );
+            for (child_key, child_spec) in children {
+                let child_sequence = parse_child_key_sequence(child_key)?;
+                let child_raw = format!("{raw_key}:{child_key}");
+                collect_spec_overrides(
+                    &child_raw,
+                    Some(context),
+                    &child_sequence,
+                    child_spec,
+                    &mut parsed,
+                )?;
+            }
+            continue;
+        }
+        let (explicit_context, sequence) = parse_binding_key(raw_key)?;
+        collect_spec_overrides(raw_key, explicit_context, &sequence, spec, &mut parsed)?;
+    }
+    Ok(parsed)
+}
+
+fn collect_spec_overrides(
+    raw_key: &str,
+    explicit_context: Option<KeyContext>,
+    sequence: &KeySequence,
+    spec: &KeyActionSpec,
+    out: &mut Vec<ParsedBindingOverride>,
+) -> Result<()> {
+    match spec {
+        KeyActionSpec::One(_) | KeyActionSpec::Many(_) => {
+            out.push(ParsedBindingOverride {
+                raw_key: raw_key.to_string(),
+                explicit_context,
+                sequence: sequence.clone(),
+                commands: parse_action_spec(spec)?,
+            });
+        }
+        KeyActionSpec::Chain(children) => {
+            ensure!(
+                !children.is_empty(),
+                "keybinding chain for '{raw_key}' must not be empty"
+            );
+            for (child_key, child_spec) in children {
+                let child_sequence = parse_child_key_sequence(child_key)?;
+                let combined = sequence.concat(&child_sequence);
+                let combined_raw = format!("{raw_key} {child_key}");
+                collect_spec_overrides(
+                    &combined_raw,
+                    explicit_context,
+                    &combined,
+                    child_spec,
+                    out,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_child_key_sequence(raw: &str) -> Result<KeySequence> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "nested keybinding key must not be empty"
+    );
+    KeySequence::parse(trimmed)
+}
+
+fn sequences_overlap(left: &KeySequence, right: &KeySequence) -> bool {
+    left.starts_with(right.as_slice()) || right.starts_with(left.as_slice())
+}
+
+fn parse_binding_key(raw: &str) -> Result<(Option<KeyContext>, KeySequence)> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "keybinding key must not be empty");
     if let Some((prefix, rest)) = trimmed.split_once(':') {
@@ -1040,7 +1313,7 @@ fn parse_binding_key(raw: &str) -> Result<(Option<KeyContext>, KeyStroke)> {
                 !rest.trim().is_empty(),
                 "keybinding '{trimmed}' must name a key after its context"
             );
-            return Ok((Some(context), KeyStroke::parse(rest)?));
+            return Ok((Some(context), KeySequence::parse(rest)?));
         }
         if !prefix.is_empty()
             && prefix
@@ -1054,16 +1327,21 @@ fn parse_binding_key(raw: &str) -> Result<(Option<KeyContext>, KeyStroke)> {
         && !rest.trim().is_empty()
         && let Some(context) = KeyContext::parse(prefix)
     {
-        return Ok((Some(context), KeyStroke::parse(rest)?));
+        return Ok((Some(context), KeySequence::parse(rest)?));
     }
-    Ok((None, KeyStroke::parse(trimmed)?))
+    Ok((None, KeySequence::parse(trimmed)?))
 }
 
 fn infer_legacy_context(
-    stroke: KeyStroke,
+    sequence: &KeySequence,
     commands: &[KeyCommand],
     raw_key: &str,
 ) -> Result<KeyContext> {
+    let stroke = sequence
+        .as_slice()
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("keybinding '{raw_key}' must contain a key"))?;
     let default_contexts = default_contexts_for(stroke);
     let mut candidates = Vec::new();
     for context in [
@@ -1096,14 +1374,17 @@ fn infer_legacy_context(
         .map_or_else(|| "command".into(), KeyCommand::label);
     bail!(
         "command '{invalid}' is not valid in the context for key '{raw_key}'; qualify the key with a context such as 'picker:{}'",
-        stroke.display()
+        sequence.display()
     );
 }
 
 fn default_contexts_for(stroke: KeyStroke) -> Vec<KeyContext> {
     let mut contexts = Vec::new();
     for &(context, key, _) in DEFAULT_BINDINGS {
-        if KeyStroke::parse(key).ok() == Some(stroke) && !contexts.contains(&context) {
+        if let Ok(sequence) = KeySequence::parse(key)
+            && sequence.as_slice().first().copied() == Some(stroke)
+            && !contexts.contains(&context)
+        {
             contexts.push(context);
         }
     }
@@ -1135,11 +1416,11 @@ fn validate_commands(context: KeyContext, commands: &[KeyCommand], raw_key: &str
     Ok(())
 }
 
-fn global_fallback_key_allowed(key: KeyEvent) -> bool {
-    let modified = key
+fn global_fallback_stroke_allowed(stroke: KeyStroke) -> bool {
+    let modified = stroke
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-    !matches!(key.code, KeyCode::Char(_)) || modified
+    !matches!(stroke.code, KeyCode::Char(_)) || modified
 }
 
 fn parse_action_spec(spec: &KeyActionSpec) -> Result<Vec<KeyCommand>> {
@@ -1152,6 +1433,9 @@ fn parse_action_spec(spec: &KeyActionSpec) -> Result<Vec<KeyCommand>> {
             );
             list.iter().map(|raw| KeyCommand::parse(raw)).collect()
         }
+        KeyActionSpec::Chain(_) => {
+            bail!("keybinding chain must end with a command or command list")
+        }
     }
 }
 
@@ -1160,11 +1444,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exit_aliases_parse_and_default_ctrl_c_uses_interrupt_or_exit() -> Result<()> {
-        let interrupt = KeyCommand::parse("interrupt_or_exit")?;
-        assert_eq!(interrupt, KeyCommand::InterruptOrQuit);
-        assert_eq!(interrupt.label(), "interrupt_or_quit");
-
+    fn exit_aliases_and_default_ctrl_c_chain_are_configured() -> Result<()> {
+        for alias in ["interrupt", "interrupt_or_quit", "interrupt_or_exit"] {
+            let interrupt = KeyCommand::parse(alias)?;
+            assert_eq!(interrupt, KeyCommand::Interrupt);
+            assert_eq!(interrupt.label(), "interrupt");
+        }
         for alias in ["quit", "exit", "exit_kmet"] {
             let command = KeyCommand::parse(alias)?;
             assert_eq!(command, KeyCommand::Quit);
@@ -1172,14 +1457,35 @@ mod tests {
         }
 
         let defaults = KeyBindings::defaults();
-        let resolved = defaults.resolve(
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-            KeyContext::Composer,
+        let ctrl_c =
+            KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(
+            defaults
+                .resolve(
+                    KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                    KeyContext::Composer,
+                )
+                .map(|binding| (binding.commands, binding.context)),
+            Some((&[KeyCommand::Interrupt][..], KeyContext::Global))
         );
         assert_eq!(
-            resolved.map(|binding| (binding.commands, binding.context)),
-            Some((&[KeyCommand::InterruptOrQuit][..], KeyContext::Global))
+            defaults.resolve_sequence(KeyContext::Composer, &[ctrl_c]),
+            SequenceResolution::CompleteAndPending(ResolvedBinding {
+                commands: &[KeyCommand::Interrupt],
+                context: KeyContext::Global,
+            })
         );
+        assert_eq!(
+            defaults.resolve_sequence(KeyContext::Composer, &[ctrl_c, ctrl_c]),
+            SequenceResolution::Complete(ResolvedBinding {
+                commands: &[KeyCommand::Quit],
+                context: KeyContext::Global,
+            })
+        );
+        let hints = defaults.pending_hints(KeyContext::Composer, &[ctrl_c]);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].key, "C-c");
+        assert_eq!(hints[0].command, "exit");
         Ok(())
     }
 
@@ -1558,6 +1864,252 @@ mod tests {
                 assert_ne!(entry.description, "");
             }
         }
+        Ok(())
+    }
+    #[test]
+    fn key_chains_resolve_flat_and_nested_bindings_with_hints() -> Result<()> {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "composer:g g".into(),
+            KeyActionSpec::One("move_line_start".into()),
+        );
+        let mut children = BTreeMap::new();
+        children.insert("x".into(), KeyActionSpec::One("clear_input".into()));
+        children.insert("y".into(), KeyActionSpec::One("move_line_end".into()));
+        overrides.insert("composer:g".into(), KeyActionSpec::Chain(children));
+        overrides.insert(
+            "composer:q q q".into(),
+            KeyActionSpec::One("history_prev".into()),
+        );
+
+        let bindings = KeyBindings::from_settings(&overrides)?;
+        let g = KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        let gx = [
+            g,
+            KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+        ];
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Composer, &[g]),
+            SequenceResolution::Pending
+        );
+        let hints = bindings.pending_hints(KeyContext::Composer, &[g]);
+        assert_eq!(hints.len(), 3);
+        assert!(hints.iter().any(|hint| {
+            hint.key == "g" && hint.command == "move_line_start" && !hint.description.is_empty()
+        }));
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.key == "x" && hint.command == "clear_input")
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.key == "y" && hint.command == "move_line_end")
+        );
+
+        let resolved = bindings.resolve_sequence(KeyContext::Composer, &gx);
+        assert!(matches!(
+            resolved,
+            SequenceResolution::Complete(ResolvedBinding {
+                commands: [KeyCommand::ClearInput],
+                context: KeyContext::Composer,
+            })
+        ));
+
+        let q = KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Composer, &[q]),
+            SequenceResolution::Pending
+        );
+        let hints = bindings.pending_hints(KeyContext::Composer, &[q]);
+        assert_eq!(hints.len(), 1);
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.key == "q q" && hint.command == "history_prev")
+        );
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Composer, &[q, q]),
+            SequenceResolution::Pending
+        );
+        let hints = bindings.pending_hints(KeyContext::Composer, &[q, q]);
+        assert_eq!(hints.len(), 1);
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.key == "q" && hint.command == "history_prev")
+        );
+        assert!(matches!(
+            bindings.resolve_sequence(KeyContext::Composer, &[q, q, q]),
+            SequenceResolution::Complete(ResolvedBinding {
+                commands: [KeyCommand::HistoryPrev],
+                context: KeyContext::Composer,
+            })
+        ));
+
+        let sections = bindings.documentation_sections();
+        let composer = sections
+            .iter()
+            .find(|section| section.context == KeyContext::Composer)
+            .ok_or_else(|| anyhow::anyhow!("missing composer section"))?;
+        assert!(
+            composer.entries.iter().any(|entry| {
+                entry.key == "g x" && entry.command == "clear_input" && entry.custom
+            })
+        );
+        assert!(composer.entries.iter().any(|entry| {
+            entry.key == "g g" && entry.command == "move_line_start" && entry.custom
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn key_chain_prefix_overlap_runs_short_binding_and_keeps_chain_pending() -> Result<()> {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "composer:g".into(),
+            KeyActionSpec::One("move_line_start".into()),
+        );
+        overrides.insert(
+            "composer:g g".into(),
+            KeyActionSpec::One("move_line_end".into()),
+        );
+        let bindings = KeyBindings::from_settings(&overrides)?;
+        let g = KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Composer, &[g]),
+            SequenceResolution::CompleteAndPending(ResolvedBinding {
+                commands: &[KeyCommand::MoveLineStart],
+                context: KeyContext::Composer,
+            })
+        );
+        let hints = bindings.pending_hints(KeyContext::Composer, &[g]);
+        assert_eq!(hints.len(), 1);
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.key == "g" && hint.command == "move_line_end")
+        );
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Composer, &[g, g]),
+            SequenceResolution::Complete(ResolvedBinding {
+                commands: &[KeyCommand::MoveLineEnd],
+                context: KeyContext::Composer,
+            })
+        );
+
+        let mut unbound_prefix = BTreeMap::new();
+        unbound_prefix.insert("global:C-c".into(), KeyActionSpec::One("no_op".into()));
+        unbound_prefix.insert("global:C-c C-c".into(), KeyActionSpec::One("no_op".into()));
+        unbound_prefix.insert(
+            "global:C-c x".into(),
+            KeyActionSpec::One("next_theme".into()),
+        );
+        let bindings = KeyBindings::from_settings(&unbound_prefix)?;
+        let ctrl_c =
+            KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let x = KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Composer, &[ctrl_c]),
+            SequenceResolution::Pending
+        );
+        let hints = bindings.pending_hints(KeyContext::Composer, &[ctrl_c]);
+        assert_eq!(hints.len(), 1);
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.key == "x" && hint.command == "next_theme")
+        );
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Composer, &[ctrl_c, x]),
+            SequenceResolution::Complete(ResolvedBinding {
+                commands: &[KeyCommand::NextTheme],
+                context: KeyContext::Global,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn key_binding_context_sections_scope_entries_and_nested_tables() -> Result<()> {
+        let mut global = BTreeMap::new();
+        global.insert("C-c C-c".into(), KeyActionSpec::One("no_op".into()));
+        let mut ctrl_c_children = BTreeMap::new();
+        ctrl_c_children.insert("C-x".into(), KeyActionSpec::One("exit".into()));
+        global.insert("C-c".into(), KeyActionSpec::Chain(ctrl_c_children));
+        let mut composer = BTreeMap::new();
+        composer.insert("A-x".into(), KeyActionSpec::One("exit".into()));
+        let mut overrides = BTreeMap::new();
+        overrides.insert("global".into(), KeyActionSpec::Chain(global));
+        overrides.insert("composer".into(), KeyActionSpec::Chain(composer));
+
+        let bindings = KeyBindings::from_settings(&overrides)?;
+        let ctrl_c =
+            KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let ctrl_x =
+            KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        let alt_x = KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Composer, &[ctrl_c]),
+            SequenceResolution::CompleteAndPending(ResolvedBinding {
+                commands: &[KeyCommand::Interrupt],
+                context: KeyContext::Global,
+            })
+        );
+        let hints = bindings.pending_hints(KeyContext::Composer, &[ctrl_c]);
+        assert_eq!(hints.len(), 1);
+        assert!(
+            hints
+                .iter()
+                .any(|hint| hint.key == "C-x" && hint.command == "exit")
+        );
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Composer, &[ctrl_c, ctrl_x]),
+            SequenceResolution::Complete(ResolvedBinding {
+                commands: &[KeyCommand::Quit],
+                context: KeyContext::Global,
+            })
+        );
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Composer, &[alt_x]),
+            SequenceResolution::Complete(ResolvedBinding {
+                commands: &[KeyCommand::Quit],
+                context: KeyContext::Composer,
+            })
+        );
+
+        let mut bad = BTreeMap::new();
+        bad.insert("global".into(), KeyActionSpec::One("exit".into()));
+        let error = KeyBindings::from_settings(&bad)
+            .err()
+            .map_or_else(String::new, |error| error.to_string());
+        assert!(error.contains("must contain a table"));
+        Ok(())
+    }
+
+    #[test]
+    fn key_chains_respect_widget_layer_priority() -> Result<()> {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("picker:z z".into(), KeyActionSpec::One("move_down".into()));
+        let bindings = KeyBindings::from_settings(&overrides)?;
+        let z = KeyStroke::from_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Picker, &[z]),
+            SequenceResolution::Pending
+        );
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Picker, &[z, z]),
+            SequenceResolution::Complete(ResolvedBinding {
+                commands: &[KeyCommand::MoveDown],
+                context: KeyContext::Picker,
+            })
+        );
+        assert_eq!(
+            bindings.resolve_sequence(KeyContext::Browser, &[z]),
+            SequenceResolution::None
+        );
         Ok(())
     }
 }

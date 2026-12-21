@@ -92,12 +92,13 @@ pub struct Settings {
     pub retry: RetrySettings,
 }
 
-/// One keybinding target in `[keys]`: a single command string or a command sequence.
+/// One keybinding target in `[keys]`: a command, a command list, or a nested key chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum KeyActionSpec {
     One(String),
     Many(Vec<String>),
+    Chain(BTreeMap<String, KeyActionSpec>),
 }
 
 /// Context stable prefix and recent-window settings.
@@ -531,6 +532,85 @@ model = "m"
                 ":clear".into()
             ]))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn key_binding_chains_load_from_toml() -> bonfig::Result<()> {
+        let settings = Settings::from_toml(
+            r#"
+model = "m"
+
+[keys]
+"composer:g g" = "move_line_start"
+
+[keys."composer:z"]
+a = "history_prev"
+b = ["clear_input", ":clear"]
+"#,
+        )?;
+        assert_eq!(
+            settings.keys.get("composer:g g"),
+            Some(&KeyActionSpec::One("move_line_start".into()))
+        );
+        assert!(matches!(
+            settings.keys.get("composer:z"),
+            Some(KeyActionSpec::Chain(_))
+        ));
+        if let Some(KeyActionSpec::Chain(children)) = settings.keys.get("composer:z") {
+            assert_eq!(
+                children.get("a"),
+                Some(&KeyActionSpec::One("history_prev".into()))
+            );
+            assert_eq!(
+                children.get("b"),
+                Some(&KeyActionSpec::Many(vec![
+                    "clear_input".into(),
+                    ":clear".into()
+                ]))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn key_binding_context_sections_load_from_toml() -> bonfig::Result<()> {
+        let settings = Settings::from_toml(
+            r#"
+model = "m"
+
+[keys.global]
+"C-c C-c" = "no_op"
+"C-c C-x" = "exit"
+
+[keys.composer]
+"A-x" = "exit"
+"#,
+        )?;
+        assert!(matches!(
+            settings.keys.get("global"),
+            Some(KeyActionSpec::Chain(_))
+        ));
+        if let Some(KeyActionSpec::Chain(global)) = settings.keys.get("global") {
+            assert_eq!(
+                global.get("C-c C-c"),
+                Some(&KeyActionSpec::One("no_op".into()))
+            );
+            assert_eq!(
+                global.get("C-c C-x"),
+                Some(&KeyActionSpec::One("exit".into()))
+            );
+        }
+        assert!(matches!(
+            settings.keys.get("composer"),
+            Some(KeyActionSpec::Chain(_))
+        ));
+        if let Some(KeyActionSpec::Chain(composer)) = settings.keys.get("composer") {
+            assert_eq!(
+                composer.get("A-x"),
+                Some(&KeyActionSpec::One("exit".into()))
+            );
+        }
         Ok(())
     }
 
