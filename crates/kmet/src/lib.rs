@@ -5014,7 +5014,8 @@ mod tests {
     }
 
     #[test]
-    fn key_chain_hint_renders_top_right_and_runs_on_completion() -> Result<()> {
+    fn key_chain_hint_renders_bottom_right_in_secondary_color_and_runs_on_completion() -> Result<()>
+    {
         let mut settings = Settings::default();
         settings.keys.insert(
             "composer:z z".into(),
@@ -5027,6 +5028,7 @@ mod tests {
         let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
         app.set_input("draft".into());
         let initial_theme = app.theme().name.clone();
+        let palette = app.theme().palette;
         let z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
 
         assert!(matches!(app.handle_key(z), Action::None));
@@ -5049,8 +5051,13 @@ mod tests {
             .lines()
             .enumerate()
             .find(|(_, line)| line.contains("Next keys: z"))
-            .ok_or_else(|| anyhow::anyhow!("missing top-right key hint header"))?;
-        assert!(hint_line.0 <= 2);
+            .ok_or_else(|| anyhow::anyhow!("missing bottom-right key hint header"))?;
+        // 3 content lines + 2 border lines = 5 rows anchored at bottom of 24-row frame (rows 19..=23).
+        assert_eq!(
+            hint_line.0, 20,
+            "key hint header should sit near the bottom edge, row {}",
+            hint_line.0
+        );
         let column = hint_line
             .1
             .find("Next keys: z")
@@ -5061,6 +5068,25 @@ mod tests {
         );
         assert!(rendered.contains("z  clear_input"));
         assert!(rendered.contains("t  next_theme"));
+
+        // Verify the entire popup uses secondary color with no accent or info colors.
+        let buffer = terminal.backend().buffer();
+        let popup_left = (0..100u16)
+            .rev()
+            .find(|&x| buffer[(x, 19)].symbol() == "┌")
+            .ok_or_else(|| anyhow::anyhow!("missing popup top-left border"))?;
+        assert_eq!(buffer[(99, 23)].symbol(), "┘");
+        for y in 19..24u16 {
+            for x in popup_left..100u16 {
+                let cell = &buffer[(x, y)];
+                assert_eq!(
+                    cell.fg, palette.secondary,
+                    "popup cell ({x}, {y}) should use secondary fg"
+                );
+                assert_ne!(cell.fg, palette.accent);
+                assert_ne!(cell.fg, palette.info);
+            }
+        }
 
         let action = app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
         assert!(matches!(action, Action::None));

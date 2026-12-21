@@ -1,4 +1,4 @@
-//! Top-right popup that lists next strokes for an active keybinding chain.
+//! Bottom-right popup that lists next strokes for an active keybinding chain.
 
 use ratatui::{
     Frame,
@@ -54,17 +54,18 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, hints: &KeyHints, styles: Styl
     }
     let popup = Rect::new(
         area.x.saturating_add(area.width.saturating_sub(width)),
-        area.y,
+        area.y.saturating_add(area.height.saturating_sub(height)),
         width,
         height,
     );
 
+    let secondary = styles.secondary();
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
         .padding(Padding::horizontal(1))
-        .border_style(styles.accent())
-        .style(styles.background());
+        .border_style(secondary)
+        .style(styles.surface().patch(secondary));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     if inner.width == 0 || inner.height == 0 {
@@ -84,28 +85,28 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, hints: &KeyHints, styles: Styl
     let mut lines = Vec::with_capacity(usize::from(inner.height));
     lines.push(Line::from(Span::styled(
         truncate_to_width(&header, inner_width),
-        styles.prompt_prefix(),
+        secondary,
     )));
     for entry in hints.entries.iter().take(visible_rows) {
         let key = pad_cell(&entry.key, key_width);
         let remaining = inner_width.saturating_sub(key.width().saturating_add(2));
         let command = truncate_to_width(&entry.command, remaining);
         if command.is_empty() {
-            lines.push(Line::from(Span::styled(key, styles.accent())));
+            lines.push(Line::from(Span::styled(key, secondary)));
             continue;
         }
         let mut spans = vec![
-            Span::styled(key, styles.accent()),
-            Span::raw("  "),
-            Span::styled(command.clone(), styles.code_inline()),
+            Span::styled(key, secondary),
+            Span::styled("  ", secondary),
+            Span::styled(command.clone(), secondary),
         ];
         let used = spans.iter().map(|span| span.content.width()).sum::<usize>();
         let remaining = inner_width.saturating_sub(used);
         if remaining >= 4 && !entry.description.is_empty() {
             let description = truncate_to_width(&entry.description, remaining - 2);
             if !description.is_empty() {
-                spans.push(Span::raw("  "));
-                spans.push(Span::styled(description, styles.muted()));
+                spans.push(Span::styled("  ", secondary));
+                spans.push(Span::styled(description, secondary));
             }
         }
         lines.push(Line::from(spans));
@@ -113,7 +114,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, hints: &KeyHints, styles: Styl
     if more {
         lines.push(Line::from(Span::styled(
             truncate_to_width(&more_label, inner_width),
-            styles.muted(),
+            secondary,
         )));
     }
     frame.render_widget(Paragraph::new(lines), inner);

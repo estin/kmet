@@ -28,6 +28,10 @@ impl Styles {
         Style::new().fg(self.palette.text)
     }
 
+    pub(crate) fn secondary(self) -> Style {
+        Style::new().fg(self.palette.secondary)
+    }
+
     pub(crate) fn muted(self) -> Style {
         Style::new().fg(self.palette.muted)
     }

@@ -376,7 +376,7 @@ Nested chain tables also work inside a context section:
 "C-x" = "exit"
 ```
 
-When the first stroke of a chain is pending, a popup in the top-right corner lists the remaining strokes and their commands. A stroke that does not match any continuation cancels the chain and is handled normally. A shorter binding may share its prefix with longer chains: the shorter binding runs on the first stroke and the chains remain available for the next stroke. Bind a chain to `no_op` to remove it.
+When the first stroke of a chain is pending, a popup in the bottom-right corner lists the remaining strokes and their commands. A stroke that does not match any continuation cancels the chain and is handled normally. A shorter binding may share its prefix with longer chains: the shorter binding runs on the first stroke and the chains remain available for the next stroke. Bind a chain to `no_op` to remove it.
 
 ```toml
 [keys]

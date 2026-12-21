@@ -694,7 +694,7 @@ pub(crate) struct KeyHintEntry {
     pub(crate) description: String,
 }
 
-/// Owned hint view rendered in the top-right key-chain popup.
+/// Owned hint view rendered in the bottom-right key-chain popup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeyHints {
     pub(crate) prefix: String,
