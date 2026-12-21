@@ -187,6 +187,7 @@ pub(crate) enum WidgetEvent {
         target: WidgetTarget,
         query: String,
     },
+    CopyPopup(String),
 }
 
 /// Active interactive UI widget.
@@ -311,7 +312,7 @@ pub(crate) struct Popup {
 
 impl Popup {
     const DEFAULT_FOOTER_HINT: &'static str =
-        "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/q close";
+        "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · y copy · Esc/q close";
 
     pub(crate) fn new(
         title: impl Into<String>,
@@ -341,9 +342,29 @@ impl Popup {
         self.scroll = self.scroll.min(max_scroll);
     }
 
+    pub(crate) fn copy_text(&self) -> String {
+        self.rows
+            .iter()
+            .map(|row| {
+                let cells: Vec<&str> = row.cells.iter().map(String::as_str).collect();
+                if cells.len() == 2 {
+                    format!("{}: {}", cells[0], cells[1])
+                } else {
+                    let end = cells
+                        .iter()
+                        .rposition(|cell| !cell.is_empty())
+                        .map_or(0, |index| index + 1);
+                    cells[..end].join("\t")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     pub(crate) fn apply_command(&mut self, command: &KeyCommand) -> WidgetEvent {
         match command {
             KeyCommand::Cancel => return WidgetEvent::Cancel,
+            KeyCommand::CopyPopup => return WidgetEvent::CopyPopup(self.copy_text()),
             KeyCommand::MoveUp => self.scroll_up(1),
             KeyCommand::MoveDown => self.scroll_down(1),
             KeyCommand::PageUp => self.scroll_up(self.page_size),
@@ -2068,6 +2089,12 @@ mod tests {
             WidgetEvent::None
         );
         assert_eq!(popup.scroll, 0);
+
+        let copied = popup.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(
+            copied,
+            WidgetEvent::CopyPopup(ref text) if text.contains("C-0\tcmd_0\tdesc 0")
+        ));
 
         // Read-only popup closes on q or Esc without emitting Select.
         assert_eq!(

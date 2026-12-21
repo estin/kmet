@@ -135,6 +135,7 @@ enum Action {
     Send(Box<Op>),
     OpenEditor,
     Copy(String),
+    CopyPopup(String),
     CopySelection(String),
     LoadWidget(WidgetLoad),
 }
@@ -1324,6 +1325,7 @@ impl App {
             WidgetEvent::QueueRemoveAll => self.request_queue_remove_all(),
             WidgetEvent::McpDisconnect { name } => self.request_mcp_disconnect(&name),
             WidgetEvent::Search { target, query } => self.start_widget_search(target, &query),
+            WidgetEvent::CopyPopup(text) => Action::CopyPopup(text),
         }
     }
 
@@ -1457,7 +1459,8 @@ impl App {
             | KeyCommand::QueueRemove
             | KeyCommand::QueueRemoveAll
             | KeyCommand::ShowDetails
-            | KeyCommand::Disconnect => {}
+            | KeyCommand::Disconnect
+            | KeyCommand::CopyPopup => {}
             KeyCommand::OpenEditor => return Action::OpenEditor,
             KeyCommand::ToggleOutput => self.toggle_all_output(),
             KeyCommand::NextTheme => self.next_theme(),
@@ -2137,7 +2140,9 @@ impl App {
                 columns,
                 rows,
             )
-            .with_footer_hint("↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · Esc/q close"),
+            .with_footer_hint(
+                "↑↓/jk scroll · PgUp/PgDn page · g/G top/bottom · y copy · Esc/q close",
+            ),
         ));
     }
 
@@ -3534,15 +3539,12 @@ async fn run_ui(
             Action::OpenEditor => {
                 keys = open_external_editor(terminal, keys, &mut app, &mut cursor_theme).await?;
             }
-            Action::Copy(text) => match clipboard::copy_text(&text) {
-                Ok(method) => app.push_entry(EntryKind::Info(format!(
-                    "Copied last model output ({} chars) via {method}.",
-                    text.chars().count()
-                ))),
-                Err(error) => app.push_entry(EntryKind::Error(format!(
-                    "Failed to copy model output: {error}"
-                ))),
-            },
+            Action::Copy(text) => {
+                copy_text_feedback(&mut app, &text, "last model output");
+            }
+            Action::CopyPopup(text) => {
+                copy_text_feedback(&mut app, &text, "popup content");
+            }
             Action::CopySelection(text) => {
                 if let Err(error) = clipboard::copy_text(&text) {
                     app.push_entry(EntryKind::Error(format!(
@@ -3581,6 +3583,16 @@ async fn run_ui(
     herdr.release();
     keys.shutdown().await;
     Ok(())
+}
+
+fn copy_text_feedback(app: &mut App, text: &str, label: &str) {
+    match clipboard::copy_text(text) {
+        Ok(method) => app.push_entry(EntryKind::Info(format!(
+            "Copied {label} ({} chars) via {method}.",
+            text.chars().count()
+        ))),
+        Err(error) => app.push_entry(EntryKind::Error(format!("Failed to copy {label}: {error}"))),
+    }
 }
 
 fn spawn_widget_load(
@@ -7812,6 +7824,32 @@ mod tests {
         assert!(rendered.contains("/tmp/info-project"));
         assert!(rendered.contains("main"));
         assert!(rendered.contains(&store.root().display().to_string()));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let Action::CopyPopup(text) = action else {
+            bail!("info popup y binding should copy popup content");
+        };
+        assert!(text.contains(&format!("Session ID: {session_id}")));
+        for needle in [
+            "Name: Auth refactor",
+            "Provider: openai-compatible",
+            "Model: gpt-4.1",
+            "Effort: high",
+            "Context: 50000 / 200000 tokens (25%)",
+            "input 1000",
+            "output 200",
+            "Project: info-project",
+            "Directory: /tmp/info-project",
+            "Branch: main",
+            "Skills: 2",
+            &format!("Session store: {}", store.root().display()),
+        ] {
+            assert!(
+                text.contains(needle),
+                "copied info missing {needle:?} in {text:?}"
+            );
+        }
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
 
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.widget.is_none());

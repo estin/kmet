@@ -431,7 +431,7 @@ MCP server list defaults: `ret`/`v` `show_details`, `d`/`x`/`del` `disconnect`, 
 
 ### Popup
 
-Read-only popup defaults: `ret`/`q` `cancel`, `j`/`k` `move_down`/`move_up`, `g`/`G` `home`/`end`, `C-u`/`C-d` `page_up`/`page_down`, plus shared navigation.
+Read-only popup defaults: `ret`/`q` `cancel`, `j`/`k` `move_down`/`move_up`, `g`/`G` `home`/`end`, `C-u`/`C-d` `page_up`/`page_down`, `y` `copy_popup` (aliases `copy`, `copy_info`, `copy_popup_content`), plus shared navigation. `copy_popup` copies the popup rows as text, and formats two-column rows as `Field: value`.
 
 ## Bash
 
@@ -449,6 +449,7 @@ access and environment, not in a sandbox.
 - `Esc`: interrupt a running turn or clear the draft
 - `Ctrl+C`: interrupt a running turn. The default `Ctrl+C` then `Ctrl+C` chain exits (or use `/exit`). Configure the exit chain in `[keys]`
 - `Ctrl+T`: cycle Dark, Midnight, and Light themes
+- `y` in a read-only popup: copy its content to the clipboard
 - `Alt+.` / `Alt+,`: increase or decrease model reasoning effort
 - `PgUp` / `PgDn`: scroll the conversation
 - `Drag in the conversation`: select text with the mouse and copy its Markdown source on release
@@ -463,7 +464,7 @@ access and environment, not in a sandbox.
 - `/queue` (or `/queued`): open the queued messages list, also available with `Ctrl+Q` or the `show_queue` keybinding command while a turn runs. Use `Up`/`Down` to move, `Enter` to view the full original text, `d`/`Delete` to remove the selected item, `Ctrl+X`/`Ctrl+D` or `Shift+D` to remove all, and `Esc` to close. Multiline, duplicate, long, or similar-prefix messages ask for confirmation before removal, and removing all always asks. Items are tracked by queue id, not by text, so duplicate text stays safe. A message already handed to the agent cannot be removed. The widget refreshes its count and closes when the queue becomes empty
 - `/rename <name>`: rename the current session
 - `/resume [id]`: open the session browser without an id, or resume a saved session by id
-- `/info`: show current session id, model, effort, context usage, project, and branch
+- `/info`: show current session id, model, effort, context usage, project, and branch. Press `y` in the popup to copy the info text
 - `/search <query>`: search session content
 - `/delete <id>`: delete a saved session
 - `/export <id> <md|json|jsonl> [path]`: export a session

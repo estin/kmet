@@ -324,6 +324,7 @@ const BROWSER_CONTEXTS: &[KeyContext] = &[KeyContext::Browser];
 const QUEUE_CONTEXTS: &[KeyContext] = &[KeyContext::Queue];
 const QUEUE_MCP_CONTEXTS: &[KeyContext] = &[KeyContext::Queue, KeyContext::Mcp];
 const MCP_CONTEXTS: &[KeyContext] = &[KeyContext::Mcp];
+const POPUP_CONTEXTS: &[KeyContext] = &[KeyContext::Popup];
 
 /// Bindable commands supported in `[keys]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,6 +358,7 @@ pub(crate) enum KeyCommand {
     ShowKeybindings,
     ShowQueue,
     CopyLastOutput,
+    CopyPopup,
     NoOp,
     /// Run a slash command (configured as `:model` or `/model`).
     Slash(String),
@@ -425,6 +427,7 @@ impl KeyCommand {
             "show_keybindings" => Self::ShowKeybindings,
             "show_queue" | "show_queued" | "queued_messages" | "queue" => Self::ShowQueue,
             "copy_last_output" => Self::CopyLastOutput,
+            "copy_popup" | "copy_popup_content" | "copy_info" | "copy" => Self::CopyPopup,
             "no_op" => Self::NoOp,
             "move_up" | "move_selection_up" | "select_prev" | "previous" => Self::MoveUp,
             "move_down" | "move_selection_down" | "select_next" | "next" => Self::MoveDown,
@@ -496,6 +499,7 @@ impl KeyCommand {
             Self::QueueRemove | Self::QueueRemoveAll => QUEUE_CONTEXTS,
             Self::ShowDetails => QUEUE_MCP_CONTEXTS,
             Self::Disconnect => MCP_CONTEXTS,
+            Self::CopyPopup => POPUP_CONTEXTS,
         }
     }
 
@@ -547,6 +551,7 @@ impl KeyCommand {
             Self::ShowKeybindings => "show_keybindings".into(),
             Self::ShowQueue => "show_queue".into(),
             Self::CopyLastOutput => "copy_last_output".into(),
+            Self::CopyPopup => "copy_popup".into(),
             Self::NoOp => "no_op".into(),
             Self::Slash(cmd) => format!(":{cmd}"),
             Self::MoveUp => "move_up".into(),
@@ -622,6 +627,7 @@ impl KeyCommand {
                 Self::ShowKeybindings => "Open the keybindings popup".into(),
                 Self::ShowQueue => "Open the queued messages list".into(),
                 Self::CopyLastOutput => "Copy the last model output to clipboard".into(),
+                Self::CopyPopup => "Copy popup content to clipboard".into(),
                 Self::NoOp => "Unbound".into(),
                 Self::Slash(cmd) => format!("Run /{cmd}"),
                 Self::MoveUp => "Move selection up".into(),
@@ -800,6 +806,7 @@ const DEFAULT_BINDINGS: &[(KeyContext, &str, &str)] = &[
     (KeyContext::Popup, "q", "cancel"),
     (KeyContext::Popup, "j", "move_down"),
     (KeyContext::Popup, "k", "move_up"),
+    (KeyContext::Popup, "y", "copy_popup"),
     (KeyContext::Popup, "g", "home"),
     (KeyContext::Popup, "G", "end"),
     (KeyContext::Popup, "C-u", "page_up"),
@@ -1486,6 +1493,29 @@ mod tests {
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].key, "C-c");
         assert_eq!(hints[0].command, "exit");
+        Ok(())
+    }
+
+    #[test]
+    fn copy_popup_is_bound_in_popup_context() -> Result<()> {
+        for alias in ["copy_popup", "copy_popup_content", "copy_info", "copy"] {
+            let command = KeyCommand::parse(alias)?;
+            assert_eq!(command, KeyCommand::CopyPopup);
+            assert_eq!(command.label(), "copy_popup");
+        }
+        let defaults = KeyBindings::defaults();
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(
+            defaults
+                .resolve(y, KeyContext::Popup)
+                .map(|binding| (binding.commands, binding.context)),
+            Some((&[KeyCommand::CopyPopup][..], KeyContext::Popup))
+        );
+        assert!(defaults.resolve(y, KeyContext::Composer).is_none());
+
+        let mut bad = BTreeMap::new();
+        bad.insert("picker:y".into(), KeyActionSpec::One("copy_info".into()));
+        assert!(KeyBindings::from_settings(&bad).is_err());
         Ok(())
     }
 
