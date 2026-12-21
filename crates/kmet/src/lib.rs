@@ -19,9 +19,10 @@ use anyhow::{Context as _, Result, bail};
 use crossterm::{
     cursor::{MoveTo, SetCursorStyle},
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     style::Print,
@@ -205,6 +206,65 @@ pub(crate) fn decode_cancel_steer(text: &str) -> Option<Vec<Id>> {
     (!ids.is_empty()).then_some(ids)
 }
 
+fn normalize_pasted_text(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            normalized.push('\n');
+        } else {
+            normalized.push(ch);
+        }
+    }
+    normalized
+}
+
+fn placeholder_tokens(input: &str, pasted_texts: &[PastedText]) -> Vec<(usize, usize, u64)> {
+    const PREFIX: &str = "[Pasted text #";
+    let mut tokens = Vec::new();
+    let mut search = 0;
+    while let Some(relative) = input[search..].find(PREFIX) {
+        let start = search + relative;
+        let after = &input[start + PREFIX.len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            search = start + 1;
+            continue;
+        }
+        let Ok(id) = after[..digits].parse::<u64>() else {
+            search = start + 1;
+            continue;
+        };
+        let rest = &after[digits..];
+        let Some(meta) = rest.strip_prefix(" +") else {
+            search = start + 1;
+            continue;
+        };
+        let Some(close) = meta.find(']') else {
+            break;
+        };
+        let meta = &meta[..close];
+        let Some(rows) = meta.strip_suffix(" lines") else {
+            search = start + 1;
+            continue;
+        };
+        let end = start + PREFIX.len() + digits + 2 + close + 1;
+        if !rows.is_empty()
+            && rows.bytes().all(|byte| byte.is_ascii_digit())
+            && pasted_texts.iter().any(|pasted| pasted.id == id)
+        {
+            tokens.push((start, end, id));
+            search = end;
+        } else {
+            search = start + 1;
+        }
+    }
+    tokens
+}
+
 fn queue_preview(text: &str) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
@@ -235,6 +295,16 @@ fn queue_prefix(text: &str) -> String {
         .collect()
 }
 
+/// One collapsed large paste stored for expansion on submit.
+#[derive(Clone, Debug)]
+struct PastedText {
+    id: u64,
+    text: String,
+}
+
+const PASTE_PLACEHOLDER_MIN_ROWS: usize = 5;
+const PASTE_PLACEHOLDER_MIN_CHARS: usize = 300;
+
 pub(crate) struct App {
     base_request: SessionRequest,
     project_path: PathBuf,
@@ -255,6 +325,8 @@ pub(crate) struct App {
     queued_messages: VecDeque<QueuedMessage>,
     next_queued_id: u64,
     awaiting_queue_id: Option<u64>,
+    pasted_texts: Vec<PastedText>,
+    next_pasted_id: u64,
     pub(crate) queue_confirm: Option<QueueConfirm>,
     mcp_servers: Vec<McpServerItem>,
     pub(crate) scroll: usize,
@@ -322,6 +394,8 @@ impl App {
             queued_messages: VecDeque::new(),
             next_queued_id: 1,
             awaiting_queue_id: None,
+            pasted_texts: Vec::new(),
+            next_pasted_id: 1,
             queue_confirm: None,
             mcp_servers: Vec::new(),
             scroll: 0,
@@ -591,16 +665,24 @@ impl App {
     fn set_input(&mut self, text: String) {
         self.cursor = text.len();
         self.input = text;
+        self.reset_paste_state();
         self.history.stop_browsing();
         self.suggest.reset();
     }
 
+    fn reset_paste_state(&mut self) {
+        self.pasted_texts.clear();
+        self.next_pasted_id = 1;
+    }
+
     fn clear_input(&mut self) {
-        if !self.history.is_browsing() && !self.input.trim().is_empty() {
-            self.history.push(&self.input);
+        let expanded = self.expanded_input();
+        if !self.history.is_browsing() && !expanded.trim().is_empty() {
+            self.history.push(&expanded);
         }
         self.input.clear();
         self.cursor = 0;
+        self.reset_paste_state();
         self.history.stop_browsing();
         self.suggest.reset();
     }
@@ -1298,7 +1380,7 @@ impl App {
     }
 
     fn submit_input(&mut self) -> Action {
-        let original = self.input.clone();
+        let original = self.expanded_input();
         let trimmed = original.trim();
         if trimmed.is_empty() {
             return Action::None;
@@ -1321,6 +1403,7 @@ impl App {
         if let Some(slash) = trimmed.strip_prefix('/') {
             self.input.clear();
             self.cursor = 0;
+            self.reset_paste_state();
             self.suggest.reset();
             return self.handle_slash_command(slash);
         }
@@ -1332,6 +1415,7 @@ impl App {
         }
         self.input.clear();
         self.cursor = 0;
+        self.reset_paste_state();
         self.scroll = 0;
         self.follow_tail = true;
         if self.is_busy() {
@@ -2581,7 +2665,82 @@ impl App {
         }
     }
 
+    /// Insert terminal bracketed-paste text. Large multiline pastes collapse to a token.
+    pub(crate) fn handle_paste(&mut self, text: &str) -> Action {
+        if text.is_empty() || self.widget.is_some() {
+            return Action::None;
+        }
+        let normalized = normalize_pasted_text(text);
+        if normalized.is_empty() {
+            return Action::None;
+        }
+        if let Some((_, end, _)) = self
+            .placeholder_tokens()
+            .into_iter()
+            .find(|(start, end, _)| *start < self.cursor && self.cursor < *end)
+        {
+            self.cursor = end;
+        }
+        let rows = normalized.split('\n').count();
+        if rows >= PASTE_PLACEHOLDER_MIN_ROWS
+            || normalized.chars().count() >= PASTE_PLACEHOLDER_MIN_CHARS
+        {
+            let id = self.next_pasted_id;
+            self.next_pasted_id = self.next_pasted_id.saturating_add(1);
+            let token = format!("[Pasted text #{id} +{rows} lines]");
+            self.input.insert_str(self.cursor, &token);
+            self.cursor += token.len();
+            self.pasted_texts.push(PastedText {
+                id,
+                text: normalized,
+            });
+        } else {
+            self.input.insert_str(self.cursor, &normalized);
+            self.cursor += normalized.len();
+        }
+        self.history.stop_browsing();
+        self.suggest.reset();
+        Action::None
+    }
+
+    fn placeholder_tokens(&self) -> Vec<(usize, usize, u64)> {
+        placeholder_tokens(&self.input, &self.pasted_texts)
+    }
+
+    /// Expand all valid paste placeholders in the current input.
+    pub(crate) fn expanded_input(&self) -> String {
+        let tokens = self.placeholder_tokens();
+        if tokens.is_empty() {
+            return self.input.clone();
+        }
+        let mut expanded = String::with_capacity(self.input.len());
+        let mut position = 0;
+        for (start, end, id) in tokens {
+            if start < position {
+                continue;
+            }
+            expanded.push_str(&self.input[position..start]);
+            if let Some(pasted) = self.pasted_texts.iter().find(|pasted| pasted.id == id) {
+                expanded.push_str(&pasted.text);
+            }
+            position = end;
+        }
+        expanded.push_str(&self.input[position..]);
+        expanded
+    }
+
+    fn remove_pasted(&mut self, id: u64) {
+        self.pasted_texts.retain(|pasted| pasted.id != id);
+    }
+
     fn insert(&mut self, ch: char) {
+        if let Some((_, end, _)) = self
+            .placeholder_tokens()
+            .into_iter()
+            .find(|(start, end, _)| *start < self.cursor && self.cursor < *end)
+        {
+            self.cursor = end;
+        }
         self.input.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
         self.history.stop_browsing();
@@ -2592,27 +2751,55 @@ impl App {
         if self.cursor == 0 {
             return;
         }
-        let previous = self.input[..self.cursor]
-            .char_indices()
-            .last()
-            .map_or(0, |(index, _)| index);
-        self.input.drain(previous..self.cursor);
-        self.cursor = previous;
+        if let Some((start, end, id)) = self
+            .placeholder_tokens()
+            .into_iter()
+            .find(|(start, end, _)| *start < self.cursor && self.cursor <= *end)
+        {
+            self.input.drain(start..end);
+            self.cursor = start;
+            self.remove_pasted(id);
+        } else {
+            let previous = self.input[..self.cursor]
+                .char_indices()
+                .last()
+                .map_or(0, |(index, _)| index);
+            self.input.drain(previous..self.cursor);
+            self.cursor = previous;
+        }
         self.history.stop_browsing();
         self.suggest.reset();
     }
 
     fn delete_at_cursor(&mut self) {
-        let Some(ch) = self.input[self.cursor..].chars().next() else {
-            return;
-        };
-        let next = self.cursor + ch.len_utf8();
-        self.input.drain(self.cursor..next);
+        if let Some((start, end, id)) = self
+            .placeholder_tokens()
+            .into_iter()
+            .find(|(start, end, _)| *start <= self.cursor && self.cursor < *end)
+        {
+            self.input.drain(start..end);
+            self.cursor = start;
+            self.remove_pasted(id);
+        } else {
+            let Some(ch) = self.input[self.cursor..].chars().next() else {
+                return;
+            };
+            let next = self.cursor + ch.len_utf8();
+            self.input.drain(self.cursor..next);
+        }
         self.history.stop_browsing();
         self.suggest.reset();
     }
 
     fn move_left(&mut self) {
+        if let Some((start, _, _)) = self
+            .placeholder_tokens()
+            .into_iter()
+            .find(|(start, end, _)| *start < self.cursor && self.cursor <= *end)
+        {
+            self.cursor = start;
+            return;
+        }
         self.cursor = self.input[..self.cursor]
             .char_indices()
             .last()
@@ -2620,8 +2807,26 @@ impl App {
     }
 
     fn move_right(&mut self) {
+        if let Some((_, end, _)) = self
+            .placeholder_tokens()
+            .into_iter()
+            .find(|(start, end, _)| *start <= self.cursor && self.cursor < *end)
+        {
+            self.cursor = end;
+            return;
+        }
         if let Some(ch) = self.input[self.cursor..].chars().next() {
             self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn snap_cursor_out_of_placeholder(&mut self) {
+        if let Some((start, _, _)) = self
+            .placeholder_tokens()
+            .into_iter()
+            .find(|(start, end, _)| *start < self.cursor && self.cursor < *end)
+        {
+            self.cursor = start;
         }
     }
 
@@ -2646,6 +2851,7 @@ impl App {
                 .nth(target)
                 .map_or(previous_line.len(), |(index, _)| index);
             self.cursor = previous_start + byte;
+            self.snap_cursor_out_of_placeholder();
             true
         } else {
             let line_end = self.input[cursor..]
@@ -2665,6 +2871,7 @@ impl App {
                 .nth(target)
                 .map_or(next_line.len(), |(index, _)| index);
             self.cursor = next_start + byte;
+            self.snap_cursor_out_of_placeholder();
             true
         }
     }
@@ -3068,7 +3275,7 @@ pub async fn run() -> Result<()> {
     }
 
     let mut terminal = ratatui::init();
-    execute!(std::io::stdout(), EnableMouseCapture)?;
+    execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
     let _ = execute!(
         std::io::stdout(),
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
@@ -3087,6 +3294,7 @@ pub async fn run() -> Result<()> {
     let _ = execute!(
         std::io::stdout(),
         PopKeyboardEnhancementFlags,
+        DisableBracketedPaste,
         DisableMouseCapture
     );
     ratatui::restore();
@@ -3106,14 +3314,16 @@ async fn open_external_editor(
     let _ = execute!(
         std::io::stdout(),
         PopKeyboardEnhancementFlags,
+        DisableBracketedPaste,
         DisableMouseCapture
     );
     ratatui::restore();
-    let edited = editor::edit_in_external_editor(&app.input);
+    let edited = editor::edit_in_external_editor(&app.expanded_input());
     *terminal = ratatui::init();
     execute!(
         std::io::stdout(),
         EnableMouseCapture,
+        EnableBracketedPaste,
         TerminalClear(ClearType::All),
         MoveTo(0, 0)
     )?;
@@ -3181,6 +3391,7 @@ async fn run_ui(
             Some(event) = keys.receiver.recv() => match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                 Event::Mouse(mouse) => app.handle_mouse(mouse),
+                Event::Paste(text) => app.handle_paste(&text),
                 _ => Action::None,
             },
             () = &mut tick, if busy => Action::None,
@@ -3954,6 +4165,106 @@ mod tests {
             app.handle_slash_command(&format!("export {missing} md {}", missing_target.display()));
         assert!(!missing_target.exists());
         Ok(())
+    }
+
+    #[test]
+    fn large_paste_renders_placeholder_and_submits_original_text() -> Result<()> {
+        let mut app = test_app();
+        let pasted =
+            "row one\nrow two\nrow three\nrow four\nrow five\nrow six\nrow seven\nrow eight";
+        assert!(matches!(app.handle_paste(pasted), Action::None));
+        assert_eq!(app.input, "[Pasted text #1 +8 lines]");
+        assert_eq!(app.cursor, app.input.len());
+        assert_eq!(app.expanded_input(), pasted);
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("[Pasted text #1 +8 lines]"));
+        assert!(!rendered.contains("row eight"));
+
+        let action = app.submit_input();
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(*op, Op::UserInput(ref text) if text == pasted)
+        ));
+        assert_eq!(app.input, "");
+        assert_eq!(app.expanded_input(), "");
+        assert!(matches!(
+            app.entries.first(),
+            Some(Entry {
+                kind: EntryKind::User(text)
+            }) if text == pasted
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn small_paste_stays_inline_and_multiple_large_pastes_expand_in_order() -> Result<()> {
+        let mut app = test_app();
+        assert!(matches!(
+            app.handle_paste("one\r\ntwo\r\nthree"),
+            Action::None
+        ));
+        assert_eq!(app.input, "one\ntwo\nthree");
+        assert_eq!(app.pasted_texts.len(), 0);
+        let long = "x".repeat(300);
+        assert!(matches!(app.handle_paste(&long), Action::None));
+        assert_eq!(app.input, "one\ntwo\nthree[Pasted text #1 +1 lines]");
+        assert_eq!(app.expanded_input(), format!("one\ntwo\nthree{long}"));
+
+        let mut app = test_app();
+        let first = "a1\na2\na3\na4\na5\na6\na7\na8";
+        let second = "b1\nb2\nb3\nb4\nb5";
+        app.handle_paste(first);
+        app.input.push(' ');
+        app.cursor += 1;
+        app.handle_paste(second);
+        assert_eq!(
+            app.input,
+            "[Pasted text #1 +8 lines] [Pasted text #2 +5 lines]"
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("[Pasted text #1 +8 lines]"));
+        assert!(rendered.contains("[Pasted text #2 +5 lines]"));
+        let action = app.submit_input();
+        let expected = format!("{first} {second}");
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(*op, Op::UserInput(ref text) if *text == expected)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn paste_placeholders_are_atomic_for_movement_delete_and_history() {
+        let mut app = test_app();
+        app.handle_paste("one\ntwo\nthree\nfour\nfive");
+        assert_eq!(app.input, "[Pasted text #1 +5 lines]");
+        let token_len = app.input.len();
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        assert_eq!(app.cursor, token_len);
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.input, "");
+        assert_eq!(app.pasted_texts.len(), 0);
+
+        let mut app = test_app();
+        app.handle_paste("one\ntwo\nthree\nfour\nfive");
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.input, "");
+        assert_eq!(app.pasted_texts.len(), 0);
+
+        let mut app = test_app();
+        let pasted = "line1\nline2\nline3\nline4\nline5";
+        app.handle_paste(pasted);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input, "");
+        assert_eq!(app.pasted_texts.len(), 0);
+        app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.input, pasted);
     }
 
     #[test]

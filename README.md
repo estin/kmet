@@ -409,6 +409,7 @@ access and environment, not in a sandbox.
 - `Shift+Enter` or `Alt+Enter`: insert a newline
 - `Ctrl+G`: edit the draft prompt in `$VISUAL` or `$EDITOR`
 - `Ctrl+O`: expand or collapse thinking summaries and tool output
+- Paste large text into the composer: 5 or more lines or 300 or more characters collapse to a token such as `[Pasted text #1 +8 lines]`, and submit expands the original text
 - `Ctrl+Q`: open the queued messages list while a turn runs
 - `Esc`: interrupt a running turn or clear the draft
 - `Ctrl+C`: interrupt a running turn, or exit when idle
