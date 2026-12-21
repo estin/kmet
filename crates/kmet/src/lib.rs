@@ -5228,15 +5228,40 @@ mod tests {
         let first: String = (3..12).map(|x| buffer[(x, 8)].symbol()).collect();
         let second: String = (3..12).map(|x| buffer[(x, 9)].symbol()).collect();
         assert!(first.starts_with("❯ one"));
-        assert!(second.starts_with("two"));
-        assert_eq!(buffer[(3, 9)].bg, Theme::dark().palette.prompt_background);
+        assert!(second.starts_with("  two"));
+        assert_eq!(buffer[(3, 9)].bg, Theme::dark().palette.background);
         assert_eq!(buffer[(5, 9)].bg, Theme::dark().palette.prompt_background);
-        assert_eq!(buffer[(6, 9)].symbol(), "▎");
-        assert_eq!(buffer[(6, 9)].fg, Theme::dark().palette.cursor);
-        assert_eq!(buffer[(6, 9)].bg, Theme::dark().palette.background);
-        assert_ne!(buffer[(7, 9)].bg, Theme::dark().palette.prompt_background);
+        assert_eq!(buffer[(7, 9)].bg, Theme::dark().palette.prompt_background);
+        assert_eq!(buffer[(8, 9)].symbol(), "▎");
+        assert_eq!(buffer[(8, 9)].fg, Theme::dark().palette.cursor);
+        assert_eq!(buffer[(8, 9)].bg, Theme::dark().palette.background);
+        assert_ne!(buffer[(9, 9)].bg, Theme::dark().palette.prompt_background);
         assert_eq!(buffer[(3, 8)].bg, Theme::dark().palette.prompt_background);
         assert_eq!(buffer[(5, 8)].bg, Theme::dark().palette.prompt_background);
+        Ok(())
+    }
+
+    #[test]
+    fn wrapped_input_aligns_continuation_rows_with_first_row_text() -> Result<()> {
+        let backend = TestBackend::new(30, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.input = "alpha beta gamma delta epsilon".into();
+        app.cursor = 0;
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let first: String = (3..27).map(|x| buffer[(x, 8)].symbol()).collect();
+        let second: String = (3..27).map(|x| buffer[(x, 9)].symbol()).collect();
+        assert!(first.starts_with("❯ alpha "));
+        assert!(
+            second.starts_with("  ") && !second[2..].trim().is_empty(),
+            "wrapped continuation should align with first row text, got `{second}`"
+        );
+        assert_eq!(buffer[(3, 9)].symbol(), " ");
+        assert_eq!(buffer[(4, 9)].symbol(), " ");
+        assert_eq!(buffer[(3, 9)].bg, Theme::dark().palette.background);
+        assert_eq!(buffer[(5, 9)].bg, Theme::dark().palette.prompt_background);
         Ok(())
     }
 

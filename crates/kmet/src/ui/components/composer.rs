@@ -6,6 +6,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Borders, Padding, Paragraph, Wrap},
 };
+use unicode_width::UnicodeWidthStr;
 
 use crate::App;
 use crate::ui::layout::HORIZONTAL_INSET;
@@ -14,12 +15,20 @@ use crate::ui::to_u16;
 
 const END_CURSOR: &str = "▎";
 
-fn preview_text(input: &str, prompt: &str) -> Text<'static> {
-    let mut lines: Vec<String> = input.split('\n').map(str::to_string).collect();
-    if let Some(first) = lines.first_mut() {
-        first.insert_str(0, prompt);
-    }
-    Text::from(lines.into_iter().map(Line::from).collect::<Vec<_>>())
+fn prompt_text(app: &App) -> String {
+    format!("{} ", app.symbols.prompt)
+}
+
+fn text_area_width(width: u16, prompt: &str) -> u16 {
+    width.saturating_sub(to_u16(prompt.width()))
+}
+
+fn preview_text(input: &str) -> Text<'static> {
+    let lines: Vec<Line<'static>> = input
+        .split('\n')
+        .map(|line| Line::from(line.to_string()))
+        .collect();
+    Text::from(lines)
 }
 
 fn wrapped_line_count(text: Text<'static>, width: u16) -> usize {
@@ -36,21 +45,22 @@ pub(crate) fn visual_line_count(app: &App, width: u16) -> u16 {
     if app.input.is_empty() {
         return 1;
     }
-    let prompt = format!("{} ", app.symbols.prompt);
-    let mut text = preview_text(&app.input, &prompt);
+    let prompt = prompt_text(app);
+    let text_width = text_area_width(width, &prompt);
+    let mut text = preview_text(&app.input);
     if app.cursor == app.input.len()
         && let Some(hint) = app.inline_slash_hint()
         && let Some(line) = text.lines.last_mut()
     {
         line.spans.push(Span::raw(format!("{END_CURSOR}{hint}")));
     }
-    crate::ui::to_u16(wrapped_line_count(text, width))
+    to_u16(wrapped_line_count(text, text_width))
 }
 
-fn cursor_visual_row(app: &App, prompt: &str, width: u16) -> usize {
+fn cursor_visual_row(app: &App, text_width: u16) -> usize {
     let before = &app.input[..app.cursor];
-    let text = preview_text(before, prompt);
-    wrapped_line_count(text, width).saturating_sub(1)
+    let text = preview_text(before);
+    wrapped_line_count(text, text_width).saturating_sub(1)
 }
 
 pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
@@ -65,25 +75,49 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
         return;
     }
 
+    let prompt = prompt_text(app);
+    let prefix_width = to_u16(prompt.width()).min(inner.width);
+    let prefix_area = Rect::new(inner.x, inner.y, prefix_width, inner.height);
+    let text_area = Rect::new(
+        inner.x.saturating_add(prefix_width),
+        inner.y,
+        inner.width.saturating_sub(prefix_width),
+        inner.height,
+    );
+
     let before_cursor = &app.input[..app.cursor];
     let cursor_row = to_u16(before_cursor.chars().filter(|&ch| ch == '\n').count());
-    let prompt = format!("{} ", app.symbols.prompt);
-    let cursor_visual = cursor_visual_row(app, &prompt, inner.width);
+    let cursor_visual = cursor_visual_row(app, text_area.width);
     let scroll = to_u16(cursor_visual.saturating_sub(usize::from(inner.height).saturating_sub(1)));
     let show_cursor = app.widget.is_none();
+
+    let prefix_style = if app.input.is_empty() {
+        styles.prompt_prefix()
+    } else if cursor_row == 0 {
+        styles.prompt_active_prefix()
+    } else {
+        styles.user_prefix()
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(prompt, prefix_style))).scroll((scroll, 0)),
+        prefix_area,
+    );
+    if text_area.width == 0 {
+        return;
+    }
+
     let text = if app.input.is_empty() {
         let placeholder = "Send a message...";
         if show_cursor {
             Text::from(Line::from(vec![
-                Span::styled(prompt, styles.prompt_prefix()),
                 Span::styled(END_CURSOR, styles.prompt_bar_cursor()),
                 Span::styled(placeholder.to_string(), styles.prompt_placeholder()),
             ]))
         } else {
-            Text::from(Line::from(vec![
-                Span::styled(prompt, styles.prompt_prefix()),
-                Span::styled(placeholder.to_string(), styles.prompt_placeholder()),
-            ]))
+            Text::from(Line::from(Span::styled(
+                placeholder.to_string(),
+                styles.prompt_placeholder(),
+            )))
         }
     } else {
         let active_row = usize::from(cursor_row);
@@ -94,16 +128,6 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
         for (index, line) in app.input.split('\n').enumerate() {
             let active = index == active_row;
             let mut spans = Vec::new();
-            if index == 0 {
-                spans.push(Span::styled(
-                    prompt.clone(),
-                    if active {
-                        styles.prompt_active_prefix()
-                    } else {
-                        styles.user_prefix()
-                    },
-                ));
-            }
             if active && show_cursor {
                 let before = &line[..cursor_byte];
                 let after_cursor = &line[cursor_byte..];
@@ -139,6 +163,6 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
         Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0)),
-        inner,
+        text_area,
     );
 }
