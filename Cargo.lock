@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "kmet"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "ante-exec",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "kmet-mcp"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "ante-llm",
  "anyhow",

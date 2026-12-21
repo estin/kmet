@@ -2,6 +2,22 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.2.0 (2026-12-21)
+
+### Features
+
+- Add opt-in MCP stdio tools
+- Add MCP server browser and concise prefix notice
+- Add large paste placeholder mode
+- **kmet:** Configure exit keybindings with double Ctrl+C default
+- **kmet:** Add configurable key chains and exit chord
+- **kmet:** Add popup content copy binding
+
+### Bug Fixes
+
+- Finish persistent transcript bindings
+- **kmet:** Allow /info while a turn is running
+
 ## v0.1.3 (2026-12-21)
 
 ### Features
