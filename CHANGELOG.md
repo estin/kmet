@@ -2,6 +2,18 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.3.0 (2026-12-21)
+
+### Features
+
+- **kmet:** Allow /rename while busy and add /name alias
+- **kmet:** Add session logging and /logs viewer
+- **kmet:** Move keystroke hint popup to bottom-right in secondary color
+
+### Bug Fixes
+
+- **kmet:** Align composer input rows with first-row text padding
+
 ## v0.2.0 (2026-12-21)
 
 ### Features
