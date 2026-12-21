@@ -23,13 +23,14 @@ use ante_llm::{
     openai_compatible::OpenAiCompatible,
     streaming,
     types::{
-        ChatRequest, ChatResponse, Content, ContentPart, Message, StreamEvent, ToolResult, ToolUse,
-        Usage,
+        ChatRequest, ChatResponse, Content, ContentPart, Message, StreamEvent, ToolDefinition,
+        ToolResult, ToolUse, Usage,
     },
 };
 use ante_protocol_shape::{
-    ContextWindow, EventMsg, Evt, Id, Op, OpMsg, SessionInfo, SessionRequest, SessionUpdate,
-    ToolEnd, ToolEndStatus, TurnEndStatus, event_msg,
+    ContextWindow, EventMsg, Evt, ExtensionRefreshed, Id, McpServerInfo, McpToolInfo, McpToolParam,
+    Op, OpMsg, SessionInfo, SessionRequest, SessionUpdate, ToolEnd, ToolEndStatus, TurnEndStatus,
+    event_msg,
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
@@ -39,14 +40,26 @@ use tokio::sync::mpsc;
 
 use crate::{
     client::{Client, OpSender},
-    context::{PrefixInputs, StablePrefix, assemble_request, split_editable_and_recent},
+    context::{
+        BASH_TOOL_NAME, PrefixInputs, StablePrefix, assemble_request, split_editable_and_recent,
+    },
     models_dev::SharedCatalog,
-    session_store::{ReplaceReason, SessionMeta, SessionStore, validate_messages},
+    session_store::{
+        ReplaceReason, SessionMeta, SessionStore, create_dir_private, validate_messages,
+    },
     settings::{ContextSettings, RetrySettings, Settings},
     skills::SkillCatalog,
 };
 
 type Events = mpsc::UnboundedSender<EventMsg>;
+
+#[derive(Clone)]
+struct McpAgentSettings {
+    enabled: bool,
+    config_path: Option<PathBuf>,
+    options: kmet_mcp::McpOptions,
+    state: Arc<tokio::sync::Mutex<Option<kmet_mcp::McpManager>>>,
+}
 
 #[derive(Clone)]
 struct AgentSettings {
@@ -59,6 +72,7 @@ struct AgentSettings {
     bash_output_bytes: usize,
     skills: Arc<SkillCatalog>,
     retry: RetrySettings,
+    mcp: McpAgentSettings,
 }
 
 fn emit(events: &Events, id: Id, event: Evt) {
@@ -139,6 +153,7 @@ pub fn start(
         .as_deref()
         .unwrap_or(&settings.system_prompt)
         .to_string();
+    let mcp_timeout = Duration::from_secs(settings.mcp.timeout_secs.max(1));
     let agent = AgentSettings {
         base_url: settings.compatible_base_url(),
         default_context_limit,
@@ -149,6 +164,17 @@ pub fn start(
         bash_output_bytes: settings.bash_output_bytes,
         skills,
         retry: settings.retry.clone(),
+        mcp: McpAgentSettings {
+            enabled: settings.mcp.enabled,
+            config_path: settings.mcp.config_path.clone(),
+            options: kmet_mcp::McpOptions {
+                call_timeout: mcp_timeout,
+                startup_timeout: mcp_timeout,
+                shutdown_timeout: Duration::from_secs(1),
+                max_output_bytes: settings.mcp.max_output_bytes,
+            },
+            state: Arc::new(tokio::sync::Mutex::new(None)),
+        },
     };
     let (sender, ops) = mpsc::channel::<OpMsg>(16);
     let (events, receiver) = mpsc::unbounded_channel();
@@ -171,7 +197,7 @@ async fn serve_session(
     backend: Arc<dyn ChatClient>,
     mut info: SessionInfo,
     default_context_limit: Option<u32>,
-    transcript: Transcript,
+    mut transcript: Transcript,
     agent: AgentSettings,
     model_catalog: SharedCatalog,
     events: Events,
@@ -184,7 +210,16 @@ async fn serve_session(
     let mut session_prefix: Option<StablePrefix> = None;
     let mut is_new_session = true;
     let mut meter = Meter::default();
-    'session: while let Some(msg) = ops.recv().await {
+    let mut deferred_ops: VecDeque<OpMsg> = VecDeque::new();
+    'session: loop {
+        let msg = if let Some(msg) = deferred_ops.pop_front() {
+            msg
+        } else {
+            match ops.recv().await {
+                Some(msg) => msg,
+                None => break 'session,
+            }
+        };
         if let Op::Steer(text) = &msg.op
             && crate::decode_cancel_steer(text).is_some()
         {
@@ -194,7 +229,7 @@ async fn serve_session(
         let is_steer = matches!(&msg.op, Op::Steer(_));
         match msg.op {
             Op::StartSession(_) => {
-                start_session(&mut info, &transcript, &events, id);
+                start_session(&mut info, &mut transcript, store.as_deref(), &events, id);
                 meter = Meter::default();
                 session_persisted = false;
                 session_prefix = None;
@@ -217,7 +252,7 @@ async fn serve_session(
                 if resume_session(
                     session_id,
                     &mut info,
-                    &transcript,
+                    &mut transcript,
                     store.as_deref(),
                     &events,
                     id,
@@ -246,6 +281,7 @@ async fn serve_session(
                     &mut meter,
                     store.as_deref(),
                     &mut session_persisted,
+                    &mut deferred_ops,
                 )
                 .await
                 {
@@ -261,7 +297,14 @@ async fn serve_session(
             ),
         }
     }
+    shutdown_mcp(&agent).await;
     let _ = events.send(event_msg(Evt::Goodbye, None));
+}
+
+enum PrefixWait<'a> {
+    Ready(Option<&'a StablePrefix>),
+    Shutdown,
+    Interrupt,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -279,18 +322,48 @@ async fn handle_queued_user_inputs(
     meter: &mut Meter,
     store: Option<&SessionStore>,
     session_persisted: &mut bool,
+    deferred: &mut VecDeque<OpMsg>,
 ) -> bool {
     while let Some((turn_id, text, echo)) = queued.pop_front() {
-        let Some(prefix) = ensure_session_prefix(
-            session_prefix,
-            is_new_session,
-            info,
-            transcript,
-            agent,
-            events,
-            turn_id,
-        ) else {
-            continue;
+        let wait = {
+            let ensure = ensure_session_prefix(
+                session_prefix,
+                is_new_session,
+                info,
+                transcript,
+                agent,
+                events,
+                turn_id,
+            );
+            tokio::pin!(ensure);
+            loop {
+                tokio::select! {
+                    result = &mut ensure => break PrefixWait::Ready(result),
+                    msg = ops.recv() => match msg {
+                        Some(OpMsg { op: Op::Shutdown, .. }) | None => break PrefixWait::Shutdown,
+                        Some(OpMsg { op: Op::Interrupt, .. }) => break PrefixWait::Interrupt,
+                        Some(other) => deferred.push_back(other),
+                    }
+                }
+            }
+        };
+        let prefix = match wait {
+            PrefixWait::Ready(Some(prefix)) => prefix,
+            PrefixWait::Ready(None) => continue,
+            PrefixWait::Shutdown => return false,
+            PrefixWait::Interrupt => {
+                emit(events, turn_id, Evt::TurnStart { turn_id });
+                emit(
+                    events,
+                    turn_id,
+                    Evt::TurnEnd {
+                        turn_id,
+                        status: TurnEndStatus::Interrupted { reason: None },
+                        steps: 0,
+                    },
+                );
+                continue;
+            }
         };
         if echo {
             emit(events, turn_id, Evt::UserInput(text.clone()));
@@ -318,7 +391,9 @@ async fn handle_queued_user_inputs(
             events,
             store: session_persisted.then_some(store).flatten(),
         };
-        let Some(leftover) = handle_user_turn(&context, meter, text, turn_id, ops).await else {
+        let Some(leftover) =
+            handle_user_turn_with_deferred(&context, meter, text, turn_id, ops, deferred).await
+        else {
             return false;
         };
         queued.extend(leftover.into_iter().map(|(id, text)| (id, text, true)));
@@ -326,6 +401,55 @@ async fn handle_queued_user_inputs(
     true
 }
 
+enum TurnInput {
+    Continue,
+    Interrupt,
+    Shutdown,
+}
+
+fn handle_turn_input(
+    msg: Option<OpMsg>,
+    context: &TurnContext<'_>,
+    pending: &Arc<Mutex<VecDeque<(Id, String)>>>,
+    id: Id,
+) -> TurnInput {
+    match msg {
+        Some(OpMsg {
+            op: Op::Interrupt, ..
+        }) => TurnInput::Interrupt,
+        Some(OpMsg {
+            id: input_id,
+            op: Op::Steer(text),
+        }) => {
+            if let Some(ids) = crate::decode_cancel_steer(&text) {
+                pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .retain(|(pending_id, _)| !ids.contains(pending_id));
+            } else {
+                pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push_back((input_id, text));
+            }
+            TurnInput::Continue
+        }
+        Some(OpMsg {
+            op: Op::Shutdown, ..
+        })
+        | None => TurnInput::Shutdown,
+        Some(_) => {
+            emit(
+                context.events,
+                id,
+                Evt::Info("Wait for the running turn.".into()),
+            );
+            TurnInput::Continue
+        }
+    }
+}
+
+#[cfg(test)]
 async fn handle_user_turn(
     context: &TurnContext<'_>,
     meter: &mut Meter,
@@ -333,11 +457,39 @@ async fn handle_user_turn(
     id: Id,
     ops: &mut mpsc::Receiver<OpMsg>,
 ) -> Option<VecDeque<(Id, String)>> {
+    let mut deferred = VecDeque::new();
+    handle_user_turn_with_deferred(context, meter, text, id, ops, &mut deferred).await
+}
+
+async fn handle_user_turn_with_deferred(
+    context: &TurnContext<'_>,
+    meter: &mut Meter,
+    text: String,
+    id: Id,
+    ops: &mut mpsc::Receiver<OpMsg>,
+    deferred: &mut VecDeque<OpMsg>,
+) -> Option<VecDeque<(Id, String)>> {
     emit(context.events, id, Evt::TurnStart { turn_id: id });
     let pending = Arc::new(Mutex::new(VecDeque::new()));
     let turn = run_turn(context, meter, text, id, &pending);
     tokio::pin!(turn);
-    let (status, steps) = loop {
+    let (status, steps) = 'turn: loop {
+        while let Some(msg) = deferred.pop_front() {
+            match handle_turn_input(Some(msg), context, &pending, id) {
+                TurnInput::Continue => {}
+                TurnInput::Interrupt => {
+                    if let Err(error) = context.transcript.restore() {
+                        emit(
+                            context.events,
+                            id,
+                            Evt::Error(format!("Failed to restore transcript: {error}").into()),
+                        );
+                    }
+                    break 'turn (TurnEndStatus::Interrupted { reason: None }, 0);
+                }
+                TurnInput::Shutdown => return None,
+            }
+        }
         tokio::select! {
             result = &mut turn => break match result {
                 Ok(steps) => (TurnEndStatus::Completed, steps),
@@ -358,11 +510,9 @@ async fn handle_user_turn(
                     (TurnEndStatus::Error(message.into()), 0)
                 }
             },
-            msg = ops.recv() => match msg {
-                Some(OpMsg {
-                    op: Op::Interrupt,
-                    ..
-                }) => {
+            msg = ops.recv() => match handle_turn_input(msg, context, &pending, id) {
+                TurnInput::Continue => {}
+                TurnInput::Interrupt => {
                     if let Err(error) = context.transcript.restore() {
                         emit(
                             context.events,
@@ -370,34 +520,9 @@ async fn handle_user_turn(
                             Evt::Error(format!("Failed to restore transcript: {error}").into()),
                         );
                     }
-                    break (TurnEndStatus::Interrupted { reason: None }, 0);
+                    break 'turn (TurnEndStatus::Interrupted { reason: None }, 0);
                 }
-                Some(OpMsg {
-                    id: input_id,
-                    op: Op::Steer(text),
-                }) => {
-                    if let Some(ids) = crate::decode_cancel_steer(&text) {
-                        pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .retain(|(pending_id, _)| !ids.contains(pending_id));
-                    } else {
-                        pending
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push_back((input_id, text));
-                    }
-                }
-                Some(OpMsg {
-                    op: Op::Shutdown,
-                    ..
-                })
-                | None => return None,
-                Some(_) => emit(
-                    context.events,
-                    id,
-                    Evt::Info("Wait for the running turn.".into()),
-                ),
+                TurnInput::Shutdown => return None,
             }
         }
     };
@@ -499,13 +624,27 @@ async fn update_session(
     }
 }
 
-fn start_session(info: &mut SessionInfo, transcript: &Transcript, events: &Events, id: Id) {
+fn start_session(
+    info: &mut SessionInfo,
+    transcript: &mut Transcript,
+    store: Option<&SessionStore>,
+    events: &Events,
+    id: Id,
+) {
+    info.session_id = Id::ses();
+    info.title = None;
+    if let Some(store) = store
+        && let Err(error) = store
+            .transcript_dir(&info.session_id)
+            .and_then(|dir| transcript.bind(dir))
+    {
+        emit(events, id, Evt::Error(error.to_string().into()));
+        return;
+    }
     if let Err(error) = transcript.save(&[]) {
         emit(events, id, Evt::Error(error.to_string().into()));
         return;
     }
-    info.session_id = Id::ses();
-    info.title = None;
     emit(events, id, Evt::SessionStart(Box::new(info.clone())));
     emit(
         events,
@@ -514,7 +653,7 @@ fn start_session(info: &mut SessionInfo, transcript: &Transcript, events: &Event
     );
 }
 
-fn ensure_session_prefix<'a>(
+async fn ensure_session_prefix<'a>(
     session_prefix: &'a mut Option<StablePrefix>,
     is_new_session: &mut bool,
     info: &SessionInfo,
@@ -526,13 +665,20 @@ fn ensure_session_prefix<'a>(
     if let Some(prefix) = session_prefix {
         return Some(prefix);
     }
-    let built = match StablePrefix::build(&PrefixInputs {
+    let mcp_tools = ensure_mcp_tools(agent, info, events, id).await;
+    let inputs = PrefixInputs {
         cwd: &info.cwd,
         transcript_path: &transcript.path(),
         fallback_system_prompt: &agent.fallback_system_prompt,
         context: &agent.context,
         skills: agent.skills.as_ref(),
-    }) {
+    };
+    let prefix_result = if mcp_tools.is_empty() {
+        StablePrefix::build(&inputs)
+    } else {
+        StablePrefix::build_with_extra_tools(&inputs, &mcp_tools)
+    };
+    let built = match prefix_result {
         Ok(built) => built,
         Err(error) => {
             emit(events, id, Evt::TurnStart { turn_id: id });
@@ -555,10 +701,133 @@ fn ensure_session_prefix<'a>(
     Some(session_prefix.insert(built))
 }
 
+async fn ensure_mcp_tools(
+    agent: &AgentSettings,
+    info: &SessionInfo,
+    events: &Events,
+    id: Id,
+) -> Vec<ToolDefinition> {
+    if !agent.mcp.enabled {
+        return Vec::new();
+    }
+    let mut guard = agent.mcp.state.lock().await;
+    if guard.is_none() {
+        let explicit_path = agent
+            .mcp
+            .config_path
+            .as_ref()
+            .map(|path| crate::context::resolve_path(&info.cwd, path));
+        let manager = if let Some(path) = explicit_path {
+            kmet_mcp::McpManager::connect_explicit_path(&path, agent.mcp.options.clone()).await
+        } else if let Some(path) = kmet_mcp::default_config_path() {
+            kmet_mcp::McpManager::connect_path(&path, agent.mcp.options.clone()).await
+        } else {
+            kmet_mcp::McpManager::connect_config(
+                &kmet_mcp::McpConfig::default(),
+                agent.mcp.options.clone(),
+            )
+            .await
+        };
+        for notice in manager.notices() {
+            emit(events, id, Evt::Info(notice.clone().into()));
+        }
+        *guard = Some(manager);
+    }
+    guard.as_ref().map_or_else(Vec::new, |manager| {
+        emit_extension_refreshed(info, manager, events, id);
+        manager
+            .tools()
+            .iter()
+            .map(|tool| ToolDefinition {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                input_schema: tool.input_schema.clone(),
+            })
+            .collect()
+    })
+}
+
+fn emit_extension_refreshed(
+    info: &SessionInfo,
+    manager: &kmet_mcp::McpManager,
+    events: &Events,
+    id: Id,
+) {
+    let mcp_servers = manager
+        .reports()
+        .iter()
+        .map(|report| McpServerInfo {
+            name: report.name.clone(),
+            command: report.command.clone(),
+            args: report.args.clone(),
+            url: None,
+            tools: report
+                .tools
+                .iter()
+                .map(|tool| McpToolInfo {
+                    name: tool.original_name.clone(),
+                    qualified_name: tool.name.clone(),
+                    description: tool.description.clone().unwrap_or_default(),
+                    parameters: mcp_tool_parameters(&tool.input_schema),
+                })
+                .collect(),
+        })
+        .collect();
+    emit(
+        events,
+        id,
+        Evt::ExtensionRefreshed(Box::new(ExtensionRefreshed {
+            session_id: info.session_id,
+            skills: info.skills.clone(),
+            subagents: info.subagents.clone(),
+            mcp_servers,
+        })),
+    );
+}
+
+fn mcp_tool_parameters(schema: &serde_json::Value) -> Vec<McpToolParam> {
+    let required: std::collections::HashSet<&str> = schema
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(std::collections::HashSet::new, |items| {
+            items.iter().filter_map(serde_json::Value::as_str).collect()
+        });
+    let Some(properties) = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    properties
+        .iter()
+        .map(|(name, property)| McpToolParam {
+            name: name.clone(),
+            param_type: property
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("any")
+                .to_string(),
+            required: required.contains(name.as_str()),
+            description: property
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        })
+        .collect()
+}
+
+async fn shutdown_mcp(agent: &AgentSettings) {
+    let mut guard = agent.mcp.state.lock().await;
+    if let Some(manager) = guard.take() {
+        manager.shutdown().await;
+    }
+}
+
 fn resume_session(
     session_id: Id,
     info: &mut SessionInfo,
-    transcript: &Transcript,
+    transcript: &mut Transcript,
     store: Option<&SessionStore>,
     events: &Events,
     id: Id,
@@ -571,7 +840,11 @@ fn resume_session(
         Ok(loaded) => {
             info.session_id = loaded.meta.id;
             info.title.clone_from(&loaded.title);
-            match transcript.save(&loaded.messages) {
+            let saved = store
+                .transcript_dir(&info.session_id)
+                .and_then(|dir| transcript.bind(dir))
+                .and_then(|()| transcript.save(&loaded.messages));
+            match saved {
                 Ok(()) => {
                     emit(events, id, Evt::SessionStart(Box::new(info.clone())));
                     emit(
@@ -606,7 +879,8 @@ fn resume_session(
 }
 
 struct Transcript {
-    dir: TempDir,
+    dir: PathBuf,
+    _temp: Option<TempDir>,
     limit: u64,
     recent_messages: usize,
 }
@@ -620,31 +894,40 @@ impl Transcript {
             use std::os::unix::fs::PermissionsExt;
             dir.permissions(fs::Permissions::from_mode(0o700));
         }
+        let temp = dir.tempdir()?;
         Ok(Self {
-            dir: dir.tempdir()?,
+            dir: temp.path().to_path_buf(),
+            _temp: Some(temp),
             limit,
             recent_messages,
         })
     }
 
+    fn bind(&mut self, dir: PathBuf) -> Result<()> {
+        create_dir_private(&dir)?;
+        self.dir = dir;
+        self._temp = None;
+        Ok(())
+    }
+
     fn path(&self) -> PathBuf {
-        self.dir.path().join("transcript.json")
+        self.dir.join("transcript.json")
     }
 
     fn backup_path(&self) -> PathBuf {
-        self.dir.path().join("transcript.backup.json")
+        self.dir.join("transcript.backup.json")
     }
 
     fn recent_path(&self) -> PathBuf {
-        self.dir.path().join("recent.json")
+        self.dir.join("recent.json")
     }
 
     fn recent_backup_path(&self) -> PathBuf {
-        self.dir.path().join("recent.backup.json")
+        self.dir.join("recent.backup.json")
     }
 
     fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<()> {
-        let mut file = NamedTempFile::new_in(self.dir.path())?;
+        let mut file = NamedTempFile::new_in(&self.dir)?;
         file.write_all(bytes)?;
         file.flush()?;
         file.persist(path)?;
@@ -1012,7 +1295,11 @@ async fn run_tool_calls(
     let mut ran_tool = false;
     for call in reply.content.tool_uses() {
         ran_tool = true;
-        let outcome = bash(call, transcript, cwd, id, events, settings).await;
+        let outcome = if call.name == BASH_TOOL_NAME {
+            bash(call, transcript, cwd, id, events, settings).await
+        } else {
+            mcp_tool(call, settings, id, events).await
+        };
         let (output, is_error) = match outcome {
             Ok(text) => (text, false),
             Err(error) => (error.to_string(), true),
@@ -1478,6 +1765,31 @@ fn format_bash_output(output: &ante_exec::RunOutput) -> String {
     }
 }
 
+async fn mcp_tool(
+    call: &ToolUse,
+    settings: &AgentSettings,
+    id: Id,
+    events: &Events,
+) -> Result<String> {
+    emit(events, id, Evt::ToolStart(call.clone()));
+    ensure!(
+        call.malformed_args.is_none(),
+        "Invalid {} call: malformed arguments",
+        call.name
+    );
+    if !settings.mcp.enabled {
+        bail!("Unknown tool '{}'. Available tools: Bash", call.name);
+    }
+    let guard = settings.mcp.state.lock().await;
+    let Some(manager) = guard.as_ref() else {
+        bail!(
+            "Unknown tool '{}'. Available tools: Bash (MCP tools are not loaded)",
+            call.name
+        );
+    };
+    manager.call_tool(&call.name, call.args.clone()).await
+}
+
 async fn bash(
     call: &ToolUse,
     transcript: &Transcript,
@@ -1560,6 +1872,12 @@ mod tests {
             bash_output_bytes: 32 * 1024,
             skills: Arc::new(SkillCatalog::default()),
             retry: RetrySettings::default(),
+            mcp: McpAgentSettings {
+                enabled: false,
+                config_path: None,
+                options: kmet_mcp::McpOptions::default(),
+                state: Arc::new(tokio::sync::Mutex::new(None)),
+            },
         };
         let prefix = StablePrefix::build(&PrefixInputs {
             cwd: Path::new("."),
@@ -1569,6 +1887,674 @@ mod tests {
             skills: settings.skills.as_ref(),
         })?;
         Ok((settings, prefix))
+    }
+
+    const MCP_FAKE_SERVER: &str = r#"
+import json
+import os
+import sys
+import time
+
+pid_file = os.environ.get("FAKE_PID_FILE")
+if pid_file:
+    with open(pid_file, "w", encoding="utf-8") as handle:
+        handle.write(str(os.getpid()))
+if os.environ.get("FAKE_MODE") == "hang_init":
+    time.sleep(30)
+    raise SystemExit(0)
+tool_names = [name for name in os.environ.get("FAKE_TOOLS", "echo,error").split(",") if name]
+tools = [
+    {
+        "name": name,
+        "description": "Fake " + name,
+        "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "description": "Text to echo"}},
+            "required": ["text"],
+        },
+    }
+    for name in tool_names
+]
+
+def send(value):
+    sys.stdout.write(json.dumps(value) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        continue
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        protocol = msg.get("params", {}).get("protocolVersion", "2025-06-18")
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {"protocolVersion": protocol, "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools}})
+    elif method == "tools/call":
+        params = msg.get("params", {})
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        if name == "error":
+            send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": "boom"}], "isError": True}})
+            continue
+        text = "echo:" + str(arguments.get("text", ""))
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": text}], "isError": False}})
+    elif msg_id is not None:
+        send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+"#;
+
+    fn write_fake_mcp_script(dir: &Path) -> Result<PathBuf> {
+        let path = dir.join("fake_mcp.py");
+        fs::write(&path, MCP_FAKE_SERVER)?;
+        Ok(path)
+    }
+
+    fn write_mcp_config(dir: &Path, servers: &serde_json::Value) -> Result<PathBuf> {
+        let path = dir.join("mcp.json");
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({"mcpServers": servers}))?,
+        )?;
+        Ok(path)
+    }
+
+    fn enable_mcp(agent: &mut AgentSettings, config_path: PathBuf) {
+        agent.mcp.enabled = true;
+        agent.mcp.config_path = Some(config_path);
+        agent.mcp.options = kmet_mcp::McpOptions {
+            call_timeout: Duration::from_secs(2),
+            startup_timeout: Duration::from_secs(2),
+            shutdown_timeout: Duration::from_millis(500),
+            max_output_bytes: 64 * 1024,
+        };
+    }
+
+    fn process_alive(pid: &str) -> bool {
+        Path::new("/proc").join(pid).exists()
+    }
+
+    async fn wait_for_process_exit(pid: &str) -> bool {
+        for _ in 0..100 {
+            if !process_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        !process_alive(pid)
+    }
+
+    struct McpToolModel {
+        requests: Mutex<Vec<ChatRequest>>,
+        calls: Vec<(String, String, serde_json::Value)>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatClient for McpToolModel {
+        async fn stream_chat(&self, request: ChatRequest) -> Result<ChatResponseStream, LlmError> {
+            let index = {
+                let mut requests = self
+                    .requests
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                requests.push(request);
+                requests.len()
+            };
+            if index == 1 {
+                let mut events = Vec::new();
+                for (id, name, args) in &self.calls {
+                    events.push(Ok(StreamEvent::ToolUse(ToolUse::new(
+                        id.clone(),
+                        name.clone(),
+                        args.clone(),
+                    ))));
+                }
+                events.push(Ok(StreamEvent::MessageStop {
+                    usage: Usage::new(100, 20),
+                    stop_reason: None,
+                }));
+                return Ok(Box::pin(futures_util::stream::iter(events)));
+            }
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(StreamEvent::TextDelta("done".into())),
+                Ok(StreamEvent::MessageStop {
+                    usage: Usage::new(100, 10),
+                    stop_reason: None,
+                }),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_disabled_by_default_does_not_read_config_or_spawn_servers() -> Result<()> {
+        let temp = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let script = write_fake_mcp_script(temp.path())?;
+        let pid_file = temp.path().join("disabled.pid");
+        let config = write_mcp_config(
+            temp.path(),
+            &json!({
+                "fake": {
+                    "command": "python3",
+                    "args": [script.display().to_string()],
+                    "env": {"FAKE_PID_FILE": pid_file.display().to_string()}
+                }
+            }),
+        )?;
+        let info = SessionInfo {
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (mut agent, _) = test_agent_settings(&transcript, 0)?;
+        agent.mcp.config_path = Some(config);
+        assert!(!agent.mcp.enabled);
+        let mut session_prefix = None;
+        let mut is_new = true;
+        let prefix = ensure_session_prefix(
+            &mut session_prefix,
+            &mut is_new,
+            &info,
+            &transcript,
+            &agent,
+            &events,
+            Id::op(),
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("prefix should build"))?;
+        let names: Vec<&str> = prefix.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, vec!["Bash"]);
+        assert!(!pid_file.exists());
+        assert!(agent.mcp.state.lock().await.is_none());
+
+        agent.mcp.config_path = Some(temp.path().join("does-not-exist.json"));
+        let mut missing_prefix = None;
+        let mut missing_new = true;
+        assert!(
+            ensure_session_prefix(
+                &mut missing_prefix,
+                &mut missing_new,
+                &info,
+                &transcript,
+                &agent,
+                &events,
+                Id::op(),
+            )
+            .await
+            .is_some()
+        );
+        assert!(!pid_file.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn mcp_tools_are_in_first_request_and_dispatch_preserves_tool_ids() -> Result<()> {
+        let temp = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let script = write_fake_mcp_script(temp.path())?;
+        let pid_file = temp.path().join("enabled.pid");
+        let config = write_mcp_config(
+            temp.path(),
+            &json!({
+                "fake": {
+                    "command": "python3",
+                    "args": [script.display().to_string()],
+                    "env": {
+                        "FAKE_TOOLS": "echo,error",
+                        "FAKE_PID_FILE": pid_file.display().to_string()
+                    }
+                }
+            }),
+        )?;
+        let info = SessionInfo {
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (mut agent, _) = test_agent_settings(&transcript, 0)?;
+        enable_mcp(&mut agent, config);
+        let mut session_prefix = None;
+        let mut is_new = true;
+        let prefix = ensure_session_prefix(
+            &mut session_prefix,
+            &mut is_new,
+            &info,
+            &transcript,
+            &agent,
+            &events,
+            Id::op(),
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("prefix should build"))?;
+        let names: Vec<&str> = prefix.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, vec!["Bash", "mcp__fake__echo", "mcp__fake__error"]);
+        assert_eq!(
+            prefix.tools[1].input_schema["properties"]["text"]["description"],
+            "Text to echo"
+        );
+        let mut extension_event = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let Evt::ExtensionRefreshed(refreshed) = msg.event {
+                extension_event = Some(*refreshed);
+            }
+        }
+        let refreshed = extension_event.ok_or_else(|| anyhow::anyhow!("missing MCP metadata"))?;
+        assert_eq!(refreshed.mcp_servers.len(), 1);
+        assert_eq!(refreshed.mcp_servers[0].name, "fake");
+        assert_eq!(refreshed.mcp_servers[0].tools.len(), 2);
+        assert_eq!(
+            refreshed.mcp_servers[0].tools[0].qualified_name,
+            "mcp__fake__echo"
+        );
+        assert_eq!(refreshed.mcp_servers[0].tools[0].parameters[0].name, "text");
+        assert!(refreshed.mcp_servers[0].tools[0].parameters[0].required);
+
+        let model = McpToolModel {
+            requests: Mutex::new(Vec::new()),
+            calls: vec![
+                (
+                    "call-echo".into(),
+                    "mcp__fake__echo".into(),
+                    json!({"text": "hi"}),
+                ),
+                ("call-error".into(), "mcp__fake__error".into(), json!({})),
+            ],
+        };
+        let context = TurnContext {
+            client: &model,
+            info: &info,
+            transcript: &transcript,
+            prefix,
+            model_catalog: None,
+            settings: &agent,
+            events: &events,
+            store: None,
+        };
+        let steps = run_turn(
+            &context,
+            &mut Meter::default(),
+            "use tools".into(),
+            Id::op(),
+            &empty_pending(),
+        )
+        .await?;
+        assert_eq!(steps, 2);
+        let requests = model
+            .requests
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            requests[0]
+                .tools
+                .iter()
+                .any(|tool| tool.name == "mcp__fake__echo")
+        );
+        assert_eq!(requests.len(), 2);
+        let messages = transcript.load()?;
+        let mut echo_result = None;
+        let mut error_result = None;
+        for message in &messages {
+            for part in message.content.parts() {
+                if let ContentPart::ToolResult(result) = part {
+                    if result.tool_use_id == "call-echo" {
+                        echo_result = Some(result.clone());
+                    } else if result.tool_use_id == "call-error" {
+                        error_result = Some(result.clone());
+                    }
+                }
+            }
+        }
+        let echo_result = echo_result.ok_or_else(|| anyhow::anyhow!("missing echo result"))?;
+        assert!(!echo_result.is_error);
+        assert_eq!(echo_result.content.as_text(), "echo:hi");
+        let error_result = error_result.ok_or_else(|| anyhow::anyhow!("missing error result"))?;
+        assert!(error_result.is_error);
+        assert!(error_result.content.as_text().contains("boom"));
+        let mut tool_starts = Vec::new();
+        let mut tool_ends = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg.event {
+                Evt::ToolStart(tool) => tool_starts.push(tool.id),
+                Evt::ToolEnd(end) => tool_ends.push((end.tool_use_id, end.status, end.tool_name)),
+                _ => {}
+            }
+        }
+        assert_eq!(tool_starts, vec!["call-echo", "call-error"]);
+        assert_eq!(tool_ends.len(), 2);
+        assert_eq!(tool_ends[0].0, "call-echo");
+        assert_eq!(tool_ends[1].0, "call-error");
+        assert_eq!(tool_ends[1].1, ToolEndStatus::Failed);
+        assert_eq!(tool_ends[0].2, "mcp__fake__echo");
+
+        let pid = fs::read_to_string(&pid_file)?;
+        assert!(process_alive(&pid));
+        shutdown_mcp(&agent).await;
+        assert!(
+            wait_for_process_exit(&pid).await,
+            "process {pid} still alive"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn mcp_explicit_missing_path_notices_and_new_session_refreshes_metadata() -> Result<()> {
+        let temp = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let info = SessionInfo {
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (mut agent, _) = test_agent_settings(&transcript, 0)?;
+        enable_mcp(&mut agent, temp.path().join("missing.json"));
+        let mut missing_prefix = None;
+        let mut is_new = true;
+        let prefix = ensure_session_prefix(
+            &mut missing_prefix,
+            &mut is_new,
+            &info,
+            &transcript,
+            &agent,
+            &events,
+            Id::op(),
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("prefix should build"))?;
+        assert_eq!(prefix.tools.len(), 1);
+        assert_eq!(prefix.tools[0].name, "Bash");
+        let mut missing_notice = false;
+        while let Ok(msg) = rx.try_recv() {
+            if let Evt::Info(text) = msg.event
+                && text.to_string().contains("not found")
+            {
+                missing_notice = true;
+            }
+        }
+        assert!(missing_notice);
+        shutdown_mcp(&agent).await;
+
+        let script = write_fake_mcp_script(temp.path())?;
+        let _config = write_mcp_config(
+            temp.path(),
+            &json!({
+                "fake": {
+                    "command": "python3",
+                    "args": [script.display().to_string()],
+                    "env": {"FAKE_TOOLS": "echo"}
+                }
+            }),
+        )?;
+        let first_id = Id::ses();
+        let mut info = SessionInfo {
+            session_id: first_id,
+            cwd: temp.path().to_path_buf(),
+            ..SessionInfo::default()
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (mut agent, _) = test_agent_settings(&transcript, 0)?;
+        enable_mcp(&mut agent, PathBuf::from("mcp.json"));
+        let mut session_prefix = None;
+        let mut is_new = true;
+        let prefix = ensure_session_prefix(
+            &mut session_prefix,
+            &mut is_new,
+            &info,
+            &transcript,
+            &agent,
+            &events,
+            Id::op(),
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("prefix should build"))?;
+        assert!(
+            prefix
+                .tools
+                .iter()
+                .any(|tool| tool.name == "mcp__fake__echo")
+        );
+        let mut first_refresh = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let Evt::ExtensionRefreshed(refreshed) = msg.event {
+                first_refresh = Some(refreshed.session_id);
+            }
+        }
+        assert_eq!(first_refresh, Some(first_id));
+
+        let second_id = Id::ses();
+        info.session_id = second_id;
+        session_prefix = None;
+        let prefix = ensure_session_prefix(
+            &mut session_prefix,
+            &mut is_new,
+            &info,
+            &transcript,
+            &agent,
+            &events,
+            Id::op(),
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("prefix should rebuild"))?;
+        assert!(
+            prefix
+                .tools
+                .iter()
+                .any(|tool| tool.name == "mcp__fake__echo")
+        );
+        let mut second_refresh = None;
+        while let Ok(msg) = rx.try_recv() {
+            if let Evt::ExtensionRefreshed(refreshed) = msg.event {
+                second_refresh = Some(refreshed.session_id);
+            }
+        }
+        assert_eq!(second_refresh, Some(second_id));
+        shutdown_mcp(&agent).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_startup_yields_to_interrupt_and_shutdown() -> Result<()> {
+        let temp = TempDir::new()?;
+        let script = write_fake_mcp_script(temp.path())?;
+        for (op, expect_continue) in [(Op::Interrupt, true), (Op::Shutdown, false)] {
+            let transcript = Transcript::new(1024 * 1024, 0)?;
+            transcript.save(&[])?;
+            let pid_file = temp.path().join(format!(
+                "hang-{}.pid",
+                if expect_continue {
+                    "interrupt"
+                } else {
+                    "shutdown"
+                }
+            ));
+            let config = write_mcp_config(
+                temp.path(),
+                &json!({
+                    "hang": {
+                        "command": "python3",
+                        "args": [script.display().to_string()],
+                        "env": {
+                            "FAKE_MODE": "hang_init",
+                            "FAKE_PID_FILE": pid_file.display().to_string()
+                        }
+                    }
+                }),
+            )?;
+            let (events, _rx) = mpsc::unbounded_channel();
+            let (mut agent, _) = test_agent_settings(&transcript, 0)?;
+            enable_mcp(&mut agent, config);
+            agent.mcp.options.startup_timeout = Duration::from_secs(5);
+            let mut info = SessionInfo {
+                cwd: PathBuf::from("."),
+                ..SessionInfo::default()
+            };
+            let backend: Arc<dyn ChatClient> = Arc::new(McpToolModel {
+                requests: Mutex::new(Vec::new()),
+                calls: Vec::new(),
+            });
+            let catalog = SharedCatalog::default();
+            let (ops_tx, mut ops_rx) = mpsc::channel(4);
+            let sender = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = ops_tx.send(ante_protocol_shape::op_msg(op)).await;
+            });
+            let mut queued = VecDeque::from([(Id::op(), "prompt".into(), false)]);
+            let mut session_prefix = None;
+            let mut is_new = true;
+            let mut meter = Meter::default();
+            let mut persisted = false;
+            let mut deferred = VecDeque::new();
+            let started = Instant::now();
+            let keep = handle_queued_user_inputs(
+                &mut queued,
+                &backend,
+                &mut info,
+                &mut session_prefix,
+                &mut is_new,
+                &transcript,
+                &agent,
+                &catalog,
+                &events,
+                &mut ops_rx,
+                &mut meter,
+                None,
+                &mut persisted,
+                &mut deferred,
+            )
+            .await;
+            let elapsed = started.elapsed();
+            sender.await?;
+            assert_eq!(keep, expect_continue);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "MCP startup blocked for {elapsed:?}"
+            );
+            assert!(agent.mcp.state.lock().await.is_none());
+            if pid_file.is_file() {
+                let pid = fs::read_to_string(&pid_file)?;
+                assert!(
+                    wait_for_process_exit(&pid).await,
+                    "process {pid} still alive"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_startup_failure_is_a_notice_and_does_not_block_bash_or_good_servers() -> Result<()>
+    {
+        let temp = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let script = write_fake_mcp_script(temp.path())?;
+        let config = write_mcp_config(
+            temp.path(),
+            &json!({
+                "bad": {
+                    "command": "/definitely/not/a/real/mcp-server",
+                    "args": []
+                },
+                "good": {
+                    "command": "python3",
+                    "args": [script.display().to_string()],
+                    "env": {"FAKE_TOOLS": "echo"}
+                }
+            }),
+        )?;
+        let info = SessionInfo {
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (mut agent, _) = test_agent_settings(&transcript, 0)?;
+        enable_mcp(&mut agent, config);
+        let mut session_prefix = None;
+        let mut is_new = true;
+        let prefix = ensure_session_prefix(
+            &mut session_prefix,
+            &mut is_new,
+            &info,
+            &transcript,
+            &agent,
+            &events,
+            Id::op(),
+        )
+        .await
+        .ok_or_else(|| anyhow::anyhow!("prefix should build"))?;
+        let names: Vec<&str> = prefix.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, vec!["Bash", "mcp__good__echo"]);
+        let mut noticed = false;
+        let mut reports = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            match msg.event {
+                Evt::Info(text)
+                    if text.to_string().contains("bad")
+                        && text.to_string().contains("failed to start") =>
+                {
+                    noticed = true;
+                }
+                Evt::ExtensionRefreshed(refreshed) => reports = refreshed.mcp_servers,
+                _ => {}
+            }
+        }
+        assert!(noticed);
+        assert!(
+            reports
+                .iter()
+                .any(|server| server.name == "bad" && server.tools.is_empty())
+        );
+        assert!(
+            reports
+                .iter()
+                .any(|server| server.name == "good" && server.tools.len() == 1)
+        );
+
+        let model = McpToolModel {
+            requests: Mutex::new(Vec::new()),
+            calls: vec![(
+                "call-bash".into(),
+                "Bash".into(),
+                json!({"command": "echo ok"}),
+            )],
+        };
+        let context = TurnContext {
+            client: &model,
+            info: &info,
+            transcript: &transcript,
+            prefix,
+            model_catalog: None,
+            settings: &agent,
+            events: &events,
+            store: None,
+        };
+        let steps = run_turn(
+            &context,
+            &mut Meter::default(),
+            "run bash".into(),
+            Id::op(),
+            &empty_pending(),
+        )
+        .await?;
+        assert_eq!(steps, 2);
+        let messages = transcript.load()?;
+        assert!(messages.iter().any(|message| {
+            message.content.parts().iter().any(|part| {
+                matches!(part, ContentPart::ToolResult(result) if result.tool_use_id == "call-bash" && !result.is_error && result.content.as_text().contains("ok"))
+            })
+        }));
+        shutdown_mcp(&agent).await;
+        Ok(())
     }
 
     struct OverflowEditModel {
@@ -2439,6 +3425,24 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn bound_transcript_lives_in_persistent_directory() -> Result<()> {
+        let temp = TempDir::new()?;
+        let dir = temp.path().join("transcripts").join("ses_test");
+        let mut transcript = Transcript::new(1024 * 1024, 1)?;
+        transcript.bind(dir.clone())?;
+        transcript.save(&[Message::user_text("keep me".into())])?;
+        assert!(dir.join("transcript.json").is_file());
+        assert!(dir.join("recent.json").is_file());
+
+        let mut reopened = Transcript::new(1024 * 1024, 1)?;
+        reopened.bind(dir)?;
+        let loaded = reopened.load()?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].content.as_text(), "keep me");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn update_session_switches_model_and_emits_session_updated() {
         let client = FakeModel {
@@ -2631,8 +3635,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn prefix_is_built_lazily_and_summary_emits_only_on_first_input_of_new_session() -> Result<()> {
+    #[tokio::test]
+    async fn prefix_is_built_lazily_and_summary_emits_only_on_first_input_of_new_session()
+    -> Result<()> {
         let transcript = Transcript::new(1024 * 1024, 2)?;
         let mut info = SessionInfo {
             cwd: PathBuf::from("."),
@@ -2662,6 +3667,7 @@ mod tests {
                 &events,
                 Id::op(),
             )
+            .await
             .is_some()
         );
         assert!(session_prefix.is_some());
@@ -2691,6 +3697,7 @@ mod tests {
                 &events,
                 Id::op(),
             )
+            .await
             .is_some()
         );
         assert!(rx.try_recv().is_err());
@@ -2708,6 +3715,7 @@ mod tests {
                 &events,
                 Id::op(),
             )
+            .await
             .is_some()
         );
         assert!(resumed_prefix.is_some());
@@ -2728,6 +3736,7 @@ mod tests {
                 &events,
                 Id::op(),
             )
+            .await
             .is_some()
         );
         assert!(disabled_prefix.is_some());

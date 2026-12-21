@@ -9,10 +9,12 @@ messages into the turn after the current tool call, or as the next turn when
 no tool call follows. The composer stays available for the next message.
 
 Kmet runs a local [FreeHand](https://github.com/microsoft/FreeHand) coding agent in a terminal interface. The model has
-one tool, Bash, and manages its own conversation context. The conversation is
-stored in a temporary JSON transcript. The model can edit it through Bash to
-shorten, reorder, or remove past messages before the next request. The system
-prompt and the Bash tool definition stay outside the transcript.
+one tool, Bash, and manages its own conversation context. The live conversation
+is stored as a JSON transcript in the session store directory, so it survives
+restarts; with sessions disabled it lives in a temporary directory. The model
+can edit it through Bash to shorten, reorder, or remove past messages before
+the next request. The system prompt and the Bash tool definition stay outside
+the transcript.
 
 ## Why Kmet
 
@@ -111,7 +113,7 @@ provider environment variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 Other settings include `effort`, `max_steps`, `context_limit`,
 `prompt_symbol`, `ascii_symbols`, `herdr`, `bash_timeout_secs`,
 `bash_output_bytes`, `transcript_limit_bytes`, `system_prompt`, `skills`,
-and `retry`.
+`mcp`, and `retry`.
 `context_limit` sets the fallback model context window used for the status
 line percentage, defaulting to `200000`. At startup Kmet also asks the current
 provider's `list_models` endpoint for the model's context limit when available.
@@ -186,8 +188,10 @@ include_bash = true
 # bash_schema = '{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}'
 ```
 
-Kmet supports only the Bash tool. Tool files and inline definitions may override
-the Bash description or schema, but any other tool name is rejected.
+Kmet includes the Bash tool by default. Tool files and inline definitions may
+override the Bash description or schema, but any other static tool name is
+rejected. Opt-in local stdio MCP tools add separate `mcp__<server>__<tool>`
+definitions; see [MCP](#mcp).
 
 When `global_agents.paths` is empty, Kmet checks `$XDG_CONFIG_HOME/kmet/AGENTS.md` (or `~/.config/kmet/AGENTS.md`), `~/.agents/AGENTS.md`, and `~/AGENTS.md`. When `project_agents.paths` is empty, Kmet searches from the Git root down to the current directory for each name in `project_agents.filenames`.
 
@@ -232,6 +236,52 @@ Built-in commands win when a skill has the same name. For example, `/model`
 stays the built-in command when a skill is also named `model`, and
 `/skill model` still invokes that skill.
 
+## MCP
+
+Kmet can connect to local stdio MCP servers and expose their tools to the model.
+This feature is opt-in and disabled by default. When `[mcp] enabled` is false or
+unset, Kmet does not read the MCP config file and does not spawn any server.
+
+```toml
+[mcp]
+enabled = false              # set true to opt in
+# config_path = "~/.config/kmet/mcp.json"
+timeout_secs = 30            # startup and one tool call timeout
+max_output_bytes = 65536     # maximum bytes returned from one MCP tool call
+```
+
+The default config path is `$XDG_CONFIG_HOME/kmet/mcp.json` or
+`~/.config/kmet/mcp.json`. It uses the familiar `mcpServers` shape:
+
+```json
+{
+  "mcpServers": {
+    "files": {
+      "command": "my-mcp-server",
+      "args": ["--stdio"],
+      "env": {"LOG_LEVEL": "warn"}
+    }
+  }
+}
+```
+
+Only local stdio servers are supported. Kmet does not read project `.mcp.json`
+files. Configured server commands run with your local user privileges and are
+trusted code.
+
+When enabled, Kmet connects and discovers tools before building the stable
+prefix, so MCP tools are in the model tool list from the first request and stay
+stable for prompt caching. Presented tool names are collision-safe qualified
+names such as `mcp__files__read`. Invalid or duplicate names are reported and
+skipped without blocking Bash or other working servers. Per-server startup
+failures are shown as notices; other servers and Bash continue.
+
+Text results from MCP tools are converted to tool results. Unsupported result
+content such as images or embedded resources returns a clear tool error. Calls
+are bounded by `timeout_secs` and `max_output_bytes`. Kmet never executes MCP
+output as commands. Server processes are closed on session shutdown and
+cancellation.
+
 ## Retries
 
 Kmet retries transient LLM provider failures such as rate limits, overload,
@@ -252,9 +302,10 @@ max_retries = 3
 ## Sessions
 
 Kmet saves conversations as JSONL files under `~/.local/share/kmet/sessions`
-(or `$XDG_DATA_HOME/kmet/sessions`), in UTC date directories. FreeHand keeps
-its editable temporary transcript, and each step is persisted as an append or
-a full replacement after a model edit. Provider errors are recorded in the
+(or `$XDG_DATA_HOME/kmet/sessions`), in UTC date directories. The live editable
+transcript for each session lives under `sessions/transcripts/<session-id>/`
+and survives restarts. Each step is persisted to the JSONL session as an append
+or a full replacement after a model edit. Provider errors are recorded in the
 session file, and resuming a session shows the last recorded error.
 
 ```toml
@@ -376,7 +427,7 @@ access and environment, not in a sandbox.
 - `/help`: view all slash commands in a read-only popup
 - `/quit`: exit
 
-Quitting removes the temporary transcript.
+Quitting removes the temporary transcript when sessions are disabled. With sessions enabled, the transcript stays in the session store.
 
 ## License
 

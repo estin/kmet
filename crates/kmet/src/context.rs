@@ -343,8 +343,27 @@ pub struct PrefixInputs<'a> {
 impl StablePrefix {
     /// Build a deterministic stable prefix from configuration and workspace files.
     pub fn build(inputs: &PrefixInputs<'_>) -> Result<Self> {
+        Self::build_with_extra_tools(inputs, &[])
+    }
+
+    /// Build a stable prefix with extra tools such as discovered MCP tools.
+    pub fn build_with_extra_tools(
+        inputs: &PrefixInputs<'_>,
+        extra_tools: &[ToolDefinition],
+    ) -> Result<Self> {
         let cache_ttl = parse_cache_ttl(&inputs.context.cache_ttl)?;
-        let tools = build_tools(&inputs.context.tools, inputs.cwd)?;
+        let mut tools = build_tools(&inputs.context.tools, inputs.cwd)?;
+        for tool in extra_tools {
+            let mut tool = tool.clone();
+            ensure!(!tool.name.trim().is_empty(), "tool name must not be empty");
+            ensure!(
+                !tools.iter().any(|existing| existing.name == tool.name),
+                "Duplicate tool definition '{}'",
+                tool.name
+            );
+            tool.input_schema = normalize_tool_schema(&tool.input_schema);
+            tools.push(tool);
+        }
 
         let mut system_blocks = Vec::new();
         let (system_prompt, system_prompt_sources) = build_system_prompt(
@@ -1014,6 +1033,41 @@ mod tests {
             error
                 .to_string()
                 .contains("Unsupported tool definition 'Write'")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stable_prefix_includes_extra_tools_with_normalized_schema() -> Result<()> {
+        let context = ContextSettings::builder()
+            .global_agents(GlobalAgentsSettings::builder().enabled(false).build())
+            .project_agents(ProjectAgentsSettings::builder().enabled(false).build())
+            .build();
+        let extra = ToolDefinition {
+            name: "mcp__fake__echo".into(),
+            description: Some("Echo text".into()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"text": {"type": "string"}},
+                "required": ["text"]
+            }),
+        };
+        let prefix = StablePrefix::build_with_extra_tools(
+            &PrefixInputs {
+                cwd: Path::new("."),
+                transcript_path: Path::new("/tmp/transcript.json"),
+                fallback_system_prompt: "Base",
+                context: &context,
+                skills: &SkillCatalog::default(),
+            },
+            std::slice::from_ref(&extra),
+        )?;
+        let names: Vec<&str> = prefix.tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, vec!["Bash", "mcp__fake__echo"]);
+        assert_eq!(prefix.summary.tools, names);
+        assert_eq!(
+            prefix.tools[1].input_schema["properties"]["text"]["type"],
+            "string"
         );
         Ok(())
     }

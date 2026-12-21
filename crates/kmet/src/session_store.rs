@@ -216,6 +216,12 @@ impl SessionStore {
         &self.archive_dir
     }
 
+    /// Persistent directory for the live editable transcript of a session.
+    pub fn transcript_dir(&self, id: &Id) -> Result<PathBuf> {
+        let id_text = validate_session_id(id)?;
+        Ok(self.root.join("transcripts").join(id_text))
+    }
+
     /// Create a new session file and return its path.
     pub fn create_session(&self, meta: SessionMeta) -> Result<PathBuf> {
         let id = validate_session_id(&meta.id)?;
@@ -363,11 +369,14 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Delete a session file and remove empty dated parent directories.
+    /// Delete a session file and its persistent transcript directory.
     pub fn delete(&self, id: &Id) -> Result<()> {
         let path = self.find_session_path(id)?;
         fs::remove_file(&path)?;
         remove_empty_parents(&path, &self.root);
+        if let Ok(dir) = self.transcript_dir(id) {
+            let _ = fs::remove_dir_all(dir);
+        }
         Ok(())
     }
 
@@ -665,7 +674,7 @@ fn resolve_root(configured: Option<&Path>) -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".local/share/kmet/sessions"))
 }
 
-fn create_dir_private(path: &Path) -> Result<()> {
+pub(crate) fn create_dir_private(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -1344,9 +1353,12 @@ mod tests {
         let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
         let id = meta.id;
         let path = store.create_session(meta)?;
+        let transcript_dir = store.transcript_dir(&id)?;
+        create_dir_private(&transcript_dir)?;
         assert!(path.is_file());
         store.delete(&id)?;
         assert!(!path.exists());
+        assert!(!transcript_dir.exists());
         assert!(!temp.path().join("2026").exists());
 
         let missing = Id::ses();

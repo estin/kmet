@@ -77,6 +77,9 @@ pub struct Settings {
     /// Theme preset and optional custom color overrides.
     #[builder(default)]
     pub theme: ThemeSettings,
+    /// Local stdio MCP server opt-in settings.
+    #[builder(default)]
+    pub mcp: McpSettings,
     /// Helix-style keybinding overrides mapping key notation to command(s).
     /// Keys can be context-qualified, for example `"picker:C-j"` or `"browser:C-a"`.
     #[builder(default)]
@@ -219,6 +222,24 @@ pub struct ToolDefinitionSettings {
     /// JSON Schema for tool arguments, serialized as a JSON string.
     #[builder(default = "{\"type\":\"object\"}")]
     pub input_schema: String,
+}
+
+/// Local stdio MCP server settings.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct McpSettings {
+    /// Enable local stdio MCP servers from `mcp.json`. Disabled by default: when false, Kmet does not read the config or spawn servers.
+    #[builder(default = false)]
+    pub enabled: bool,
+    /// Optional `mcp.json` path override. Default: `$XDG_CONFIG_HOME/kmet/mcp.json` or `~/.config/kmet/mcp.json`.
+    pub config_path: Option<PathBuf>,
+    /// Timeout in seconds for MCP server startup and one tool call.
+    #[builder(default = 30)]
+    pub timeout_secs: u64,
+    /// Maximum bytes returned from one MCP tool call.
+    #[builder(default = 65536)]
+    pub max_output_bytes: usize,
 }
 
 /// Retry policy for LLM provider requests.
@@ -556,6 +577,30 @@ model = "m"
             Settings::from_toml("model = \"m\"\n[retry]\nenabled = true\nmax_retries = 5")?;
         assert!(custom.retry.enabled);
         assert_eq!(custom.retry.max_retries, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_defaults_and_toml_overrides() -> bonfig::Result<()> {
+        let defaults = Settings::default();
+        assert!(!defaults.mcp.enabled);
+        assert!(defaults.mcp.config_path.is_none());
+        assert_eq!(defaults.mcp.timeout_secs, 30);
+        assert_eq!(defaults.mcp.max_output_bytes, 65536);
+
+        let disabled = Settings::from_toml("model = \"m\"\n[mcp]\nenabled = false")?;
+        assert!(!disabled.mcp.enabled);
+
+        let custom = Settings::from_toml(
+            "model = \"m\"\n[mcp]\nenabled = true\nconfig_path = \"/tmp/mcp.json\"\ntimeout_secs = 5\nmax_output_bytes = 1024",
+        )?;
+        assert!(custom.mcp.enabled);
+        assert_eq!(
+            custom.mcp.config_path.as_deref(),
+            Some(std::path::Path::new("/tmp/mcp.json"))
+        );
+        assert_eq!(custom.mcp.timeout_secs, 5);
+        assert_eq!(custom.mcp.max_output_bytes, 1024);
         Ok(())
     }
 

@@ -21,6 +21,7 @@ anyhow.workspace = true
 bonfig.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
+kmet-mcp.workspace = true
 pulldown-cmark.workspace = true
 ratatui.workspace = true
 regex.workspace = true
