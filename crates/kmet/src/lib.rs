@@ -8631,7 +8631,7 @@ mod tests {
     }
 
     #[test]
-    fn keybindings_popup_documents_context_sections_and_readme_matches() -> Result<()> {
+    fn keybindings_popup_documents_context_sections_and_configuration_matches() -> Result<()> {
         let mut settings = Settings::default();
         settings.keys.insert(
             "browser:tab".into(),
@@ -8694,7 +8694,7 @@ mod tests {
             assert!(rendered.contains(needle), "popup missing {needle}");
         }
 
-        let readme = include_str!("../../../README.md");
+        let configuration = include_str!("../../../CONFIGURATION.md");
         for heading in [
             "### Global",
             "### Composer",
@@ -8704,7 +8704,10 @@ mod tests {
             "### MCP",
             "### Popup",
         ] {
-            assert!(readme.contains(heading), "README missing {heading}");
+            assert!(
+                configuration.contains(heading),
+                "CONFIGURATION.md missing {heading}"
+            );
         }
         for needle in [
             "Active widget binding",
@@ -8719,7 +8722,10 @@ mod tests {
             "composer:",
             "global:",
         ] {
-            assert!(readme.contains(needle), "README missing {needle}");
+            assert!(
+                configuration.contains(needle),
+                "CONFIGURATION.md missing {needle}"
+            );
         }
         Ok(())
     }
