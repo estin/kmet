@@ -90,8 +90,12 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
     let cursor_visual = cursor_visual_row(app, text_area.width);
     let scroll = to_u16(cursor_visual.saturating_sub(usize::from(inner.height).saturating_sub(1)));
     let show_cursor = app.widget.is_none();
+    let prompt_inactive =
+        !show_cursor || app.archive_confirm.is_some() || app.queue_confirm.is_some();
 
-    let prefix_style = if app.input.is_empty() {
+    let prefix_style = if prompt_inactive {
+        styles.prompt_inactive_prefix()
+    } else if app.input.is_empty() {
         styles.prompt_prefix()
     } else if cursor_row == 0 {
         styles.prompt_active_prefix()

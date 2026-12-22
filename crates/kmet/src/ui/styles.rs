@@ -44,6 +44,12 @@ impl Styles {
         Style::new().fg(self.palette.accent)
     }
 
+    pub(crate) fn prompt_inactive_prefix(self) -> Style {
+        Style::new()
+            .fg(self.palette.secondary)
+            .add_modifier(Modifier::DIM)
+    }
+
     pub(crate) fn prompt_placeholder(self) -> Style {
         Style::new().fg(self.palette.muted)
     }

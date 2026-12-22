@@ -5976,6 +5976,45 @@ mod tests {
     }
 
     #[test]
+    fn inactive_prompt_symbol_uses_secondary_dimmed_style() -> Result<()> {
+        let backend = TestBackend::new(60, 16);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.input = "hi".into();
+        app.cursor = app.input.len();
+        app.command_help();
+        assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let prompt = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "❯")
+            .ok_or_else(|| anyhow::anyhow!("prompt symbol was not rendered"))?;
+        let palette = Theme::dark().palette;
+        assert_eq!(prompt.fg, palette.secondary);
+        assert!(prompt.modifier.contains(ratatui::style::Modifier::DIM));
+        assert!(!prompt.modifier.contains(ratatui::style::Modifier::BOLD));
+
+        app.widget = None;
+        app.queue_confirm = Some(QueueConfirm {
+            id: Some(1),
+            question: "Remove queued message #1?".into(),
+        });
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        let prompt = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "❯")
+            .ok_or_else(|| anyhow::anyhow!("prompt symbol was not rendered"))?;
+        assert_eq!(prompt.fg, palette.secondary);
+        assert!(prompt.modifier.contains(ratatui::style::Modifier::DIM));
+        Ok(())
+    }
+
+    #[test]
     fn cursor_cell_matches_prompt_symbol_color() -> Result<()> {
         let backend = TestBackend::new(40, 10);
         let mut terminal = Terminal::new(backend)?;
