@@ -18,6 +18,14 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
     if area.width == 0 {
         return;
     }
+    if let Some(notice) = app.active_flash_notice() {
+        let notice = truncate_to_width(notice, usize::from(area.width));
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(notice, styles.success()))),
+            area,
+        );
+        return;
+    }
     let model_label = app.effort().map_or_else(
         || app.model_id.clone(),
         |effort| format!("{} ({effort})", app.model_id),

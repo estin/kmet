@@ -334,6 +334,13 @@ struct PastedText {
 const PASTE_PLACEHOLDER_MIN_ROWS: usize = 5;
 const PASTE_PLACEHOLDER_MIN_CHARS: usize = 300;
 const LOGS_PREVIEW_HISTORY: usize = 200;
+const FLASH_NOTICE_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+struct FlashNotice {
+    text: String,
+    expires_at: Instant,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionTitleSource {
@@ -388,6 +395,7 @@ pub(crate) struct App {
     thinking_index: Option<usize>,
     thinking_started: Option<Instant>,
     turn_started: Option<Instant>,
+    flash_notice: Option<FlashNotice>,
     active_session: Option<Id>,
     pub(crate) archive_confirm: Option<ArchiveConfirm>,
     pub(crate) widget: Option<InteractiveWidget>,
@@ -470,6 +478,7 @@ impl App {
             thinking_index: None,
             thinking_started: None,
             turn_started: None,
+            flash_notice: None,
             active_session: None,
             archive_confirm: None,
             widget: None,
@@ -685,6 +694,30 @@ impl App {
 
     pub(crate) fn queued_message_count(&self) -> usize {
         self.queued_messages.len()
+    }
+
+    fn show_flash_notice(&mut self, text: impl Into<String>) {
+        self.flash_notice = Some(FlashNotice {
+            text: text.into(),
+            expires_at: Instant::now() + FLASH_NOTICE_TTL,
+        });
+    }
+
+    fn active_flash_notice(&self) -> Option<&str> {
+        self.flash_notice
+            .as_ref()
+            .filter(|notice| Instant::now() < notice.expires_at)
+            .map(|notice| notice.text.as_str())
+    }
+
+    fn clear_expired_flash_notice(&mut self) {
+        if self
+            .flash_notice
+            .as_ref()
+            .is_some_and(|notice| Instant::now() >= notice.expires_at)
+        {
+            self.flash_notice = None;
+        }
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -4100,9 +4133,11 @@ async fn run_ui(
     let mut cursor_theme = app.theme().name.clone();
 
     loop {
+        app.clear_expired_flash_notice();
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
 
         let busy = app.is_busy();
+        let has_flash_notice = app.active_flash_notice().is_some();
         let tick = tokio::time::sleep(Duration::from_millis(100));
         tokio::pin!(tick);
         let action = tokio::select! {
@@ -4121,7 +4156,7 @@ async fn run_ui(
                 Event::Paste(text) => app.handle_paste(&text),
                 _ => Action::None,
             },
-            () = &mut tick, if busy => Action::None,
+            () = &mut tick, if busy || has_flash_notice => Action::None,
             else => break,
         };
 
@@ -4148,11 +4183,7 @@ async fn run_ui(
                 copy_text_feedback(&mut app, &text, "popup content");
             }
             Action::CopySelection(text) => {
-                if let Err(error) = clipboard::copy_text(&text) {
-                    app.push_entry(EntryKind::Error(format!(
-                        "Failed to copy selection: {error}"
-                    )));
-                }
+                copy_text_feedback(&mut app, &text, "selection");
             }
             Action::LoadWidget(load) => {
                 spawn_widget_load(
@@ -4200,10 +4231,10 @@ fn sync_ui_effects(
 
 fn copy_text_feedback(app: &mut App, text: &str, label: &str) {
     match clipboard::copy_text(text) {
-        Ok(method) => app.push_entry(EntryKind::Info(format!(
-            "Copied {label} ({} chars) via {method}.",
+        Ok(method) => app.show_flash_notice(format!(
+            "Copied {label} ({} chars) via {method}",
             text.chars().count()
-        ))),
+        )),
         Err(error) => app.push_entry(EntryKind::Error(format!("Failed to copy {label}: {error}"))),
     }
 }
@@ -6122,6 +6153,38 @@ mod tests {
         assert_eq!(buffer[(39, 8)].symbol(), "─");
         assert_eq!(buffer[(3, 7)].symbol(), "❯");
         Ok(())
+    }
+
+    #[test]
+    fn copied_content_appears_as_a_temporary_status_notice() -> Result<()> {
+        let backend = TestBackend::new(120, 12);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.show_flash_notice("Copied popup content (5 chars) via OSC 52");
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("Copied popup content (5 chars) via OSC 52"));
+        assert!(!text.contains("0% ctx"));
+
+        assert!(app.flash_notice.is_some());
+        if let Some(notice) = app.flash_notice.as_mut() {
+            notice.expires_at = Instant::now();
+        }
+        app.clear_expired_flash_notice();
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(!text.contains("Copied popup content"));
+        assert!(text.contains("0% ctx"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_copy_notice_replaces_the_previous_notice() {
+        let mut app = test_app();
+        app.show_flash_notice("first");
+        app.show_flash_notice("second");
+        assert_eq!(app.active_flash_notice(), Some("second"));
     }
 
     #[test]
