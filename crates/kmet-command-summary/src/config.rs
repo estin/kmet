@@ -5,25 +5,35 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Default ONNX model filename inside `model_dir`.
-pub const DEFAULT_MODEL_FILE: &str = "model_q4f16.onnx";
+pub const DEFAULT_MODEL_FILE: &str = ENCODER_MODEL_FILE;
 /// Default Hugging Face repository for local and daemon command summaries.
-pub const DEFAULT_MODEL_REPO: &str = "onnx-community/SmolLM2-135M-Instruct-ONNX";
+pub const DEFAULT_MODEL_REPO: &str = "Mitchins/codet5-small-terminal-describer-ONNX";
 /// Default Hugging Face revision for the default command summary model.
 pub const DEFAULT_MODEL_REVISION: &str = "main";
 /// Default remote ONNX file path inside [`DEFAULT_MODEL_REPO`].
-pub const DEFAULT_MODEL_REMOTE_FILE: &str = "onnx/model_q4f16.onnx";
+pub const DEFAULT_MODEL_REMOTE_FILE: &str = "int8/encoder_model.onnx";
+/// Encoder ONNX filename for encoder-decoder models such as Flan-T5.
+pub const ENCODER_MODEL_FILE: &str = "encoder_model.onnx";
+/// Decoder ONNX filename for encoder-decoder models such as Flan-T5.
+pub const DECODER_MODEL_FILE: &str = "decoder_model.onnx";
+/// Default remote decoder path for the default encoder-decoder model.
+pub const DEFAULT_DECODER_REMOTE_FILE: &str = "int8/decoder_model.onnx";
 
-/// Hugging Face source and local filename for a downloadable command summary model.
+/// Hugging Face source and local filenames for a downloadable command summary model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelPreset {
-    /// Hugging Face repository id (for example `onnx-community/SmolLM2-135M-Instruct-ONNX`).
+    /// Hugging Face repository id (for example `Mitchins/codet5-small-terminal-describer-ONNX`).
     pub repo_id: String,
     /// Hugging Face branch, tag, or commit revision.
     pub revision: String,
-    /// Remote ONNX file path inside the repository (for example `onnx/model_q4f16.onnx`).
+    /// Remote ONNX file path inside the repository (for example `int8/encoder_model.onnx`).
     pub remote_model_file: String,
     /// Local ONNX filename saved inside `model_dir`.
     pub model_file: String,
+    /// Additional remote and local filename pairs fetched with the model.
+    pub extra_files: Vec<(String, String)>,
+    /// Also fetch root `tokenizer.json` for decoder-only tokenizers.
+    pub fetch_tokenizer_json: bool,
 }
 
 impl Default for ModelPreset {
@@ -33,19 +43,55 @@ impl Default for ModelPreset {
             revision: DEFAULT_MODEL_REVISION.to_owned(),
             remote_model_file: DEFAULT_MODEL_REMOTE_FILE.to_owned(),
             model_file: DEFAULT_MODEL_FILE.to_owned(),
+            extra_files: vec![
+                (
+                    DEFAULT_DECODER_REMOTE_FILE.to_owned(),
+                    DECODER_MODEL_FILE.to_owned(),
+                ),
+                ("vocab.json".to_owned(), "vocab.json".to_owned()),
+                ("merges.txt".to_owned(), "merges.txt".to_owned()),
+                (
+                    "tokenizer_config.json".to_owned(),
+                    "tokenizer_config.json".to_owned(),
+                ),
+            ],
+            fetch_tokenizer_json: false,
         }
     }
 }
 
 impl ModelPreset {
+    /// Legacy preset for one decoder-only ONNX file and a root `tokenizer.json`.
+    #[must_use]
+    pub fn single_file(
+        repo_id: String,
+        revision: String,
+        remote_model_file: String,
+        model_file: String,
+    ) -> Self {
+        Self {
+            repo_id,
+            revision,
+            remote_model_file,
+            model_file,
+            extra_files: Vec::new(),
+            fetch_tokenizer_json: true,
+        }
+    }
+
     /// Remote repository paths and their local target filenames inside `model_dir`.
     #[must_use]
-    pub fn files(&self) -> [(&str, &str); 3] {
-        [
-            (self.remote_model_file.as_str(), self.model_file.as_str()),
-            ("tokenizer.json", "tokenizer.json"),
-            ("config.json", "config.json"),
-        ]
+    pub fn files(&self) -> Vec<(&str, &str)> {
+        let mut files = Vec::with_capacity(self.extra_files.len() + 3);
+        files.push((self.remote_model_file.as_str(), self.model_file.as_str()));
+        for (remote, local) in &self.extra_files {
+            files.push((remote.as_str(), local.as_str()));
+        }
+        if self.fetch_tokenizer_json {
+            files.push(("tokenizer.json", "tokenizer.json"));
+        }
+        files.push(("config.json", "config.json"));
+        files
     }
 }
 
@@ -73,6 +119,7 @@ use serde::{Deserialize, Serialize};
 use sha2_stub::fingerprint;
 
 use crate::error::SummaryError;
+use crate::prompt::PromptTemplate;
 
 /// Inference modes for command summaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -83,7 +130,7 @@ pub enum SummaryMode {
     Disabled,
     /// The Kmet process loads the model and runs inference itself.
     Local,
-    /// A shared `kmet-command-summaryd` process owns the model over a Unix socket.
+    /// A shared `kmet summaryd` process owns the model over a Unix socket.
     Daemon,
     /// An external `OpenAI`-compatible HTTP endpoint answers `/v1/chat/completions`.
     Http,
@@ -96,7 +143,7 @@ pub struct Limits {
     pub max_input_tokens: usize,
     /// Maximum generated tokens.
     pub max_new_tokens: usize,
-    /// Maximum summary length in characters.
+    /// Legacy summary length limit accepted for compatibility; summaries are not rejected by length.
     pub max_chars: usize,
     /// Total deadline for one request in milliseconds.
     pub timeout_ms: u64,
@@ -105,10 +152,10 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_input_tokens: 256,
+            max_input_tokens: 512,
             max_new_tokens: 24,
             max_chars: 60,
-            timeout_ms: 750,
+            timeout_ms: 2_000,
         }
     }
 }
@@ -151,10 +198,12 @@ pub struct SummaryConfig {
     pub model_dir: Option<PathBuf>,
     /// Model file name inside `model_dir`.
     pub model_file: String,
+    /// Prompt template required by the model (`chatml`, `plain`, or `codet5`).
+    pub prompt_template: PromptTemplate,
     /// Decoding and validation limits.
     pub limits: Limits,
-    /// ONNX Runtime intra-op threads.
-    pub worker_threads: usize,
+    /// Optional ONNX Runtime worker threads. `None` or zero uses one third of available CPUs.
+    pub worker_threads: Option<usize>,
     /// Explicit Unix socket path for daemon mode.
     pub socket_path: Option<PathBuf>,
     /// Base URL for an external `OpenAI`-compatible HTTP endpoint (`mode = "http"`).
@@ -169,6 +218,10 @@ pub struct SummaryConfig {
     pub idle_shutdown_secs: u64,
     /// Start the daemon when its socket is absent.
     pub autostart: bool,
+    /// Optional daemon command override: program followed by arguments.
+    pub daemon_command: Option<Vec<String>>,
+    /// Optional path to the ONNX Runtime dynamic library (`libonnxruntime.so`).
+    pub onnxruntime_lib: Option<PathBuf>,
     /// Maximum time to wait for a cold daemon start in milliseconds.
     pub startup_timeout_ms: u64,
     /// Shared result cache settings.
@@ -182,6 +235,7 @@ impl fmt::Debug for SummaryConfig {
             .field("mode", &self.mode)
             .field("model_dir", &self.model_dir)
             .field("model_file", &self.model_file)
+            .field("prompt_template", &self.prompt_template)
             .field("limits", &self.limits)
             .field("worker_threads", &self.worker_threads)
             .field("socket_path", &self.socket_path)
@@ -191,6 +245,8 @@ impl fmt::Debug for SummaryConfig {
             .field("queue_capacity", &self.queue_capacity)
             .field("idle_shutdown_secs", &self.idle_shutdown_secs)
             .field("autostart", &self.autostart)
+            .field("daemon_command", &self.daemon_command)
+            .field("onnxruntime_lib", &self.onnxruntime_lib)
             .field("startup_timeout_ms", &self.startup_timeout_ms)
             .field("cache", &self.cache)
             .finish()
@@ -204,8 +260,9 @@ impl Default for SummaryConfig {
             mode: SummaryMode::Disabled,
             model_dir: None,
             model_file: DEFAULT_MODEL_FILE.to_owned(),
+            prompt_template: PromptTemplate::default(),
             limits: Limits::default(),
-            worker_threads: 1,
+            worker_threads: None,
             socket_path: None,
             base_url: None,
             api_key: None,
@@ -213,6 +270,8 @@ impl Default for SummaryConfig {
             queue_capacity: 8,
             idle_shutdown_secs: 300,
             autostart: true,
+            daemon_command: None,
+            onnxruntime_lib: None,
             startup_timeout_ms: 15_000,
             cache: CacheConfig::default(),
         }
@@ -278,16 +337,18 @@ impl SummaryConfig {
             )));
         }
         let model = dir.join(&self.model_file);
-        if !model.is_file() {
+        if !model.is_file() && !is_encoder_decoder_dir(dir) {
             return Err(SummaryError::Unavailable(format!(
-                "model file not found: {}",
+                "model file not found: {} (or encoder-decoder files {ENCODER_MODEL_FILE} and {DECODER_MODEL_FILE})",
                 model.display()
             )));
         }
         let tokenizer = dir.join("tokenizer.json");
-        if !tokenizer.is_file() {
+        let fallback_tokenizer =
+            dir.join("vocab.json").is_file() && dir.join("merges.txt").is_file();
+        if !tokenizer.is_file() && !fallback_tokenizer {
             return Err(SummaryError::Unavailable(format!(
-                "tokenizer file not found: {}",
+                "tokenizer file not found: {} (or vocab.json and merges.txt)",
                 tokenizer.display()
             )));
         }
@@ -298,15 +359,36 @@ impl SummaryConfig {
     #[must_use]
     pub fn model_identity(&self) -> String {
         let dir = self.model_dir.as_deref();
-        let model_bytes = file_fingerprint(dir.map(|d| d.join(&self.model_file)));
-        let tokenizer_bytes = file_fingerprint(dir.map(|d| d.join("tokenizer.json")));
+        let encoder_decoder = dir.is_some_and(is_encoder_decoder_dir);
+        let (model_name, model_bytes) = if encoder_decoder {
+            let encoder = file_fingerprint(dir.map(|d| d.join(ENCODER_MODEL_FILE)));
+            let decoder = file_fingerprint(dir.map(|d| d.join(DECODER_MODEL_FILE)));
+            (
+                format!("{ENCODER_MODEL_FILE}+{DECODER_MODEL_FILE}"),
+                format!("{encoder}+{decoder}"),
+            )
+        } else {
+            (
+                self.model_file.clone(),
+                file_fingerprint(dir.map(|d| d.join(&self.model_file))),
+            )
+        };
+        let tokenizer_bytes = tokenizer_fingerprint(dir, encoder_decoder);
         format!(
-            "model={} size={model_bytes} tokenizer={tokenizer_bytes} limits={}/{}/{}",
-            self.model_file,
+            "model={model_name} size={model_bytes} tokenizer={tokenizer_bytes} prompt={} limits={}/{}/{}",
+            self.prompt_template.name(),
             self.limits.max_input_tokens,
             self.limits.max_new_tokens,
             self.limits.max_chars
         )
+    }
+
+    /// Effective ONNX Runtime worker thread count for this configuration.
+    #[must_use]
+    pub fn effective_worker_threads(&self) -> usize {
+        self.worker_threads
+            .filter(|threads| *threads > 0)
+            .unwrap_or_else(default_worker_threads)
     }
 
     /// Process-wide identity: model, protocol, limits, and cache settings.
@@ -329,6 +411,63 @@ impl SummaryConfig {
     pub fn daemon_identity_hash(&self) -> String {
         fingerprint(&self.daemon_identity())
     }
+}
+
+/// True when `dir` contains an encoder-decoder ONNX model pair (Flan-T5 style).
+#[must_use]
+pub fn is_encoder_decoder_dir(dir: &Path) -> bool {
+    if !dir.join(ENCODER_MODEL_FILE).is_file() || !dir.join(DECODER_MODEL_FILE).is_file() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    value
+        .get("is_encoder_decoder")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || value
+            .get("model_type")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind == "t5")
+}
+
+/// Default worker count: one third of available CPU threads, minimum one.
+#[must_use]
+pub fn default_worker_threads() -> usize {
+    worker_threads_from_available(
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+    )
+}
+
+fn worker_threads_from_available(available: usize) -> usize {
+    (available / 3).max(1)
+}
+
+fn tokenizer_fingerprint(dir: Option<&Path>, encoder_decoder: bool) -> String {
+    let Some(dir) = dir else {
+        return "none".to_owned();
+    };
+    let vocab = dir.join("vocab.json");
+    let merges = dir.join("merges.txt");
+    let has_roberta_files = vocab.is_file() && merges.is_file();
+    if !encoder_decoder || !has_roberta_files {
+        let tokenizer = dir.join("tokenizer.json");
+        if tokenizer.is_file() {
+            return file_fingerprint(Some(tokenizer));
+        }
+    }
+    if has_roberta_files {
+        return format!(
+            "{}+{}",
+            file_fingerprint(Some(vocab)),
+            file_fingerprint(Some(merges))
+        );
+    }
+    "missing".to_owned()
 }
 
 fn file_fingerprint(path: Option<PathBuf>) -> String {
@@ -378,6 +517,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_threads_default_to_one_third_of_available_cpus() {
+        assert_eq!(worker_threads_from_available(12), 4);
+        assert_eq!(worker_threads_from_available(6), 2);
+        assert_eq!(worker_threads_from_available(3), 1);
+        assert_eq!(worker_threads_from_available(2), 1);
+        assert_eq!(worker_threads_from_available(0), 1);
+
+        let mut config = SummaryConfig::default();
+        assert_eq!(config.worker_threads, None);
+        assert_eq!(config.effective_worker_threads(), default_worker_threads());
+        config.worker_threads = Some(7);
+        assert_eq!(config.effective_worker_threads(), 7);
+        config.worker_threads = Some(0);
+        assert_eq!(config.effective_worker_threads(), default_worker_threads());
+    }
+
+    #[test]
     fn chat_completions_url_normalizes_base_url() {
         let mut config = SummaryConfig::default();
         assert!(config.chat_completions_url().is_err());
@@ -415,7 +571,7 @@ mod tests {
         assert!(rendered.contains("[REDACTED]"));
     }
     #[test]
-    fn default_model_preset_targets_smollm2_onnx() {
+    fn default_model_preset_targets_codet5_onnx() {
         let preset = ModelPreset::default();
         assert_eq!(preset.repo_id, DEFAULT_MODEL_REPO);
         assert_eq!(preset.revision, DEFAULT_MODEL_REVISION);
@@ -424,11 +580,61 @@ mod tests {
         assert_eq!(
             preset.files(),
             [
+                ("int8/encoder_model.onnx", "encoder_model.onnx"),
+                ("int8/decoder_model.onnx", "decoder_model.onnx"),
+                ("vocab.json", "vocab.json"),
+                ("merges.txt", "merges.txt"),
+                ("tokenizer_config.json", "tokenizer_config.json"),
+                ("config.json", "config.json"),
+            ]
+        );
+        let single = ModelPreset::single_file(
+            "onnx-community/SmolLM2-135M-Instruct-ONNX".to_owned(),
+            "main".to_owned(),
+            "onnx/model_q4f16.onnx".to_owned(),
+            "model_q4f16.onnx".to_owned(),
+        );
+        assert_eq!(
+            single.files(),
+            [
                 ("onnx/model_q4f16.onnx", "model_q4f16.onnx"),
                 ("tokenizer.json", "tokenizer.json"),
                 ("config.json", "config.json"),
             ]
         );
+
+        let config = SummaryConfig::default();
+        assert_eq!(config.model_file, "encoder_model.onnx");
+        assert_eq!(config.prompt_template, PromptTemplate::Codet5);
+        assert_eq!(config.limits.max_input_tokens, 512);
+    }
+
+    #[test]
+    fn encoder_decoder_model_dir_is_detected_and_does_not_need_model_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"t5","is_encoder_decoder":true}"#,
+        )
+        .unwrap();
+        assert!(!is_encoder_decoder_dir(dir.path()));
+        std::fs::write(dir.path().join(ENCODER_MODEL_FILE), b"encoder").unwrap();
+        std::fs::write(dir.path().join(DECODER_MODEL_FILE), b"decoder").unwrap();
+        std::fs::write(dir.path().join("tokenizer.json"), b"{}").unwrap();
+        assert!(is_encoder_decoder_dir(dir.path()));
+
+        let config = SummaryConfig {
+            model_dir: Some(dir.path().to_path_buf()),
+            ..SummaryConfig::default()
+        };
+        assert!(config.require_model_dir().is_ok());
+        assert_eq!(
+            config.prompt_template,
+            crate::prompt::PromptTemplate::Codet5
+        );
+        let mut plain = config.clone();
+        plain.prompt_template = crate::prompt::PromptTemplate::Plain;
+        assert_ne!(config.model_identity(), plain.model_identity());
     }
 
     #[test]

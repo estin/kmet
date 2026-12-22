@@ -2096,24 +2096,24 @@ fn spawn_command_summary(
     cwd: &Path,
     session_id: Id,
     turn_id: Id,
-    command_duration: Duration,
     events: &Events,
     settings: &AgentSettings,
-) {
+) -> Option<tokio::sync::oneshot::Sender<()>> {
     if !settings.summaries.is_active() {
-        return;
+        return None;
     }
     let min_duration = Duration::from_secs(settings.command_summary.min_command_duration_secs);
-    if command_duration < min_duration {
-        return;
-    }
     let handle = Arc::clone(&settings.summaries);
     let notices = settings.notices.clone();
     let events = events.clone();
     let tool_use_id = call.id.clone();
     let command = command.to_owned();
     let cwd = cwd.to_path_buf();
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
+        if !wait_for_summary_threshold(min_duration, finished_rx).await {
+            return;
+        }
         if let Some(result) = handle.summarize(&command, Some(&cwd)).await {
             let _ = notices.send(Notice::ToolSummary {
                 session_id,
@@ -2125,6 +2125,17 @@ fn spawn_command_summary(
             emit(&events, turn_id, Evt::Info(warning.into()));
         }
     });
+    Some(finished_tx)
+}
+
+async fn wait_for_summary_threshold(
+    min_duration: Duration,
+    finished: tokio::sync::oneshot::Receiver<()>,
+) -> bool {
+    if min_duration.is_zero() {
+        return true;
+    }
+    tokio::time::timeout(min_duration, finished).await.is_err()
 }
 
 fn format_bash_output(output: &ante_exec::RunOutput) -> String {
@@ -2193,7 +2204,8 @@ async fn bash(
     } else {
         cwd
     };
-    let started = Instant::now();
+    let summary_finished =
+        spawn_command_summary(call, command, cwd, session_id, id, events, settings);
     let output = run_with_timeout(
         CommandOptions::new("bash", cwd)
             .args(["-c", command])
@@ -2202,17 +2214,15 @@ async fn bash(
         settings.bash_timeout,
         settings.bash_output_bytes,
     )
-    .await?;
-    let elapsed = started.elapsed();
+    .await;
+    drop(summary_finished);
+    let output = output?;
     let text = format_bash_output(&output);
     ensure!(!output.timed_out, "Bash timed out: {text}");
     ensure!(
         output.exit_code == Some(0),
         "Bash exited with {:?}: {text}",
         output.exit_code
-    );
-    spawn_command_summary(
-        call, command, cwd, session_id, id, elapsed, events, settings,
     );
     Ok(text)
 }
@@ -2281,6 +2291,21 @@ mod tests {
             skills: settings.skills.as_ref(),
         })?;
         Ok((settings, prefix))
+    }
+
+    #[tokio::test]
+    async fn summary_threshold_waits_while_command_is_running() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(wait_for_summary_threshold(Duration::from_millis(20), rx));
+        assert!(task.await.unwrap_or(false));
+        drop(tx);
+
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        assert!(done_tx.send(()).is_ok());
+        assert!(!wait_for_summary_threshold(Duration::from_secs(60), done_rx).await);
+
+        let (_never_tx, never_rx) = tokio::sync::oneshot::channel();
+        assert!(wait_for_summary_threshold(Duration::ZERO, never_rx).await);
     }
 
     const MCP_FAKE_SERVER: &str = r#"

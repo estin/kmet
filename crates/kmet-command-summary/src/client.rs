@@ -17,7 +17,7 @@ use crate::protocol::{
 };
 use crate::service::SummaryService;
 use crate::socket::{
-    StartupLock, candidate_socket_paths, default_socket_path, find_daemon_binary, socket_is_live,
+    StartupLock, candidate_socket_paths, daemon_command, default_socket_path, socket_is_live,
 };
 
 /// Alias for the runtime settings type.
@@ -290,29 +290,56 @@ impl DaemonClient {
         if socket_is_live(path) {
             return Ok(());
         }
-        let binary = find_daemon_binary().ok_or_else(|| {
-            SummaryError::Unavailable("kmet-command-summaryd binary not found".to_owned())
-        })?;
+        let daemon = daemon_command(self.config.daemon_command.as_deref())?;
         let mut daemon_config = self.config.clone();
         daemon_config.api_key = None;
         let config_json = serde_json::to_string(&daemon_config)
             .map_err(|error| SummaryError::Unavailable(error.to_string()))?;
-        let mut child = tokio::process::Command::new(binary)
+        let startup_log = path.with_extension("startup.log");
+        let stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&startup_log)
+            .map_err(|error| SummaryError::Unavailable(error.to_string()))?;
+        let mut child = tokio::process::Command::new(&daemon.program)
+            .args(&daemon.args)
             .arg("--socket")
             .arg(path)
             .env("KMET_COMMAND_SUMMARY_DAEMON_CONFIG", config_json)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(stderr))
             .spawn()
             .map_err(|error| SummaryError::Unavailable(error.to_string()))?;
-        wait_until_live_with_child(path, startup_timeout, Some(&mut child)).await?;
-        // Reap the child in the background so it does not become a zombie while this process runs.
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        drop(lock);
-        Ok(())
+        match wait_until_live_with_child(path, startup_timeout, Some(&mut child)).await {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&startup_log);
+                // Reap the child in the background so it does not become a zombie while this process runs.
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                });
+                drop(lock);
+                Ok(())
+            }
+            Err(error) => {
+                let detail = std::fs::read_to_string(&startup_log)
+                    .ok()
+                    .map(|text| {
+                        text.lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .filter(|text| !text.is_empty());
+                let _ = std::fs::remove_file(&startup_log);
+                match detail {
+                    Some(detail) => Err(SummaryError::Unavailable(format!("{error}: {detail}"))),
+                    None => Err(error),
+                }
+            }
+        }
     }
 }
 

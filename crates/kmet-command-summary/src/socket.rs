@@ -214,27 +214,60 @@ pub fn remove_stale_socket(path: &Path) -> Result<(), SummaryError> {
     }
 }
 
-/// Find the daemon binary next to the current executable or on `PATH`.
-#[must_use]
-pub fn find_daemon_binary() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("KMET_COMMAND_SUMMARYD") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
+/// Command used to start the shared summary daemon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DaemonCommand {
+    /// Executable to launch.
+    pub program: PathBuf,
+    /// Leading arguments passed before daemon options.
+    pub args: Vec<std::ffi::OsString>,
+}
+
+/// Resolve the command that starts the shared summary daemon.
+///
+/// `configured` is the optional `[command_summary].daemon_command` override.
+/// `KMET_COMMAND_SUMMARYD` takes precedence when set. By default this
+/// re-executes the current Kmet executable as `kmet summaryd`.
+pub fn daemon_command(configured: Option<&[String]>) -> Result<DaemonCommand, SummaryError> {
+    let override_path = std::env::var_os("KMET_COMMAND_SUMMARYD");
+    let current_exe = std::env::current_exe().ok();
+    daemon_command_from(override_path.as_deref(), configured, current_exe)
+}
+
+fn daemon_command_from(
+    override_path: Option<&std::ffi::OsStr>,
+    configured: Option<&[String]>,
+    current_exe: Option<PathBuf>,
+) -> Result<DaemonCommand, SummaryError> {
+    if let Some(path) = override_path.filter(|path| !path.is_empty()) {
+        return Ok(DaemonCommand {
+            program: PathBuf::from(path),
+            args: Vec::new(),
+        });
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join("kmet-command-summaryd");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+    if let Some(command) = configured {
+        let Some(program) = command.first().filter(|program| !program.trim().is_empty()) else {
+            return Err(SummaryError::Unavailable(
+                "daemon_command must not be empty".to_owned(),
+            ));
+        };
+        return Ok(DaemonCommand {
+            program: PathBuf::from(program),
+            args: command
+                .iter()
+                .skip(1)
+                .map(std::ffi::OsString::from)
+                .collect(),
+        });
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join("kmet-command-summaryd"))
-            .find(|candidate| candidate.is_file())
+    let program = current_exe.ok_or_else(|| {
+        SummaryError::Unavailable(
+            "cannot resolve the kmet executable for `kmet summaryd`".to_owned(),
+        )
+    })?;
+    Ok(DaemonCommand {
+        program,
+        args: vec![std::ffi::OsString::from("summaryd")],
     })
 }
 
@@ -263,6 +296,51 @@ mod tests {
         assert_eq!(temp, PathBuf::from("/tmp/kmet/command-summary.sock"));
         let text = temp.to_string_lossy().to_string();
         assert!(!text.contains(&std::process::id().to_string()));
+    }
+
+    #[test]
+    fn daemon_command_reexecutes_kmet_as_summaryd() {
+        let command =
+            daemon_command_from(None, None, Some(PathBuf::from("/usr/bin/kmet"))).unwrap();
+        assert_eq!(command.program, PathBuf::from("/usr/bin/kmet"));
+        assert_eq!(command.args, vec![std::ffi::OsString::from("summaryd")]);
+
+        let configured = [
+            "/opt/kmet".to_owned(),
+            "summaryd".to_owned(),
+            "--config".to_owned(),
+        ];
+        let configured_cmd = daemon_command_from(
+            None,
+            Some(&configured),
+            Some(PathBuf::from("/usr/bin/kmet")),
+        )
+        .unwrap();
+        assert_eq!(configured_cmd.program, PathBuf::from("/opt/kmet"));
+        assert_eq!(
+            configured_cmd.args,
+            vec![
+                std::ffi::OsString::from("summaryd"),
+                std::ffi::OsString::from("--config")
+            ]
+        );
+
+        let override_cmd = daemon_command_from(
+            Some("/usr/bin/custom-summaryd".as_ref()),
+            Some(&configured),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            override_cmd.program,
+            PathBuf::from("/usr/bin/custom-summaryd")
+        );
+        assert_eq!(override_cmd.args, Vec::<std::ffi::OsString>::new());
+
+        assert!(daemon_command_from(None, None, None).is_err());
+        assert!(
+            daemon_command_from(None, Some(&[]), Some(PathBuf::from("/usr/bin/kmet"))).is_err()
+        );
     }
 
     #[test]

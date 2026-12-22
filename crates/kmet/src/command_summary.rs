@@ -4,18 +4,19 @@
 //! A missing model, runtime, tokenizer, or invalid configuration prints one
 //! warning per session and disables summaries for the rest of the session.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use kmet_command_summary::{
-    CacheConfig, CommandSummarizer, Limits, SummaryConfig, SummaryError, SummaryMode,
+    CacheConfig, CommandSummarizer, Limits, PromptTemplate, SummaryConfig, SummaryError,
+    SummaryMode,
 };
 use tokio::sync::Mutex;
 
 use crate::logging::SessionLogger;
-use crate::settings::CommandSummarySettings;
+use crate::settings::{CommandSpec, CommandSummarySettings};
 
 const LOG_TARGET: &str = "command_summary";
 
@@ -326,10 +327,17 @@ fn load_client(
             )));
         }
     };
+    let prompt_template = PromptTemplate::parse(&settings.prompt_template).ok_or_else(|| {
+        SummaryError::Protocol(format!(
+            "unknown prompt_template: {} (expected chatml, plain, or codet5)",
+            settings.prompt_template
+        ))
+    })?;
     let config = SummaryConfig {
         enabled: settings.enabled,
         mode,
         model_dir: effective_model_dir(settings),
+        prompt_template,
         base_url: settings.base_url.clone(),
         api_key: settings
             .api_key
@@ -344,11 +352,39 @@ fn load_client(
         },
         worker_threads: settings.worker_threads,
         socket_path: settings.socket_path.clone(),
+        daemon_command: settings
+            .daemon_command
+            .as_ref()
+            .map(parse_daemon_command)
+            .transpose()?,
+        onnxruntime_lib: settings.onnxruntime_lib.clone(),
         cache: CacheConfig::default(),
         ..SummaryConfig::default()
     };
     let client = CommandSummarizer::load(config)?;
     Ok(Some(client))
+}
+
+fn parse_daemon_command(spec: &CommandSpec) -> Result<Vec<String>, SummaryError> {
+    match spec {
+        CommandSpec::Line(line) => {
+            let (program, args) = crate::editor::split_command(line).map_err(|error| {
+                SummaryError::Protocol(format!("invalid daemon_command: {error}"))
+            })?;
+            let mut command = Vec::with_capacity(args.len().saturating_add(1));
+            command.push(program);
+            command.extend(args);
+            Ok(command)
+        }
+        CommandSpec::Args(args) => {
+            if args.first().is_none_or(|program| program.trim().is_empty()) {
+                return Err(SummaryError::Protocol(
+                    "daemon_command must not be empty".to_owned(),
+                ));
+            }
+            Ok(args.clone())
+        }
+    }
 }
 
 pub(crate) fn effective_model_dir(settings: &CommandSummarySettings) -> Option<std::path::PathBuf> {
@@ -363,6 +399,61 @@ pub(crate) fn effective_model_dir(settings: &CommandSummarySettings) -> Option<s
 
 pub(crate) fn command_summary_socket_live(path: &Path) -> bool {
     kmet_command_summary::socket::socket_is_live(path)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SummarydOptions {
+    pub(crate) socket: Option<PathBuf>,
+    pub(crate) config: Option<PathBuf>,
+    pub(crate) help: bool,
+}
+
+#[cfg(feature = "local-command-summaries")]
+pub(crate) async fn run_summaryd(options: SummarydOptions) -> anyhow::Result<()> {
+    use kmet_command_summary::daemon::{run_daemon, shutdown_channel};
+    use kmet_command_summary::engine::OnnxEngine;
+
+    let config_text = match options.config {
+        Some(path) => tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|error| anyhow::anyhow!("read {}: {error}", path.display()))?,
+        None => std::env::var("KMET_COMMAND_SUMMARY_DAEMON_CONFIG").map_err(|_| {
+            anyhow::anyhow!(
+                "missing daemon config; pass --config <path> or set KMET_COMMAND_SUMMARY_DAEMON_CONFIG"
+            )
+        })?,
+    };
+    let config: SummaryConfig = serde_json::from_str(&config_text)
+        .map_err(|error| anyhow::anyhow!("parse daemon config: {error}"))?;
+    let socket_path = options
+        .socket
+        .or_else(|| config.socket_path.clone())
+        .unwrap_or_else(kmet_command_summary::socket::default_socket_path);
+    let engine = Arc::new(
+        OnnxEngine::load(&config)
+            .map_err(|error| anyhow::anyhow!("load summary model: {error}"))?,
+    );
+    let (sender, receiver) = shutdown_channel();
+    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| anyhow::anyhow!("install terminate handler: {error}"))?;
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = signal.recv() => {}
+        }
+        let _ = sender.send(true);
+    });
+    run_daemon(config, socket_path, engine, receiver)
+        .await
+        .map_err(|error| anyhow::anyhow!("summary daemon failed: {error}"))
+}
+
+#[cfg(not(feature = "local-command-summaries"))]
+#[allow(clippy::unused_async)]
+pub(crate) async fn run_summaryd(_options: SummarydOptions) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "`kmet summaryd` requires the `local-command-summaries` feature; rebuild kmet with `--features local-command-summaries`"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,11 +508,25 @@ pub(crate) async fn run_fetch_model(
     use std::io::Write as _;
 
     let target_dir = resolve_fetch_dir(options.dir.as_deref(), configured_dir.as_deref())?;
-    let preset = kmet_command_summary::ModelPreset {
-        repo_id: options.repo,
-        revision: options.revision,
-        remote_model_file: options.remote_file,
-        model_file: options.model_file,
+    let default_preset = kmet_command_summary::ModelPreset::default();
+    let custom_single = options.repo != default_preset.repo_id
+        || options.remote_file != default_preset.remote_model_file
+        || options.model_file != default_preset.model_file;
+    let preset = if custom_single {
+        kmet_command_summary::ModelPreset::single_file(
+            options.repo,
+            options.revision,
+            options.remote_file,
+            options.model_file,
+        )
+    } else {
+        kmet_command_summary::ModelPreset {
+            repo_id: options.repo,
+            revision: options.revision,
+            remote_model_file: options.remote_file,
+            model_file: options.model_file,
+            ..default_preset
+        }
     };
     let show_progress = !options.quiet;
     let preset_for_task = preset.clone();
@@ -621,6 +726,27 @@ mod tests {
             effective_model_dir(&explicit),
             Some(std::path::PathBuf::from("/custom/model"))
         );
+    }
+
+    #[test]
+    fn parses_daemon_command_from_line_and_args() {
+        assert_eq!(
+            parse_daemon_command(&CommandSpec::Line(
+                "\"/opt/my kmet\" summaryd --config /tmp/c.json".into()
+            ))
+            .unwrap(),
+            vec!["/opt/my kmet", "summaryd", "--config", "/tmp/c.json"]
+        );
+        assert_eq!(
+            parse_daemon_command(&CommandSpec::Args(vec![
+                "/usr/bin/kmet".into(),
+                "summaryd".into()
+            ]))
+            .unwrap(),
+            vec!["/usr/bin/kmet", "summaryd"]
+        );
+        assert!(parse_daemon_command(&CommandSpec::Line(String::new())).is_err());
+        assert!(parse_daemon_command(&CommandSpec::Args(Vec::new())).is_err());
     }
 
     #[test]

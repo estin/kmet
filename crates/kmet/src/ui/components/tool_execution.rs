@@ -37,7 +37,12 @@ pub(crate) fn text(
         .map(str::trim)
         .filter(|summary| !summary.is_empty());
     let description = if let Some(summary) = summary {
-        format!("{}: {}", tool.name, truncate_to_width(summary, 72))
+        let text = if expanded {
+            summary.to_string()
+        } else {
+            truncate_to_width(summary, 72)
+        };
+        format!("{}: {}", tool.name, text)
     } else if first_line.trim().is_empty() {
         tool.name.clone()
     } else {

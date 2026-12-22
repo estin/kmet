@@ -67,8 +67,15 @@ pub fn fetch_model(
 ) -> Result<FetchResult, SummaryError> {
     validate_local_file_name(&preset.model_file)?;
     std::fs::create_dir_all(target_dir)?;
-    let mut files = Vec::with_capacity(3);
-    for (remote_file, local_name) in preset.files() {
+    let preset_files = preset.files();
+    let mut files = Vec::with_capacity(preset_files.len());
+    if !preset.fetch_tokenizer_json {
+        let stale = target_dir.join("tokenizer.json");
+        if stale.is_file() {
+            let _ = std::fs::remove_file(stale);
+        }
+    }
+    for (remote_file, local_name) in preset_files {
         let path = fetch_model_file_as(
             &preset.repo_id,
             &preset.revision,

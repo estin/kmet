@@ -46,10 +46,7 @@ pub async fn run_daemon(
     remove_stale_socket(&socket_path)?;
     let listener = UnixListener::bind(&socket_path)?;
     crate::socket::restrict_socket(&socket_path)?;
-    eprintln!(
-        "kmet-command-summaryd: listening on {}",
-        socket_path.display()
-    );
+    eprintln!("kmet summaryd: listening on {}", socket_path.display());
     let state = Arc::new(DaemonState {
         identity: config.daemon_identity(),
         model_name: config.request_model().to_owned(),

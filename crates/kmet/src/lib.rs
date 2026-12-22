@@ -3379,9 +3379,11 @@ Kmet - terminal coding agent
 Usage:
   kmet [options] [prompt]
   kmet -p [options] [prompt]
+  kmet summaryd [options]
   kmet command-summary fetch [options]
 
 Subcommands:
+  summaryd                     Run the shared command summary daemon
   command-summary fetch        Download the ONNX model for local/daemon command summaries
 
 Options:
@@ -3394,6 +3396,18 @@ Options:
   -h, --help                   Show this help
 ";
 
+const SUMMARYD_HELP: &str = "\
+Run the shared command summary daemon
+
+Usage:
+  kmet summaryd [--socket <path>] [--config <path>]
+
+Options:
+  --socket <path>              Unix socket path (default: config socket_path or $XDG_RUNTIME_DIR/kmet/command-summary.sock)
+  --config <path>              JSON SummaryConfig file (default: KMET_COMMAND_SUMMARY_DAEMON_CONFIG)
+  -h, --help                   Show this help
+";
+
 const COMMAND_SUMMARY_FETCH_HELP: &str = "\
 Download an ONNX model for local or daemon command summaries
 
@@ -3402,10 +3416,10 @@ Usage:
 
 Options:
   --dir <path>                 Target model directory (default: [command_summary].model_dir or ~/.cache/kmet/command-summary-model)
-  --repo <repo-id>             Hugging Face repo (default: onnx-community/SmolLM2-135M-Instruct-ONNX)
+  --repo <repo-id>             Hugging Face repo (default: Mitchins/codet5-small-terminal-describer-ONNX)
   --revision <rev>             Hugging Face revision (default: main)
-  --remote-file <path>         Remote ONNX file path in repo (default: onnx/model_q4f16.onnx)
-  --model-file <name>          Local ONNX filename in target dir (default: model_q4f16.onnx)
+  --remote-file <path>         Remote ONNX file path in repo (default: int8/encoder_model.onnx)
+  --model-file <name>          Local ONNX filename in target dir (default: encoder_model.onnx)
   --quiet                      Disable download progress output
   -h, --help                   Show this help
 ";
@@ -3419,9 +3433,49 @@ struct Cli {
     print: bool,
     prompt: Option<String>,
     output_format: OutputFormat,
+    summaryd: Option<command_summary::SummarydOptions>,
     command_summary_fetch: Option<command_summary::FetchModelOptions>,
     version: bool,
     help: bool,
+}
+
+fn parse_summaryd_cli(
+    mut args: impl Iterator<Item = String>,
+) -> Result<command_summary::SummarydOptions> {
+    let mut options = command_summary::SummarydOptions::default();
+    while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--socket=") {
+            if value.is_empty() {
+                bail!("--socket needs a path");
+            }
+            options.socket = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--config=") {
+            if value.is_empty() {
+                bail!("--config needs a path");
+            }
+            options.config = Some(PathBuf::from(value));
+            continue;
+        }
+        match arg.as_str() {
+            "--socket" => {
+                let Some(value) = args.next() else {
+                    bail!("--socket needs a path");
+                };
+                options.socket = Some(PathBuf::from(value));
+            }
+            "--config" => {
+                let Some(value) = args.next() else {
+                    bail!("--config needs a path");
+                };
+                options.config = Some(PathBuf::from(value));
+            }
+            "-h" | "--help" => options.help = true,
+            other => bail!("Unknown argument for summaryd: {other}"),
+        }
+    }
+    Ok(options)
 }
 
 fn parse_command_summary_cli(
@@ -3509,6 +3563,11 @@ fn set_prompt(cli: &mut Cli, value: String) -> Result<()> {
 fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
     let mut cli = Cli::default();
     let mut args = args.into_iter().peekable();
+    if args.peek().map(String::as_str) == Some("summaryd") {
+        let _ = args.next();
+        cli.summaryd = Some(parse_summaryd_cli(args)?);
+        return Ok(cli);
+    }
     if args.peek().map(String::as_str) == Some("command-summary") {
         let _ = args.next();
         cli.command_summary_fetch = Some(parse_command_summary_cli(args)?);
@@ -3744,6 +3803,15 @@ pub async fn run() -> Result<()> {
         stdout.write_all(HELP.as_bytes())?;
         stdout.flush()?;
         return Ok(());
+    }
+    if let Some(summaryd_options) = cli.summaryd {
+        if summaryd_options.help {
+            let mut stdout = std::io::stdout();
+            stdout.write_all(SUMMARYD_HELP.as_bytes())?;
+            stdout.flush()?;
+            return Ok(());
+        }
+        return command_summary::run_summaryd(summaryd_options).await;
     }
     if let Some(fetch_options) = cli.command_summary_fetch {
         if fetch_options.help {
@@ -4588,12 +4656,58 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_summaryd_subcommand() -> Result<()> {
+        let cli = parse_cli(["summaryd"].map(str::to_string))?;
+        let summaryd = cli.summaryd.context("expected summaryd options")?;
+        assert_eq!(summaryd, command_summary::SummarydOptions::default());
+
+        let cli = parse_cli(
+            [
+                "summaryd",
+                "--socket",
+                "/tmp/command-summary.sock",
+                "--config=/tmp/config.json",
+            ]
+            .map(str::to_string),
+        )?;
+        let summaryd = cli.summaryd.context("expected custom summaryd options")?;
+        assert_eq!(
+            summaryd.socket.as_deref(),
+            Some(Path::new("/tmp/command-summary.sock"))
+        );
+        assert_eq!(
+            summaryd.config.as_deref(),
+            Some(Path::new("/tmp/config.json"))
+        );
+        assert!(!summaryd.help);
+
+        let cli = parse_cli(["summaryd", "--socket=/tmp/other.sock"].map(str::to_string))?;
+        assert_eq!(
+            cli.summaryd.and_then(|options| options.socket).as_deref(),
+            Some(Path::new("/tmp/other.sock"))
+        );
+        let help_cli = parse_cli(["summaryd", "--help"].map(str::to_string))?;
+        assert!(help_cli.summaryd.is_some_and(|options| options.help));
+        assert!(parse_cli(["summaryd", "--bogus"].map(str::to_string)).is_err());
+        assert!(parse_cli(["summaryd", "--socket"].map(str::to_string)).is_err());
+        assert!(parse_cli(["summaryd", "--config="].map(str::to_string)).is_err());
+
+        let prompt_cli = parse_cli(["--", "summaryd"].map(str::to_string))?;
+        assert_eq!(prompt_cli.summaryd, None);
+        assert_eq!(prompt_cli.prompt.as_deref(), Some("summaryd"));
+        Ok(())
+    }
+
+    #[test]
     fn cli_parses_command_summary_fetch_subcommand() -> Result<()> {
         let cli = parse_cli(["command-summary", "fetch"].map(str::to_string))?;
         let fetch = cli
             .command_summary_fetch
             .context("expected command-summary fetch options")?;
         assert_eq!(fetch, command_summary::FetchModelOptions::default());
+        assert_eq!(fetch.repo, "Mitchins/codet5-small-terminal-describer-ONNX");
+        assert_eq!(fetch.remote_file, "int8/encoder_model.onnx");
+        assert_eq!(fetch.model_file, "encoder_model.onnx");
 
         let cli = parse_cli(
             [
@@ -9198,6 +9312,81 @@ mod tests {
                 kind: EntryKind::Tool(tool)
             }) if tool.summary.as_deref() == Some("Run workspace tests")
         ));
+    }
+
+    #[test]
+    fn tool_summary_notice_renders_while_turn_is_still_running() -> Result<()> {
+        let mut app = test_app();
+        let session_id = Id::ses();
+        app.active_session = Some(session_id);
+        app.session_name = Some("Session".into());
+        app.session_title_source = SessionTitleSource::Explicit;
+        app.state = RunState::ExecutingTool;
+        app.entries.push(Entry {
+            kind: EntryKind::Tool(ToolEntry {
+                id: "tool-1".into(),
+                name: "Bash".into(),
+                command: "sleep 10s".into(),
+                summary: None,
+                output: String::new(),
+                status: ToolStatus::Running,
+                duration: None,
+                expanded: None,
+                started: Some(Instant::now()),
+            }),
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 20))?;
+        let before = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(before.contains("Bash: sleep 10s"));
+        assert!(!before.contains("Bash: Sleep 10 seconds"));
+
+        let action = handle_client_event(
+            &mut app,
+            ClientEvent::Notice(Notice::ToolSummary {
+                session_id,
+                tool_use_id: "tool-1".into(),
+                summary: "Sleep 10 seconds".into(),
+            }),
+        );
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.state, RunState::ExecutingTool);
+
+        let after = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(after.contains("Bash: Sleep 10 seconds"));
+        assert!(after.contains("sleep 10s"));
+        Ok(())
+    }
+
+    #[test]
+    fn long_tool_summary_truncates_compact_and_expands_full_width() -> Result<()> {
+        let mut app = test_app();
+        let long_summary = "Sleep for ten seconds while preserving every repeated word in the expanded summary line";
+        app.entries.push(Entry {
+            kind: EntryKind::Tool(ToolEntry {
+                id: "tool-1".into(),
+                name: "Bash".into(),
+                command: "sleep 10s".into(),
+                summary: Some(long_summary.into()),
+                output: String::new(),
+                status: ToolStatus::Completed,
+                duration: None,
+                expanded: None,
+                started: None,
+            }),
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(220, 12))?;
+        let compact = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(compact.contains("Bash: Sleep for ten seconds"));
+        assert!(compact.contains('…'));
+        assert!(!compact.contains("expanded summary line"));
+
+        app.expanded_output = true;
+        let expanded = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(expanded.contains(&format!("Bash: {long_summary}")));
+        assert!(expanded.contains("Sleep for ten seconds while preserving every repeated word"));
+        Ok(())
     }
 
     #[test]

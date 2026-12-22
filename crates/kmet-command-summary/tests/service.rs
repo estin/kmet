@@ -131,7 +131,7 @@ async fn invalid_outputs_and_limits() {
         Err(SummaryError::ShellLike)
     );
 
-    let engine = MockEngine::with_fixed("short");
+    let engine = MockEngine::with_fixed("short summary longer than legacy max_chars");
     let mut cfg = config(SummaryMode::Local);
     cfg.limits = Limits {
         max_chars: 3,
@@ -140,7 +140,7 @@ async fn invalid_outputs_and_limits() {
     let service = SummaryService::new(cfg, engine.clone());
     assert_eq!(
         service.summarize("ls", None).await,
-        Err(SummaryError::TooLong { len: 5, max: 3 })
+        Ok("short summary longer than legacy max_chars".to_owned())
     );
 
     let service = SummaryService::new(SummaryConfig::default(), MockEngine::new());

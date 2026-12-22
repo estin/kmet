@@ -98,6 +98,14 @@ pub struct Settings {
     pub command_summary: CommandSummarySettings,
 }
 
+/// A command line or argument list from settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CommandSpec {
+    Line(String),
+    Args(Vec<String>),
+}
+
 /// One keybinding target in `[keys]`: a command, a command list, or a nested key chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -275,6 +283,9 @@ pub struct CommandSummarySettings {
     pub mode: String,
     /// Local directory with the ONNX model and `tokenizer.json`.
     pub model_dir: Option<PathBuf>,
+    /// Prompt template required by the model: `codet5` (default), `chatml`, or `plain`.
+    #[builder(default = "codet5")]
+    pub prompt_template: String,
     /// Base URL for an external OpenAI-compatible HTTP endpoint (`mode = "http"`).
     pub base_url: Option<String>,
     /// Optional API key sent as `Authorization: Bearer <key>` for `mode = "http"`.
@@ -282,20 +293,19 @@ pub struct CommandSummarySettings {
     /// Optional model name sent in `/v1/chat/completions` requests.
     pub model: Option<String>,
     /// Total request deadline in milliseconds.
-    #[builder(default = 750)]
+    #[builder(default = 2_000)]
     pub timeout_ms: u64,
     /// Maximum tokenizer input length.
-    #[builder(default = 256)]
+    #[builder(default = 512)]
     pub max_input_tokens: usize,
     /// Maximum generated summary tokens.
     #[builder(default = 24)]
     pub max_new_tokens: usize,
-    /// Maximum summary length in characters.
+    /// Legacy summary length limit accepted for configuration compatibility; no longer enforced.
     #[builder(default = 60)]
     pub max_chars: usize,
-    /// ONNX Runtime worker threads.
-    #[builder(default = 1)]
-    pub worker_threads: usize,
+    /// Optional ONNX Runtime worker threads. Unset uses one third of available CPUs.
+    pub worker_threads: Option<usize>,
     /// Explicit daemon Unix socket path.
     pub socket_path: Option<PathBuf>,
     /// Only summarize commands that ran at least this many seconds.
@@ -307,6 +317,10 @@ pub struct CommandSummarySettings {
     /// How long to pause summarization after a slow request.
     #[builder(default = 300)]
     pub pause_after_slow_secs: u64,
+    /// Optional daemon command override, for example `"kmet summaryd"` or `["/path/kmet", "summaryd"]`.
+    pub daemon_command: Option<CommandSpec>,
+    /// Optional path to the ONNX Runtime dynamic library (`libonnxruntime.so`).
+    pub onnxruntime_lib: Option<PathBuf>,
 }
 
 impl CommandSummarySettings {
@@ -450,18 +464,22 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn command_summary_defaults_and_overrides() -> bonfig::Result<()> {
         let defaults = Settings::default();
         assert!(!defaults.command_summary.enabled);
         assert_eq!(defaults.command_summary.mode, "disabled");
-        assert_eq!(defaults.command_summary.timeout_ms, 750);
-        assert_eq!(defaults.command_summary.max_input_tokens, 256);
+        assert_eq!(defaults.command_summary.prompt_template, "codet5");
+        assert_eq!(defaults.command_summary.timeout_ms, 2_000);
+        assert_eq!(defaults.command_summary.max_input_tokens, 512);
         assert_eq!(defaults.command_summary.max_new_tokens, 24);
         assert_eq!(defaults.command_summary.max_chars, 60);
-        assert_eq!(defaults.command_summary.worker_threads, 1);
+        assert_eq!(defaults.command_summary.worker_threads, None);
         assert_eq!(defaults.command_summary.min_command_duration_secs, 3);
         assert_eq!(defaults.command_summary.slow_inference_ms, 1500);
         assert_eq!(defaults.command_summary.pause_after_slow_secs, 300);
+        assert_eq!(defaults.command_summary.daemon_command, None);
+        assert_eq!(defaults.command_summary.onnxruntime_lib, None);
         assert!(!defaults.command_summary.is_active());
 
         let settings = Settings::from_toml(
@@ -472,6 +490,7 @@ model = "m"
 enabled = true
 mode = "daemon"
 model_dir = "/models/smollm2"
+prompt_template = "plain"
 timeout_ms = 500
 max_input_tokens = 128
 max_new_tokens = 16
@@ -481,6 +500,8 @@ socket_path = "/run/user/1000/kmet/command-summary.sock"
 min_command_duration_secs = 4
 slow_inference_ms = 900
 pause_after_slow_secs = 120
+daemon_command = "/opt/kmet summaryd"
+onnxruntime_lib = "/opt/onnxruntime/lib/libonnxruntime.so"
 "#,
         )?;
         let summary = &settings.command_summary;
@@ -490,14 +511,36 @@ pause_after_slow_secs = 120
             summary.model_dir.as_deref(),
             Some(std::path::Path::new("/models/smollm2"))
         );
+        assert_eq!(summary.prompt_template, "plain");
         assert_eq!(summary.timeout_ms, 500);
         assert_eq!(summary.max_input_tokens, 128);
         assert_eq!(summary.max_new_tokens, 16);
         assert_eq!(summary.max_chars, 40);
-        assert_eq!(summary.worker_threads, 2);
+        assert_eq!(summary.worker_threads, Some(2));
         assert!(summary.socket_path.is_some());
         assert_eq!(summary.min_command_duration_secs, 4);
         assert_eq!(summary.slow_inference_ms, 900);
+        assert_eq!(
+            summary.daemon_command,
+            Some(CommandSpec::Line("/opt/kmet summaryd".into()))
+        );
+        assert_eq!(
+            summary.onnxruntime_lib.as_deref(),
+            Some(std::path::Path::new(
+                "/opt/onnxruntime/lib/libonnxruntime.so"
+            ))
+        );
+
+        let array_command = Settings::from_toml(
+            "model = \"m\"\n[command_summary]\ndaemon_command = [\"/opt/kmet\", \"summaryd\"]",
+        )?;
+        assert_eq!(
+            array_command.command_summary.daemon_command,
+            Some(CommandSpec::Args(vec![
+                "/opt/kmet".into(),
+                "summaryd".into()
+            ]))
+        );
 
         let http_toml = r#"
 model = "m"

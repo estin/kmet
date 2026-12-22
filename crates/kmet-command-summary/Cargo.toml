@@ -9,11 +9,6 @@ description = "Short local summaries for Bash commands, with an optional shared 
 name = "kmet_command_summary"
 path = "src/lib.rs"
 
-[[bin]]
-name = "kmet-command-summaryd"
-path = "src/bin/kmet-command-summaryd.rs"
-required-features = ["inference"]
-
 [features]
 default = []
 # Local ONNX inference. Off by default so normal builds and CI do not need ONNX Runtime.
@@ -46,7 +41,3 @@ expect_used = "deny"
 panic = "deny"
 missing_errors_doc = { level = "allow", priority = 1 }
 missing_panics_doc = { level = "allow", priority = 1 }
-
-[[bin]]
-name = "kmet-command-summary-probe"
-path = "src/bin/kmet-command-summary-probe.rs"
