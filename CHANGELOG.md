@@ -2,6 +2,14 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.4.0 (2026-12-22)
+
+### Features
+
+- **kmet:** Add optional Bash command summaries with local, daemon, and HTTP modes
+- **kmet:** Update TUI status line when git branch changes
+- **kmet:** Add command-summary model fetch command
+
 ## v0.3.0 (2026-12-21)
 
 ### Features
