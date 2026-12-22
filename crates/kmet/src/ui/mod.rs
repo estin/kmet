@@ -27,11 +27,9 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     let max_widget_height = frame.area().height / 2;
     let widget_height = if let Some(widget) = app.widget.as_ref() {
         widget.desired_height(max_widget_height)
-    } else if !app.is_busy() {
+    } else {
         app.suggest
             .desired_height(&app.input, &app.skills, max_widget_height)
-    } else {
-        0
     };
     let full_pane_widget = app
         .widget
@@ -69,7 +67,7 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
                 | InteractiveWidget::Mcp(_)
                 | InteractiveWidget::Popup(_) => {}
             }
-        } else if !app.is_busy() {
+        } else {
             components::suggestions::draw(
                 frame,
                 area,

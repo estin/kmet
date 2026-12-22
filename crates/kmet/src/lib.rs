@@ -806,7 +806,7 @@ impl App {
     }
 
     pub(crate) fn inline_slash_hint(&self) -> Option<String> {
-        if self.widget.is_some() || self.is_busy() || self.cursor != self.input.len() {
+        if self.widget.is_some() || self.cursor != self.input.len() {
             return None;
         }
         self.suggest.inline_hint(&self.input, &self.skills)
@@ -1277,19 +1277,13 @@ impl App {
             return self.handle_widget_key(key);
         }
         let had_pending = !self.pending_keys.is_empty();
-        if !had_pending
-            && !self.is_busy()
-            && let Some(action) = self.handle_suggest_key(key)
-        {
+        if !had_pending && let Some(action) = self.handle_suggest_key(key) {
             return action;
         }
         if let Some(action) = self.dispatch_sequence_key(key, KeyContext::Composer) {
             return action;
         }
-        if had_pending
-            && !self.is_busy()
-            && let Some(action) = self.handle_suggest_key(key)
-        {
+        if had_pending && let Some(action) = self.handle_suggest_key(key) {
             return action;
         }
         if !key.modifiers.contains(KeyModifiers::CONTROL)
@@ -8863,6 +8857,32 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn slash_logs_keeps_suggestions_while_busy() -> Result<()> {
+        let mut app = busy_app_with_turn();
+        app.set_input("/log".into());
+
+        let backend = ratatui::backend::TestBackend::new(90, 20);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer().clone();
+        let rendered: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Commands (1)"));
+        assert!(rendered.contains("/logs"));
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.input, "/logs");
         Ok(())
     }
 
