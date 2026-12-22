@@ -332,11 +332,23 @@ slow_inference_ms = 1500
 pause_after_slow_secs = 300
 ```
 
-`local` mode loads one ONNX model and tokenizer per Kmet process. `daemon`
-mode sends OpenAI `/v1/chat/completions` requests to a shared
-`kmet-command-summaryd` process over a Unix socket under
-`$XDG_RUNTIME_DIR/kmet/`, starts it on first use, and keeps one model and one
-shared cache for all Kmet processes. `http` mode sends `/v1/chat/completions`
+To download the default small ONNX model
+(`onnx-community/SmolLM2-135M-Instruct-ONNX`, `onnx/model_q4f16.onnx`) into
+`~/.cache/kmet/command-summary-model` (or `[command_summary].model_dir`), build
+with `command-summary-fetch` (also included in `local-command-summaries`) and
+run:
+
+```bash
+cargo run -p kmet --features command-summary-fetch -- command-summary fetch
+```
+
+`local` and `daemon` modes default `model_dir` to
+`$XDG_CACHE_HOME/kmet/command-summary-model` (or
+`~/.cache/kmet/command-summary-model`) when unset. `local` mode loads one ONNX
+model and tokenizer per Kmet process. `daemon` mode sends OpenAI
+`/v1/chat/completions` requests to a shared `kmet-command-summaryd` process
+over a Unix socket under `$XDG_RUNTIME_DIR/kmet/`, starts it on first use, and
+keeps one model and one shared cache for all Kmet processes. `http` mode sends `/v1/chat/completions`
 requests to an external OpenAI-compatible HTTP endpoint configured with
 `base_url`, optional `api_key`, and optional `model`. Kmet summarizes only
 commands that run at least `min_command_duration_secs`, measures request

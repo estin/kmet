@@ -1,7 +1,73 @@
 //! Configuration for command summaries and the shared daemon.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+/// Default ONNX model filename inside `model_dir`.
+pub const DEFAULT_MODEL_FILE: &str = "model_q4f16.onnx";
+/// Default Hugging Face repository for local and daemon command summaries.
+pub const DEFAULT_MODEL_REPO: &str = "onnx-community/SmolLM2-135M-Instruct-ONNX";
+/// Default Hugging Face revision for the default command summary model.
+pub const DEFAULT_MODEL_REVISION: &str = "main";
+/// Default remote ONNX file path inside [`DEFAULT_MODEL_REPO`].
+pub const DEFAULT_MODEL_REMOTE_FILE: &str = "onnx/model_q4f16.onnx";
+
+/// Hugging Face source and local filename for a downloadable command summary model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPreset {
+    /// Hugging Face repository id (for example `onnx-community/SmolLM2-135M-Instruct-ONNX`).
+    pub repo_id: String,
+    /// Hugging Face branch, tag, or commit revision.
+    pub revision: String,
+    /// Remote ONNX file path inside the repository (for example `onnx/model_q4f16.onnx`).
+    pub remote_model_file: String,
+    /// Local ONNX filename saved inside `model_dir`.
+    pub model_file: String,
+}
+
+impl Default for ModelPreset {
+    fn default() -> Self {
+        Self {
+            repo_id: DEFAULT_MODEL_REPO.to_owned(),
+            revision: DEFAULT_MODEL_REVISION.to_owned(),
+            remote_model_file: DEFAULT_MODEL_REMOTE_FILE.to_owned(),
+            model_file: DEFAULT_MODEL_FILE.to_owned(),
+        }
+    }
+}
+
+impl ModelPreset {
+    /// Remote repository paths and their local target filenames inside `model_dir`.
+    #[must_use]
+    pub fn files(&self) -> [(&str, &str); 3] {
+        [
+            (self.remote_model_file.as_str(), self.model_file.as_str()),
+            ("tokenizer.json", "tokenizer.json"),
+            ("config.json", "config.json"),
+        ]
+    }
+}
+
+/// Default model directory under the user cache directory.
+#[must_use]
+pub fn default_model_dir() -> Option<PathBuf> {
+    default_model_dir_from(
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn default_model_dir_from(xdg_cache: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    xdg_cache
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })
+        .map(|base| base.join("kmet").join("command-summary-model"))
+}
 
 use serde::{Deserialize, Serialize};
 use sha2_stub::fingerprint;
@@ -137,7 +203,7 @@ impl Default for SummaryConfig {
             enabled: false,
             mode: SummaryMode::Disabled,
             model_dir: None,
-            model_file: "model_q4f16.onnx".to_owned(),
+            model_file: DEFAULT_MODEL_FILE.to_owned(),
             limits: Limits::default(),
             worker_threads: 1,
             socket_path: None,
@@ -347,5 +413,37 @@ mod tests {
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("sk-secret-value"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+    #[test]
+    fn default_model_preset_targets_smollm2_onnx() {
+        let preset = ModelPreset::default();
+        assert_eq!(preset.repo_id, DEFAULT_MODEL_REPO);
+        assert_eq!(preset.revision, DEFAULT_MODEL_REVISION);
+        assert_eq!(preset.remote_model_file, DEFAULT_MODEL_REMOTE_FILE);
+        assert_eq!(preset.model_file, DEFAULT_MODEL_FILE);
+        assert_eq!(
+            preset.files(),
+            [
+                ("onnx/model_q4f16.onnx", "model_q4f16.onnx"),
+                ("tokenizer.json", "tokenizer.json"),
+                ("config.json", "config.json"),
+            ]
+        );
+    }
+
+    #[test]
+    fn default_model_dir_prefers_xdg_cache_then_home() {
+        assert_eq!(
+            default_model_dir_from(
+                Some(OsStr::new("/tmp/xdg-cache")),
+                Some(OsStr::new("/home/u"))
+            ),
+            Some(PathBuf::from("/tmp/xdg-cache/kmet/command-summary-model"))
+        );
+        assert_eq!(
+            default_model_dir_from(Some(OsStr::new("")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.cache/kmet/command-summary-model"))
+        );
+        assert_eq!(default_model_dir_from(None, None), None);
     }
 }

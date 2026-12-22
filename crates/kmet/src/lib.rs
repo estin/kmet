@@ -3325,6 +3325,10 @@ Kmet - terminal coding agent
 Usage:
   kmet [options] [prompt]
   kmet -p [options] [prompt]
+  kmet command-summary fetch [options]
+
+Subcommands:
+  command-summary fetch        Download the ONNX model for local/daemon command summaries
 
 Options:
   -p, --print                  Run one prompt without the TUI
@@ -3333,6 +3337,22 @@ Options:
   --continue                   Resume the latest session for this directory
   --no-sessions                Disable session persistence
   -V, --version                Show the version
+  -h, --help                   Show this help
+";
+
+const COMMAND_SUMMARY_FETCH_HELP: &str = "\
+Download an ONNX model for local or daemon command summaries
+
+Usage:
+  kmet command-summary fetch [options]
+
+Options:
+  --dir <path>                 Target model directory (default: [command_summary].model_dir or ~/.cache/kmet/command-summary-model)
+  --repo <repo-id>             Hugging Face repo (default: onnx-community/SmolLM2-135M-Instruct-ONNX)
+  --revision <rev>             Hugging Face revision (default: main)
+  --remote-file <path>         Remote ONNX file path in repo (default: onnx/model_q4f16.onnx)
+  --model-file <name>          Local ONNX filename in target dir (default: model_q4f16.onnx)
+  --quiet                      Disable download progress output
   -h, --help                   Show this help
 ";
 
@@ -3345,8 +3365,83 @@ struct Cli {
     print: bool,
     prompt: Option<String>,
     output_format: OutputFormat,
+    command_summary_fetch: Option<command_summary::FetchModelOptions>,
     version: bool,
     help: bool,
+}
+
+fn parse_command_summary_cli(
+    mut args: impl Iterator<Item = String>,
+) -> Result<command_summary::FetchModelOptions> {
+    let mut options = command_summary::FetchModelOptions::default();
+    match args.next().as_deref() {
+        None | Some("-h" | "--help") => {
+            options.help = true;
+            return Ok(options);
+        }
+        Some("fetch") => {}
+        Some(other) => {
+            bail!("Unknown command-summary subcommand: {other} (expected `fetch`)");
+        }
+    }
+    while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--dir=") {
+            options.dir = Some(PathBuf::from(value));
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--repo=") {
+            options.repo = value.to_string();
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--revision=") {
+            options.revision = value.to_string();
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--remote-file=") {
+            options.remote_file = value.to_string();
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--model-file=") {
+            options.model_file = value.to_string();
+            continue;
+        }
+        match arg.as_str() {
+            "--dir" => {
+                let Some(value) = args.next() else {
+                    bail!("--dir needs a directory path");
+                };
+                options.dir = Some(PathBuf::from(value));
+            }
+            "--repo" => {
+                let Some(value) = args.next() else {
+                    bail!("--repo needs a Hugging Face repository id");
+                };
+                options.repo = value;
+            }
+            "--revision" => {
+                let Some(value) = args.next() else {
+                    bail!("--revision needs a git ref or commit");
+                };
+                options.revision = value;
+            }
+            "--remote-file" => {
+                let Some(value) = args.next() else {
+                    bail!("--remote-file needs a file path in the repo");
+                };
+                options.remote_file = value;
+            }
+            "--model-file" => {
+                let Some(value) = args.next() else {
+                    bail!("--model-file needs a local filename");
+                };
+                options.model_file = value;
+            }
+            "--quiet" => options.quiet = true,
+            "-h" | "--help" => options.help = true,
+            other => bail!("Unknown argument for command-summary fetch: {other}"),
+        }
+    }
+    Ok(options)
 }
 
 fn set_prompt(cli: &mut Cli, value: String) -> Result<()> {
@@ -3359,7 +3454,12 @@ fn set_prompt(cli: &mut Cli, value: String) -> Result<()> {
 
 fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
     let mut cli = Cli::default();
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    if args.peek().map(String::as_str) == Some("command-summary") {
+        let _ = args.next();
+        cli.command_summary_fetch = Some(parse_command_summary_cli(args)?);
+        return Ok(cli);
+    }
     let mut positional_only = false;
     while let Some(arg) = args.next() {
         if positional_only {
@@ -3590,6 +3690,22 @@ pub async fn run() -> Result<()> {
         stdout.write_all(HELP.as_bytes())?;
         stdout.flush()?;
         return Ok(());
+    }
+    if let Some(fetch_options) = cli.command_summary_fetch {
+        if fetch_options.help {
+            let mut stdout = std::io::stdout();
+            stdout.write_all(COMMAND_SUMMARY_FETCH_HELP.as_bytes())?;
+            stdout.flush()?;
+            return Ok(());
+        }
+        let configured_dir = if fetch_options.dir.is_none() {
+            Settings::load()
+                .ok()
+                .and_then(|settings| settings.command_summary.model_dir)
+        } else {
+            None
+        };
+        return command_summary::run_fetch_model(fetch_options, configured_dir).await;
     }
     let noninteractive = cli.print || cli.prompt.is_some();
     let raw_prompt = if noninteractive {
@@ -4415,6 +4531,68 @@ mod tests {
             .iter()
             .filter(|entry| matches!(entry.kind, EntryKind::QueuedUser { .. }))
             .count()
+    }
+
+    #[test]
+    fn cli_parses_command_summary_fetch_subcommand() -> Result<()> {
+        let cli = parse_cli(["command-summary", "fetch"].map(str::to_string))?;
+        let fetch = cli
+            .command_summary_fetch
+            .context("expected command-summary fetch options")?;
+        assert_eq!(fetch, command_summary::FetchModelOptions::default());
+
+        let cli = parse_cli(
+            [
+                "command-summary",
+                "fetch",
+                "--dir",
+                "/tmp/smol-model",
+                "--repo=onnx-community/SmolLM2-360M-Instruct-ONNX",
+                "--revision",
+                "abc123",
+                "--remote-file=onnx/model_int8.onnx",
+                "--model-file",
+                "model_q4f16.onnx",
+                "--quiet",
+            ]
+            .map(str::to_string),
+        )?;
+        let fetch = cli
+            .command_summary_fetch
+            .context("expected custom command-summary fetch options")?;
+        assert_eq!(fetch.dir.as_deref(), Some(Path::new("/tmp/smol-model")));
+        assert_eq!(fetch.repo, "onnx-community/SmolLM2-360M-Instruct-ONNX");
+        assert_eq!(fetch.revision, "abc123");
+        assert_eq!(fetch.remote_file, "onnx/model_int8.onnx");
+        assert_eq!(fetch.model_file, "model_q4f16.onnx");
+        assert!(fetch.quiet);
+        assert!(!fetch.help);
+
+        let help_cli = parse_cli(["command-summary", "--help"].map(str::to_string))?;
+        assert!(
+            help_cli
+                .command_summary_fetch
+                .is_some_and(|options| options.help)
+        );
+        let fetch_help_cli = parse_cli(["command-summary", "fetch", "-h"].map(str::to_string))?;
+        assert!(
+            fetch_help_cli
+                .command_summary_fetch
+                .is_some_and(|options| options.help)
+        );
+
+        assert!(parse_cli(["command-summary", "unknown"].map(str::to_string)).is_err());
+        assert!(parse_cli(["command-summary", "fetch", "--bogus"].map(str::to_string)).is_err());
+        assert!(parse_cli(["command-summary", "fetch", "--dir"].map(str::to_string)).is_err());
+
+        // Passing `--` or `-p` first still treats `command-summary` as a prompt.
+        let prompt_cli = parse_cli(["--", "command-summary"].map(str::to_string))?;
+        assert_eq!(prompt_cli.command_summary_fetch, None);
+        assert_eq!(prompt_cli.prompt.as_deref(), Some("command-summary"));
+        let print_cli = parse_cli(["-p", "command-summary"].map(str::to_string))?;
+        assert_eq!(print_cli.command_summary_fetch, None);
+        assert_eq!(print_cli.prompt.as_deref(), Some("command-summary"));
+        Ok(())
     }
 
     #[test]

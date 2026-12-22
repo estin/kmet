@@ -115,7 +115,7 @@ impl CommandSummaryHandle {
         SummaryStatus {
             enabled: self.settings.enabled,
             mode: self.settings.mode.clone(),
-            model_dir: self.settings.model_dir.clone(),
+            model_dir: effective_model_dir(&self.settings),
             base_url: self.settings.base_url.clone(),
             model: self.settings.model.clone(),
             socket,
@@ -329,7 +329,7 @@ fn load_client(
     let config = SummaryConfig {
         enabled: settings.enabled,
         mode,
-        model_dir: settings.model_dir.clone(),
+        model_dir: effective_model_dir(settings),
         base_url: settings.base_url.clone(),
         api_key: settings
             .api_key
@@ -351,8 +351,112 @@ fn load_client(
     Ok(Some(client))
 }
 
+pub(crate) fn effective_model_dir(settings: &CommandSummarySettings) -> Option<std::path::PathBuf> {
+    if let Some(dir) = settings.model_dir.clone() {
+        return Some(dir);
+    }
+    match settings.mode.trim() {
+        "local" | "daemon" => kmet_command_summary::default_model_dir(),
+        _ => None,
+    }
+}
+
 pub(crate) fn command_summary_socket_live(path: &Path) -> bool {
     kmet_command_summary::socket::socket_is_live(path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FetchModelOptions {
+    pub(crate) dir: Option<std::path::PathBuf>,
+    pub(crate) repo: String,
+    pub(crate) revision: String,
+    pub(crate) remote_file: String,
+    pub(crate) model_file: String,
+    pub(crate) quiet: bool,
+    pub(crate) help: bool,
+}
+
+impl Default for FetchModelOptions {
+    fn default() -> Self {
+        let preset = kmet_command_summary::ModelPreset::default();
+        Self {
+            dir: None,
+            repo: preset.repo_id,
+            revision: preset.revision,
+            remote_file: preset.remote_model_file,
+            model_file: preset.model_file,
+            quiet: false,
+            help: false,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "command-summary-fetch"))]
+pub(crate) fn resolve_fetch_dir(
+    explicit_dir: Option<&Path>,
+    configured_dir: Option<&Path>,
+) -> anyhow::Result<std::path::PathBuf> {
+    if let Some(dir) = explicit_dir {
+        return Ok(dir.to_path_buf());
+    }
+    if let Some(dir) = configured_dir {
+        return Ok(dir.to_path_buf());
+    }
+    kmet_command_summary::default_model_dir().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Could not determine a default model directory; pass --dir <path> or set XDG_CACHE_HOME/HOME"
+        )
+    })
+}
+
+#[cfg(feature = "command-summary-fetch")]
+pub(crate) async fn run_fetch_model(
+    options: FetchModelOptions,
+    configured_dir: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let target_dir = resolve_fetch_dir(options.dir.as_deref(), configured_dir.as_deref())?;
+    let preset = kmet_command_summary::ModelPreset {
+        repo_id: options.repo,
+        revision: options.revision,
+        remote_model_file: options.remote_file,
+        model_file: options.model_file,
+    };
+    let show_progress = !options.quiet;
+    let preset_for_task = preset.clone();
+    let target_for_task = target_dir.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        kmet_command_summary::fetch::fetch_model(&preset_for_task, &target_for_task, show_progress)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("model fetch task failed: {error}"))?
+    .map_err(|error| anyhow::anyhow!("failed to fetch command summary model: {error}"))?;
+
+    let mut stdout = std::io::stdout();
+    writeln!(
+        stdout,
+        "Fetched {} ({}) into {}",
+        preset.repo_id,
+        preset.revision,
+        result.target_dir.display()
+    )?;
+    for file in &result.files {
+        writeln!(stdout, "  {}", file.display())?;
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
+#[cfg(not(feature = "command-summary-fetch"))]
+#[allow(clippy::unused_async)]
+pub(crate) async fn run_fetch_model(
+    _options: FetchModelOptions,
+    _configured_dir: Option<std::path::PathBuf>,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "Command summary model download requires the `command-summary-fetch` feature. Rebuild kmet with `--features command-summary-fetch` (or `--features local-command-summaries`)."
+    )
 }
 
 #[cfg(test)]
@@ -382,6 +486,7 @@ mod tests {
         let settings = CommandSummarySettings {
             enabled: true,
             mode: "local".to_owned(),
+            model_dir: Some(temp.path().join("missing-model")),
             ..CommandSummarySettings::default()
         };
         let handle = CommandSummaryHandle::new(settings).with_logger(logger);
@@ -484,6 +589,51 @@ mod tests {
             lines
                 .iter()
                 .any(|line| line.contains("ERROR [command_summary] Command summary request failed"))
+        );
+    }
+
+    #[test]
+    fn effective_model_dir_uses_default_for_local_and_daemon() {
+        let daemon = CommandSummarySettings {
+            enabled: true,
+            mode: "daemon".to_owned(),
+            ..CommandSummarySettings::default()
+        };
+        assert_eq!(
+            effective_model_dir(&daemon),
+            kmet_command_summary::default_model_dir()
+        );
+
+        let http = CommandSummarySettings {
+            enabled: true,
+            mode: "http".to_owned(),
+            ..CommandSummarySettings::default()
+        };
+        assert_eq!(effective_model_dir(&http), None);
+
+        let explicit = CommandSummarySettings {
+            enabled: true,
+            mode: "daemon".to_owned(),
+            model_dir: Some(std::path::PathBuf::from("/custom/model")),
+            ..CommandSummarySettings::default()
+        };
+        assert_eq!(
+            effective_model_dir(&explicit),
+            Some(std::path::PathBuf::from("/custom/model"))
+        );
+    }
+
+    #[test]
+    fn resolve_fetch_dir_prefers_explicit_then_configured() {
+        let explicit = Path::new("/explicit/dir");
+        let configured = Path::new("/configured/dir");
+        assert_eq!(
+            resolve_fetch_dir(Some(explicit), Some(configured)).unwrap(),
+            explicit
+        );
+        assert_eq!(
+            resolve_fetch_dir(None, Some(configured)).unwrap(),
+            configured
         );
     }
 }

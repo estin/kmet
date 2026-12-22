@@ -14,8 +14,13 @@ path = "src/main.rs"
 
 [features]
 default = []
+# Optional explicit Hugging Face model downloader for command summaries.
+command-summary-fetch = ["kmet-command-summary/model-fetch"]
 # Optional local Bash command summaries and session auto-naming.
-local-command-summaries = ["kmet-command-summary/inference"]
+local-command-summaries = [
+    "kmet-command-summary/inference",
+    "command-summary-fetch",
+]
 
 [dependencies]
 aho-corasick.workspace = true

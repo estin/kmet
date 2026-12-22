@@ -515,16 +515,4 @@ fn infer_error(error: std::num::TryFromIntError) -> SummaryError {
     SummaryError::Inference(error.to_string())
 }
 
-/// Default model directory under the user cache directory.
-#[must_use]
-pub fn default_model_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|home| PathBuf::from(home).join(".cache"))
-        })
-        .map(|base| base.join("kmet").join("command-summary-model"))
-}
+pub use crate::config::default_model_dir;

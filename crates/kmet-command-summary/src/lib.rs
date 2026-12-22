@@ -20,6 +20,6 @@ pub mod engine;
 pub mod fetch;
 
 pub use client::{CommandSummarizer, SummarizerConfig};
-pub use config::{CacheConfig, Limits, SummaryConfig, SummaryMode};
+pub use config::{CacheConfig, Limits, ModelPreset, SummaryConfig, SummaryMode, default_model_dir};
 pub use error::SummaryError;
 pub use service::SummaryService;
