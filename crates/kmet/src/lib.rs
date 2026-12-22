@@ -75,6 +75,27 @@ use widget::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextUsageDirection {
+    Used,
+    Remaining,
+}
+
+impl ContextUsageDirection {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "used" | "usage" | "ascending" | "forward" | "0-100" | "0..100" | "0_to_100" => {
+                Ok(Self::Used)
+            }
+            "remaining" | "free" | "left" | "descending" | "backward" | "100-0" | "100..0"
+            | "100_to_0" => Ok(Self::Remaining),
+            other => bail!(
+                "unknown context_usage_direction '{other}'; expected 'used' (0% to 100%) or 'remaining' (100% to 0%)"
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunState {
     Idle,
     Thinking,
@@ -334,6 +355,8 @@ pub(crate) struct App {
     pub(crate) project_name: String,
     pub(crate) branch: String,
     pub(crate) context: Option<ContextWindow>,
+    pub(crate) context_limit: Option<u32>,
+    context_usage_direction: ContextUsageDirection,
     pub(crate) usage: Option<Usage>,
     pub(crate) state: RunState,
     pub(crate) streaming: bool,
@@ -396,6 +419,11 @@ impl App {
             Ok(bindings) => (bindings, None),
             Err(error) => (KeyBindings::defaults(), Some(error)),
         };
+        let (context_usage_direction, context_usage_direction_error) =
+            match ContextUsageDirection::parse(&settings.context_usage_direction) {
+                Ok(direction) => (direction, None),
+                Err(error) => (ContextUsageDirection::Used, Some(error)),
+            };
         let mut app = Self {
             base_request,
             project_path: project_path.to_path_buf(),
@@ -408,6 +436,8 @@ impl App {
             project_name,
             branch,
             context: None,
+            context_limit: Some(settings.context_limit).filter(|limit| *limit > 0),
+            context_usage_direction,
             usage: None,
             state: RunState::Idle,
             streaming: false,
@@ -458,6 +488,11 @@ impl App {
         if let Some(error) = keybindings_error {
             app.push_entry(EntryKind::Error(format!(
                 "Keybindings configuration: {error}"
+            )));
+        }
+        if let Some(error) = context_usage_direction_error {
+            app.push_entry(EntryKind::Error(format!(
+                "Context usage direction configuration: {error}"
             )));
         }
         app
@@ -524,7 +559,16 @@ impl App {
         if matches!(self.widget, Some(InteractiveWidget::Queue(_))) {
             self.widget = None;
         }
-        self.context = None;
+        self.context = self
+            .context_limit
+            .filter(|limit| *limit > 0)
+            .map(|limit_tokens| {
+                let estimated = freehand::estimate_messages_tokens(&session.messages);
+                ContextWindow {
+                    used_tokens: u32::try_from(estimated).unwrap_or(u32::MAX),
+                    limit_tokens,
+                }
+            });
         self.usage = None;
         self.state = RunState::Idle;
         self.streaming = false;
@@ -620,13 +664,17 @@ impl App {
     }
 
     pub(crate) fn context_percent(&self) -> u32 {
-        self.context.map_or(0, |context| {
+        let used_percent = self.context.map_or(0, |context| {
             context
                 .used_tokens
                 .saturating_mul(100)
                 .checked_div(context.limit_tokens)
                 .unwrap_or(0)
-        })
+        });
+        match self.context_usage_direction {
+            ContextUsageDirection::Used => used_percent,
+            ContextUsageDirection::Remaining => 100u32.saturating_sub(used_percent),
+        }
     }
 
     pub(crate) fn effort(&self) -> Option<Effort> {
@@ -3027,6 +3075,12 @@ impl App {
             }
             self.model_id.clone_from(&info.model.id);
             self.base_request.model = Some(info.model.id.clone());
+        }
+        if let Some(limit) = info.model.context_limit.filter(|limit| *limit > 0) {
+            self.context_limit = Some(limit);
+            if let Some(context) = self.context.as_mut() {
+                context.limit_tokens = limit;
+            }
         }
         if let Some(effort) = info.model.effort {
             self.base_request.effort = Some(effort);
@@ -5990,6 +6044,90 @@ mod tests {
             )
         ));
         assert_eq!(unknown.base_request.effort, Some(Effort::Low));
+    }
+
+    #[test]
+    fn session_restore_shows_estimated_context_usage() -> Result<()> {
+        let settings = Settings {
+            model: "m".into(),
+            context_limit: 10_000,
+            ..Settings::default()
+        };
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        let messages = vec![Message::user_text("x".repeat(3_000))];
+        let expected = u32::try_from(freehand::estimate_messages_tokens(&messages))?;
+        let loaded = session_store::LoadedSession {
+            meta: session_store::SessionMeta {
+                id: Id::ses(),
+                created_at: Utc::now(),
+                cwd: PathBuf::from("/tmp/kmet"),
+                git_branch: None,
+                provider: "openai".into(),
+                model: "m".into(),
+                effort: None,
+                title: Some("Restored".into()),
+            },
+            last_turn_at: Utc::now(),
+            title: Some("Restored".into()),
+            messages,
+            last_error: None,
+            path: PathBuf::from("/tmp/session.jsonl"),
+        };
+        app.restore_session(&loaded);
+        let context = app.context.context("missing restored context estimate")?;
+        assert_eq!(context.used_tokens, expected);
+        assert_eq!(context.limit_tokens, 10_000);
+        assert!(app.context_percent() > 0);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 12))?;
+        let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains(&format!("{}% ctx", app.context_percent())));
+
+        // Session info arriving after restore can refine the context limit.
+        let mut info = SessionInfo::default();
+        info.model.id = "m".into();
+        info.model.context_limit = Some(20_000);
+        app.on_event_with_parent(Evt::SessionStart(Box::new(info)), None);
+        let updated = app.context.context("context estimate should remain")?;
+        assert_eq!(updated.used_tokens, expected);
+        assert_eq!(updated.limit_tokens, 20_000);
+        Ok(())
+    }
+
+    #[test]
+    fn context_usage_direction_switches_between_used_and_remaining_percent() -> Result<()> {
+        let mut settings = Settings::default();
+        let mut used_app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        used_app.context = Some(ContextWindow {
+            used_tokens: 25_000,
+            limit_tokens: 100_000,
+        });
+        assert_eq!(used_app.context_percent(), 25);
+
+        settings.context_usage_direction = "remaining".into();
+        let mut remaining_app =
+            App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        assert_eq!(remaining_app.context_percent(), 100);
+        remaining_app.context = Some(ContextWindow {
+            used_tokens: 25_000,
+            limit_tokens: 100_000,
+        });
+        assert_eq!(remaining_app.context_percent(), 75);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 12))?;
+        let rendered = render_buffer_text(&mut terminal, &mut remaining_app)?;
+        assert!(rendered.contains("75% ctx"));
+        assert!(!rendered.contains("25% ctx"));
+
+        settings.context_usage_direction = "sideways".into();
+        let invalid = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        assert!(invalid.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Error(text)
+                if text.contains("Context usage direction configuration")
+                    && text.contains("sideways")
+        )));
+        Ok(())
     }
 
     #[test]

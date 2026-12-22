@@ -47,6 +47,9 @@ pub struct Settings {
     /// Fallback model context window size in tokens, used when the provider and catalog do not report one.
     #[builder(default = 1_000_000)]
     pub context_limit: u32,
+    /// Context usage direction in the TUI: `used` counts up from 0% to 100%, `remaining` counts down from 100% to 0%.
+    #[builder(default = "used")]
+    pub context_usage_direction: String,
     /// Bash timeout in seconds.
     #[builder(default = 120)]
     pub bash_timeout_secs: u64,
@@ -426,6 +429,11 @@ mod tests {
         assert_eq!(settings.prompt_symbol, "λ");
         assert_eq!(settings.bash_timeout_secs, 120);
         assert_eq!(settings.context_limit, 1_000_000);
+        assert_eq!(settings.context_usage_direction, "used");
+
+        let remaining =
+            Settings::from_toml("model = \"m\"\ncontext_usage_direction = \"remaining\"")?;
+        assert_eq!(remaining.context_usage_direction, "remaining");
         Ok(())
     }
 

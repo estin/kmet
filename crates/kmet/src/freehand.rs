@@ -1378,6 +1378,13 @@ fn estimate_message_tokens(message: &Message) -> u64 {
     estimate_serialized_tokens(message).saturating_add(4)
 }
 
+pub(crate) fn estimate_messages_tokens(messages: &[Message]) -> u64 {
+    messages
+        .iter()
+        .map(estimate_message_tokens)
+        .fold(0u64, u64::saturating_add)
+}
+
 fn estimate_request_tokens(request: &ChatRequest) -> u64 {
     let system: u64 = request
         .system

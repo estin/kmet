@@ -111,13 +111,17 @@ provider environment variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 `GEMINI_API_KEY`, or `LLM_API_KEY` for `openai-compatible`.
 
 Other settings include `effort`, `max_steps`, `context_limit`,
-`prompt_symbol`, `ascii_symbols`, `herdr`, `bash_timeout_secs`,
-`bash_output_bytes`, `transcript_limit_bytes`, `system_prompt`, `skills`,
-`mcp`, and `retry`.
+`context_usage_direction`, `prompt_symbol`, `ascii_symbols`, `herdr`,
+`bash_timeout_secs`, `bash_output_bytes`, `transcript_limit_bytes`,
+`system_prompt`, `skills`, `mcp`, and `retry`.
 `context_limit` sets the fallback model context window used for the status
-line percentage, defaulting to `1000000`. At startup Kmet also asks the current
-provider's `list_models` endpoint for the model's context limit when available,
-and the models.dev catalog lookup can fill in the limit by canonical model name.
+line percentage, defaulting to `1000000`. `context_usage_direction` sets the
+status line percentage direction: `used` counts up from `0%` to `100%`, while
+`remaining` counts down from `100%` to `0%`. Restored sessions initialize the
+status line with an estimated context usage from the restored messages. At
+startup Kmet also asks the current provider's `list_models` endpoint for the
+model's context limit when available, and the models.dev catalog lookup can
+fill in the limit by canonical model name.
 Before each request Kmet estimates the input tokens and clamps `max_tokens`
 to the remaining window. If the request still does not fit, Kmet stops before
 sending and reports the estimated size. The model is responsible for shortening
