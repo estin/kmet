@@ -32,7 +32,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "syn
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-27", "half"] }
 half = "2"
 tokenizers = "0.22.2"
-hf-hub = "0.4.3"
+hf-hub = { version = "0.4.3", default-features = false, features = ["ureq"] }
 humantime = "2.4"
 humantime-serde = "1.1"
 unicode-width = "0.2"
