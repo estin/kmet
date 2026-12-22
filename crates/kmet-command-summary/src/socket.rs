@@ -1,11 +1,9 @@
 //! Unix socket paths, locks, and daemon process helpers.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::SummaryError;
 
@@ -84,125 +82,76 @@ pub fn restrict_socket(path: &Path) -> Result<(), SummaryError> {
 }
 
 /// Exclusive lifecycle lock held by a running daemon.
+///
+/// The lock uses `flock` on an open file, so the operating system releases it
+/// when the daemon exits. The lock file stays in place; removing lock files
+/// would create a race between processes that open them concurrently.
 #[derive(Debug)]
 pub struct DaemonLock {
-    path: PathBuf,
-    owned: bool,
-}
-
-impl DaemonLock {
-    /// Acquire the lock. Fails when a live process owns it; stale locks are removed.
-    pub fn acquire(socket_path: &Path) -> Result<Self, SummaryError> {
-        let path = lock_path(socket_path);
-        acquire_lock_file(&path, &format!("another daemon holds {}", path.display()))?;
-        Ok(Self { path, owned: true })
-    }
-
-    /// Release the lock immediately.
-    pub fn release(mut self) {
-        self.remove();
-    }
-
-    fn remove(&mut self) {
-        if self.owned {
-            let _ = fs::remove_file(&self.path);
-            self.owned = false;
-        }
-    }
+    file: File,
 }
 
 impl Drop for DaemonLock {
     fn drop(&mut self) {
-        self.remove();
+        let _ = self.file.unlock();
+    }
+}
+
+impl DaemonLock {
+    /// Acquire the lock. Fails when another live process holds it.
+    pub fn acquire(socket_path: &Path) -> Result<Self, SummaryError> {
+        let path = lock_path(socket_path);
+        let file = acquire_lock_file(&path, &format!("another daemon holds {}", path.display()))?;
+        Ok(Self { file })
+    }
+
+    /// Release the lock immediately.
+    pub fn release(self) {
+        drop(self);
     }
 }
 
 /// Startup critical-section lock used when a client launches the daemon.
 #[derive(Debug)]
 pub struct StartupLock {
-    path: PathBuf,
-}
-
-impl StartupLock {
-    /// Acquire the startup lock, removing a stale one.
-    pub fn acquire(socket_path: &Path) -> Result<Self, SummaryError> {
-        let path = socket_path.with_extension("start.lock");
-        acquire_lock_file(&path, "daemon startup in progress")?;
-        Ok(Self { path })
-    }
+    file: File,
 }
 
 impl Drop for StartupLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
 }
 
-fn acquire_lock_file(path: &Path, busy_message: &str) -> Result<(), SummaryError> {
+impl StartupLock {
+    /// Acquire the startup lock. Fails while another client is starting the daemon.
+    pub fn acquire(socket_path: &Path) -> Result<Self, SummaryError> {
+        let path = socket_path.with_extension("start.lock");
+        let file = acquire_lock_file(&path, "daemon startup in progress")?;
+        Ok(Self { file })
+    }
+}
+
+fn acquire_lock_file(path: &Path, busy_message: &str) -> Result<File, SummaryError> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
-    for _ in 0..4 {
-        if try_create_lock_file(path)? {
-            return Ok(());
-        }
-        if lock_owner_alive(path) {
-            return Err(SummaryError::Handshake(busy_message.to_owned()));
-        }
-        let _ = fs::remove_file(path);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(SummaryError::Handshake(busy_message.to_owned())),
+        Err(TryLockError::Error(error)) => Err(error.into()),
     }
-    Err(SummaryError::Handshake(format!(
-        "could not acquire {}",
-        path.display()
-    )))
-}
-
-fn try_create_lock_file(path: &Path) -> Result<bool, SummaryError> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let parent = path
-        .parent()
-        .ok_or_else(|| SummaryError::Handshake("lock path has no parent".to_owned()))?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("lock");
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = parent.join(format!(".{name}.{}.{count}.tmp", std::process::id()));
-    let created = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        writeln!(file, "{}", std::process::id())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = created {
-        let _ = fs::remove_file(&temp);
-        return Err(error.into());
-    }
-    let linked = match fs::hard_link(&temp, path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) => Err(error.into()),
-    };
-    let _ = fs::remove_file(&temp);
-    linked
 }
 
 fn lock_path(socket_path: &Path) -> PathBuf {
     socket_path.with_extension("lock")
-}
-
-fn lock_owner_alive(path: &Path) -> bool {
-    let Ok(contents) = fs::read_to_string(path) else {
-        return false;
-    };
-    let Ok(pid) = contents.trim().parse::<u32>() else {
-        return false;
-    };
-    Path::new("/proc").join(pid.to_string()).exists()
 }
 
 /// Remove a stale socket file. Only call while holding the daemon lock.
@@ -341,6 +290,28 @@ mod tests {
         assert!(
             daemon_command_from(None, Some(&[]), Some(PathBuf::from("/usr/bin/kmet"))).is_err()
         );
+    }
+
+    #[test]
+    fn flock_locks_reject_second_holder_and_recover_after_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("summary.sock");
+
+        let daemon_lock = DaemonLock::acquire(&socket).unwrap();
+        assert!(matches!(
+            DaemonLock::acquire(&socket),
+            Err(SummaryError::Handshake(_))
+        ));
+        drop(daemon_lock);
+        assert!(DaemonLock::acquire(&socket).is_ok());
+
+        let startup_lock = StartupLock::acquire(&socket).unwrap();
+        assert!(matches!(
+            StartupLock::acquire(&socket),
+            Err(SummaryError::Handshake(_))
+        ));
+        drop(startup_lock);
+        assert!(StartupLock::acquire(&socket).is_ok());
     }
 
     #[test]

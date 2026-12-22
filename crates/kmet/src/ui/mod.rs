@@ -268,6 +268,7 @@ fn entry_fingerprint(entry: &Entry) -> u64 {
             tool.id.hash(&mut hasher);
             tool.name.hash(&mut hasher);
             tool.command.hash(&mut hasher);
+            tool.summary.hash(&mut hasher);
             tool.output.hash(&mut hasher);
             let status = match tool.status {
                 ToolStatus::Running => 0u8,

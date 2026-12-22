@@ -327,6 +327,9 @@ impl DaemonClient {
                 Ok(())
             }
             Err(error) => {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.kill().await;
+                }
                 let detail = std::fs::read_to_string(&startup_log)
                     .ok()
                     .map(|text| {

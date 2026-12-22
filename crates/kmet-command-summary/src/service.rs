@@ -81,6 +81,18 @@ impl SummaryService {
         command: &str,
         cwd: Option<&Path>,
     ) -> Result<String, SummaryError> {
+        self.summarize_with_guard(command, cwd, ()).await
+    }
+
+    /// Resolve a command while moving `admission` into the detached inference
+    /// task. The daemon uses this to hold its queue permit until blocking
+    /// inference ends, even if the client disconnects or times out.
+    pub async fn summarize_with_guard<G: Send + 'static>(
+        &self,
+        command: &str,
+        cwd: Option<&Path>,
+        admission: G,
+    ) -> Result<String, SummaryError> {
         if self.config.effective_mode() == SummaryMode::Disabled {
             return Err(SummaryError::Disabled);
         }
@@ -102,7 +114,7 @@ impl SummaryService {
                     return Err(SummaryError::Cancelled);
                 }
             },
-            Lookup::Lead(sender) => self.run_leader(key, command, cwd, sender).await,
+            Lookup::Lead(sender) => self.run_leader(key, command, cwd, sender, admission).await,
         }
     }
 
@@ -124,12 +136,13 @@ impl SummaryService {
         Lookup::Lead(sender)
     }
 
-    async fn run_leader(
+    async fn run_leader<G: Send + 'static>(
         &self,
         key: CacheKey,
         command: &str,
         cwd: Option<&Path>,
         sender: watch::Sender<Option<Outcome>>,
+        admission: G,
     ) -> Outcome {
         let request = InferenceRequest {
             command: command.to_owned(),
@@ -154,7 +167,7 @@ impl SummaryService {
                 sender: task_sender.clone(),
                 finished: false,
             };
-            let outcome = run_inference(engine, request, timeout, max_chars).await;
+            let outcome = run_inference(engine, request, timeout, max_chars, admission).await;
             let now = elapsed_ms(started_at);
             {
                 let mut cache = cache
@@ -228,13 +241,15 @@ impl Drop for InflightGuard {
     }
 }
 
-async fn run_inference(
+async fn run_inference<G: Send + 'static>(
     engine: Arc<dyn Engine>,
     request: InferenceRequest,
     timeout: std::time::Duration,
     max_chars: usize,
+    admission: G,
 ) -> Result<String, SummaryError> {
     let task = tokio::task::spawn_blocking(move || {
+        let _admission = admission;
         let raw = engine.infer(&request)?;
         validate_summary(&request.command, &raw, max_chars)
     });

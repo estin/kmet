@@ -231,7 +231,7 @@ async fn handle_connection(
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
 
-    let Ok(_permit) = Arc::clone(&state.permits).try_acquire_owned() else {
+    let Ok(permit) = Arc::clone(&state.permits).try_acquire_owned() else {
         let (status, reason, envelope) = error_to_http(&SummaryError::Busy);
         let _ = write_http_json_response(&mut write_half, status, reason, &envelope).await;
         return Ok(());
@@ -239,7 +239,9 @@ async fn handle_connection(
 
     let request_id = state.next_completion_id();
     let outcome = tokio::select! {
-        outcome = state.service.summarize(&command, cwd.as_deref()) => outcome,
+        outcome = state
+            .service
+            .summarize_with_guard(&command, cwd.as_deref(), permit) => outcome,
         () = wait_for_disconnect(&mut reader) => {
             return Ok(());
         }

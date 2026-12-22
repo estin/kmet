@@ -561,15 +561,43 @@ where
     Ok(body)
 }
 
+async fn read_line_limited<R>(reader: &mut R, limit: usize) -> Result<String, SummaryError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let (take, found_newline) = available
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or((available.len(), false), |position| (position + 1, true));
+        if line.len().saturating_add(take) > limit {
+            return Err(SummaryError::Protocol(
+                "HTTP chunked line too large".to_owned(),
+            ));
+        }
+        line.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if found_newline {
+            break;
+        }
+    }
+    String::from_utf8(line)
+        .map_err(|_| SummaryError::Protocol("HTTP chunked line is not valid UTF-8".to_owned()))
+}
+
 async fn read_chunked_body<R>(reader: &mut R) -> Result<Vec<u8>, SummaryError>
 where
     R: AsyncBufRead + Unpin,
 {
     let mut body = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let read = reader.read_line(&mut size_line).await?;
-        if read == 0 {
+        let size_line = read_line_limited(reader, MAX_HEADER_BYTES).await?;
+        if size_line.is_empty() {
             return Err(SummaryError::Protocol("truncated chunked body".to_owned()));
         }
         let size_hex = size_line
@@ -582,11 +610,15 @@ where
             .map_err(|_| SummaryError::Protocol(format!("invalid chunk size: {size_hex}")))?;
         if size == 0 {
             // Drain trailing CRLF (and any trailer lines) up to empty line.
+            let mut trailer_bytes = 0usize;
             loop {
-                let mut trailer = String::new();
-                let n = reader.read_line(&mut trailer).await?;
-                if n == 0 || trailer == "\r\n" || trailer == "\n" {
+                let trailer = read_line_limited(reader, MAX_HEADER_BYTES).await?;
+                if trailer.is_empty() || trailer == "\r\n" || trailer == "\n" {
                     break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(SummaryError::Protocol("HTTP trailers too large".to_owned()));
                 }
             }
             return Ok(body);
@@ -680,6 +712,39 @@ mod tests {
             result,
             Err(SummaryError::Protocol(message)) if message.contains("too large")
         ));
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_chunked_line() {
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+            "a".repeat(MAX_HEADER_BYTES + 1)
+        );
+        let mut reader = tokio::io::BufReader::new(raw.as_bytes());
+        let result = read_http_request(&mut reader).await;
+        assert!(matches!(
+            result,
+            Err(SummaryError::Protocol(message)) if message.contains("too large")
+        ));
+
+        let raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n{}",
+            "t".repeat(MAX_HEADER_BYTES + 1)
+        );
+        let mut reader = tokio::io::BufReader::new(raw.as_bytes());
+        let result = read_http_request(&mut reader).await;
+        assert!(matches!(
+            result,
+            Err(SummaryError::Protocol(message)) if message.contains("too large")
+        ));
+    }
+
+    #[tokio::test]
+    async fn accepts_valid_chunked_body() {
+        let raw = "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n0\r\n\r\n";
+        let mut reader = tokio::io::BufReader::new(raw.as_bytes());
+        let parsed = read_http_request(&mut reader).await.unwrap().unwrap();
+        assert_eq!(parsed.body, b"test");
     }
 
     #[test]

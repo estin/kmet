@@ -298,6 +298,56 @@ async fn client_disconnect_cancels_request() {
 }
 
 #[tokio::test]
+async fn disconnected_client_keeps_queue_slot_until_inference_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("summary.sock");
+    let engine = MockEngine::with_gate();
+    let gate = engine.gate.clone().unwrap();
+    let mut config = daemon_config();
+    config.queue_capacity = 1;
+    config.limits.timeout = Duration::from_secs(5);
+    let client_cfg = client_config_from(&config, &socket);
+    let daemon = start_daemon(config, &socket, engine.clone()).await;
+
+    let stream = UnixStream::connect(&socket).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let reader = BufReader::new(read_half);
+    let req = chat_completions_request("model", "cargo build", 24);
+    let body = serde_json::to_vec(&req).unwrap();
+    write_http_request(
+        &mut write_half,
+        "POST",
+        CHAT_COMPLETIONS_PATH,
+        &[("Content-Type", "application/json")],
+        &body,
+    )
+    .await
+    .unwrap();
+    for _ in 0..200 {
+        if engine.count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(reader);
+    drop(write_half);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = CommandSummarizer::load(client_cfg.clone()).unwrap();
+    assert_eq!(
+        client.summarize_in("git status", None).await,
+        Err(SummaryError::Busy)
+    );
+    gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        client.summarize_in("git status", None).await.unwrap(),
+        "Run git"
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn leader_disconnect_keeps_coalesced_waiter_alive() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("summary.sock");

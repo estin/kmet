@@ -568,18 +568,73 @@ fn build_roberta_tokenizer(
     let bpe = BPE::from_file(vocab_path, merges_path)
         .build()
         .map_err(|error| SummaryError::Unavailable(format!("tokenizer load failed: {error}")))?;
+    let processing = roberta_processing(dir, vocab)?;
     let mut tokenizer = Tokenizer::new(bpe);
     tokenizer.with_pre_tokenizer(Some(ByteLevel::new(false, true, true)));
     tokenizer.with_decoder(Some(ByteLevel::new(true, true, true)));
-    tokenizer.with_post_processor(Some(
-        RobertaProcessing::new(("</s>".to_owned(), 2), ("<s>".to_owned(), 1))
-            .add_prefix_space(false),
-    ));
+    tokenizer.with_post_processor(Some(processing.add_prefix_space(false)));
     let added = load_added_tokens(dir);
     if !added.is_empty() {
         tokenizer.add_special_tokens(&added);
     }
     Ok(tokenizer)
+}
+
+fn roberta_processing(dir: &Path, vocab: &Path) -> Result<RobertaProcessing, SummaryError> {
+    let vocab_text = std::fs::read_to_string(vocab).map_err(|error| {
+        SummaryError::Unavailable(format!("tokenizer vocabulary load failed: {error}"))
+    })?;
+    let vocab_value: serde_json::Value = serde_json::from_str(&vocab_text).map_err(|error| {
+        SummaryError::Unavailable(format!("tokenizer vocabulary parse failed: {error}"))
+    })?;
+    let vocab_map = vocab_value.as_object().ok_or_else(|| {
+        SummaryError::Unavailable("tokenizer vocabulary must be a JSON object".to_owned())
+    })?;
+    let config = std::fs::read_to_string(dir.join("tokenizer_config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let bos_token =
+        config_token_name(config.as_ref(), "bos_token").unwrap_or_else(|| "<s>".to_owned());
+    let eos_token =
+        config_token_name(config.as_ref(), "eos_token").unwrap_or_else(|| "</s>".to_owned());
+    let special_id = |token: &str| -> Result<u32, SummaryError> {
+        vocab_map
+            .get(token)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .or_else(|| config_added_token_id(config.as_ref(), token))
+            .ok_or_else(|| {
+                SummaryError::Unavailable(format!(
+                    "RoBERTa tokenizer vocabulary is missing special token {token}"
+                ))
+            })
+    };
+    let bos_id = special_id(&bos_token)?;
+    let eos_id = special_id(&eos_token)?;
+    Ok(RobertaProcessing::new(
+        (eos_token, eos_id),
+        (bos_token, bos_id),
+    ))
+}
+
+fn config_token_name(config: Option<&serde_json::Value>, key: &str) -> Option<String> {
+    match config?.get(key)? {
+        serde_json::Value::String(token) if !token.trim().is_empty() => Some(token.clone()),
+        serde_json::Value::Object(token) => token
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .filter(|token| !token.trim().is_empty())
+            .map(ToOwned::to_owned),
+        _ => None,
+    }
+}
+
+fn config_added_token_id(config: Option<&serde_json::Value>, token: &str) -> Option<u32> {
+    let entries = config?.get("added_tokens_decoder")?.as_object()?;
+    entries.iter().find_map(|(id, entry)| {
+        let content = entry.get("content").and_then(serde_json::Value::as_str)?;
+        (content == token).then(|| id.parse::<u32>().ok()).flatten()
+    })
 }
 
 fn load_added_tokens(dir: &Path) -> Vec<AddedToken> {

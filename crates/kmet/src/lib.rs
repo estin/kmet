@@ -355,6 +355,7 @@ pub(crate) struct App {
     pub(crate) project_name: String,
     pub(crate) branch: String,
     pub(crate) context: Option<ContextWindow>,
+    restored_estimate_tokens: Option<u32>,
     pub(crate) context_limit: Option<u32>,
     context_usage_direction: ContextUsageDirection,
     pub(crate) usage: Option<Usage>,
@@ -436,6 +437,7 @@ impl App {
             project_name,
             branch,
             context: None,
+            restored_estimate_tokens: None,
             context_limit: Some(settings.context_limit).filter(|limit| *limit > 0),
             context_usage_direction,
             usage: None,
@@ -559,15 +561,15 @@ impl App {
         if matches!(self.widget, Some(InteractiveWidget::Queue(_))) {
             self.widget = None;
         }
+        let estimated = u32::try_from(freehand::estimate_messages_tokens(&session.messages))
+            .unwrap_or(u32::MAX);
+        self.restored_estimate_tokens = Some(estimated);
         self.context = self
             .context_limit
             .filter(|limit| *limit > 0)
-            .map(|limit_tokens| {
-                let estimated = freehand::estimate_messages_tokens(&session.messages);
-                ContextWindow {
-                    used_tokens: u32::try_from(estimated).unwrap_or(u32::MAX),
-                    limit_tokens,
-                }
+            .map(|limit_tokens| ContextWindow {
+                used_tokens: estimated,
+                limit_tokens,
             });
         self.usage = None;
         self.state = RunState::Idle;
@@ -1803,6 +1805,7 @@ impl App {
         if self.model_id != model_id {
             self.model_id = model_id.to_string();
             self.context = None;
+            self.restored_estimate_tokens = None;
         }
         let unsupported_effort = self
             .available_models
@@ -2513,7 +2516,7 @@ impl App {
                         let name = if tool.name.trim().is_empty() {
                             kmet_mcp::display_tool_name(&qualified_name)
                         } else {
-                            kmet_mcp::humanize_name(&tool.name)
+                            tool.name.trim().to_owned()
                         };
                         McpToolItem {
                             name,
@@ -2964,7 +2967,8 @@ impl App {
 
     fn on_event_with_parent(&mut self, event: Evt, parent: Option<Id>) {
         match event {
-            Evt::SessionStart(info) | Evt::SessionUpdated(info) => self.apply_session_info(&info),
+            Evt::SessionStart(info) => self.apply_session_info(&info, true),
+            Evt::SessionUpdated(info) => self.apply_session_info(&info, false),
             Evt::UserInput(text) => self.accept_queued_user_input(&text, parent),
             Evt::TurnStart { .. } => {
                 self.turn_started.get_or_insert_with(Instant::now);
@@ -3076,7 +3080,7 @@ impl App {
         self.prune_empty_assistant_entries();
     }
 
-    fn apply_session_info(&mut self, info: &SessionInfo) {
+    fn apply_session_info(&mut self, info: &SessionInfo, session_start: bool) {
         if info.session_id != Id::default() {
             self.active_session = Some(info.session_id);
         }
@@ -3095,7 +3099,11 @@ impl App {
         }
         if !info.model.id.is_empty() {
             if self.model_id != info.model.id {
-                self.context = None;
+                let keep_restored = session_start && self.restored_estimate_tokens.is_some();
+                if !keep_restored {
+                    self.context = None;
+                    self.restored_estimate_tokens = None;
+                }
             }
             self.model_id.clone_from(&info.model.id);
             self.base_request.model = Some(info.model.id.clone());
@@ -3104,6 +3112,11 @@ impl App {
             self.context_limit = Some(limit);
             if let Some(context) = self.context.as_mut() {
                 context.limit_tokens = limit;
+            } else if let Some(used_tokens) = self.restored_estimate_tokens {
+                self.context = Some(ContextWindow {
+                    used_tokens,
+                    limit_tokens: limit,
+                });
             }
         }
         if let Some(effort) = info.model.effort {
@@ -3375,12 +3388,30 @@ impl BranchWatcher {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let handle = tokio::spawn(async move {
             let mut last = initial;
+            let mut head_path: Option<PathBuf> = None;
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let current = git_branch_label(&project_path);
+                let project_path = project_path.clone();
+                let cached_head = head_path.clone();
+                let (current, next_head) = tokio::task::spawn_blocking(move || {
+                    if let Some(head) = cached_head
+                        && let Some(branch) = git_branch_at_head(&head)
+                    {
+                        return (branch, Some(head));
+                    }
+                    if let Some(head) = resolve_git_dir(&project_path).map(|dir| dir.join("HEAD"))
+                        && let Some(branch) = git_branch_at_head(&head)
+                    {
+                        return (branch, Some(head));
+                    }
+                    ("-".to_string(), None)
+                })
+                .await
+                .unwrap_or_else(|_| ("-".to_string(), None));
+                head_path = next_head;
                 if current != last {
                     last.clone_from(&current);
                     if sender.send(current).is_err() {
@@ -4577,10 +4608,14 @@ fn parse_git_head(contents: &str) -> Option<String> {
     }
 }
 
+fn git_branch_at_head(head: &Path) -> Option<String> {
+    let contents = std::fs::read_to_string(head).ok()?;
+    parse_git_head(&contents)
+}
+
 fn git_branch(path: &Path) -> Option<String> {
     let git_dir = resolve_git_dir(path)?;
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    parse_git_head(&head)
+    git_branch_at_head(&git_dir.join("HEAD"))
 }
 
 fn git_branch_label(path: &Path) -> String {
@@ -6233,6 +6268,88 @@ mod tests {
         let updated = app.context.context("context estimate should remain")?;
         assert_eq!(updated.used_tokens, expected);
         assert_eq!(updated.limit_tokens, 20_000);
+        Ok(())
+    }
+
+    #[test]
+    fn session_restore_with_auto_limit_keeps_estimate_for_session_start() -> Result<()> {
+        let settings = Settings {
+            model: "m".into(),
+            context_limit: 0,
+            ..Settings::default()
+        };
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        let messages = vec![Message::user_text("x".repeat(3_000))];
+        let expected = u32::try_from(freehand::estimate_messages_tokens(&messages))?;
+        let loaded = session_store::LoadedSession {
+            meta: session_store::SessionMeta {
+                id: Id::ses(),
+                created_at: Utc::now(),
+                cwd: PathBuf::from("/tmp/kmet"),
+                git_branch: None,
+                provider: "openai".into(),
+                model: "m".into(),
+                effort: None,
+                title: None,
+            },
+            last_turn_at: Utc::now(),
+            title: None,
+            messages,
+            last_error: None,
+            path: PathBuf::from("/tmp/session.jsonl"),
+        };
+        app.restore_session(&loaded);
+        assert!(app.context.is_none());
+        let mut info = SessionInfo::default();
+        info.model.id = "m".into();
+        info.model.context_limit = Some(20_000);
+        app.on_event_with_parent(Evt::SessionStart(Box::new(info)), None);
+        let context = app
+            .context
+            .context("context estimate should appear after SessionStart")?;
+        assert_eq!(context.used_tokens, expected);
+        assert_eq!(context.limit_tokens, 20_000);
+        Ok(())
+    }
+
+    #[test]
+    fn session_restore_keeps_estimate_when_resumed_model_differs_from_settings() -> Result<()> {
+        let settings = Settings {
+            model: "configured".into(),
+            context_limit: 10_000,
+            ..Settings::default()
+        };
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        let messages = vec![Message::user_text("y".repeat(3_000))];
+        let expected = u32::try_from(freehand::estimate_messages_tokens(&messages))?;
+        let loaded = session_store::LoadedSession {
+            meta: session_store::SessionMeta {
+                id: Id::ses(),
+                created_at: Utc::now(),
+                cwd: PathBuf::from("/tmp/kmet"),
+                git_branch: None,
+                provider: "openai".into(),
+                model: "restored-model".into(),
+                effort: None,
+                title: None,
+            },
+            last_turn_at: Utc::now(),
+            title: None,
+            messages,
+            last_error: None,
+            path: PathBuf::from("/tmp/session.jsonl"),
+        };
+        app.restore_session(&loaded);
+        let mut info = SessionInfo::default();
+        info.model.id = "restored-model".into();
+        info.model.context_limit = Some(30_000);
+        app.on_event_with_parent(Evt::SessionStart(Box::new(info)), None);
+        assert_eq!(app.model_id, "restored-model");
+        let context = app
+            .context
+            .context("context estimate should survive the model change")?;
+        assert_eq!(context.used_tokens, expected);
+        assert_eq!(context.limit_tokens, 30_000);
         Ok(())
     }
 
@@ -8032,7 +8149,7 @@ mod tests {
                     args: vec!["server.py".into()],
                     url: None,
                     tools: vec![McpToolInfo {
-                        name: "Read file".into(),
+                        name: "Read-Only Query".into(),
                         qualified_name: "mcp__files__read".into(),
                         description: "Read a file".into(),
                         parameters: Vec::new(),
@@ -8076,7 +8193,8 @@ mod tests {
         assert!(matches!(action, Action::None));
         let rendered = render_buffer_text(&mut terminal, &mut app)?;
         assert!(rendered.contains("Tools (1)"));
-        assert!(rendered.contains("Read file"));
+        assert!(rendered.contains("Read-Only Query"));
+        assert!(!rendered.contains("Read Only Query"));
         assert!(!rendered.contains("mcp__files__read"));
         assert!(rendered.contains("Read a file"));
         assert!(rendered.contains("Disconnect server"));
