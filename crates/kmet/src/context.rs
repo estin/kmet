@@ -120,6 +120,8 @@ pub struct EnvironmentInfo {
     pub flake_nix: Option<PathBuf>,
     pub session_time: String,
     pub transcript_path: PathBuf,
+    pub outputs_path: PathBuf,
+    pub offload_enabled: bool,
     pub skills: usize,
     pub tools: Vec<String>,
 }
@@ -172,6 +174,13 @@ impl EnvironmentInfo {
             "\n- Editable transcript: {} ($FREEHAND_TRANSCRIPT)",
             self.transcript_path.display()
         );
+        if self.offload_enabled {
+            let _ = write!(
+                out,
+                "\n- Tool outputs: {} ($FREEHAND_OUTPUTS)",
+                self.outputs_path.display()
+            );
+        }
         let _ = write!(out, "\n- Loaded skills: {}", self.skills);
         if self.tools.is_empty() {
             out.push_str("\n- Available CLI tools: none\n");
@@ -224,6 +233,9 @@ impl EnvironmentInfo {
             "\n    Editable transcript: {}",
             self.transcript_path.display()
         );
+        if self.offload_enabled {
+            let _ = write!(out, "\n    Tool outputs: {}", self.outputs_path.display());
+        }
         let _ = write!(out, "\n    Loaded skills: {}", self.skills);
         let tools = if self.tools.is_empty() {
             "none".to_string()
@@ -251,6 +263,7 @@ fn tool_hint(name: &str) -> Option<&'static str> {
 struct EnvironmentGatherInputs<'a> {
     cwd: &'a Path,
     transcript_path: &'a Path,
+    offload_enabled: bool,
     skills: usize,
     shell: Option<&'a str>,
     path: Option<&'a OsStr>,
@@ -289,9 +302,18 @@ fn gather_environment(inputs: &EnvironmentGatherInputs<'_>) -> EnvironmentInfo {
         flake_nix,
         session_time: inputs.now.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
         transcript_path: inputs.transcript_path.to_path_buf(),
+        outputs_path: outputs_dir_for_transcript(inputs.transcript_path),
+        offload_enabled: inputs.offload_enabled,
         skills: inputs.skills,
         tools,
     }
+}
+
+fn outputs_dir_for_transcript(transcript_path: &Path) -> PathBuf {
+    transcript_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("outputs")
 }
 
 fn find_on_path(name: &str, path: Option<&OsStr>) -> bool {
@@ -396,6 +418,7 @@ impl StablePrefix {
             inputs.cwd,
             inputs.transcript_path,
             inputs.context.recent_messages,
+            inputs.context.offload_output_bytes > 0,
         )?;
         if !system_prompt.is_empty() {
             system_blocks.push(Arc::from(system_prompt));
@@ -451,6 +474,7 @@ impl StablePrefix {
             let environment = gather_environment(&EnvironmentGatherInputs {
                 cwd: inputs.cwd,
                 transcript_path: inputs.transcript_path,
+                offload_enabled: inputs.context.offload_output_bytes > 0,
                 skills: inputs.skills.len(),
                 shell: shell.as_deref(),
                 path: path.as_deref(),
@@ -558,6 +582,7 @@ fn build_system_prompt(
     cwd: &Path,
     transcript_path: &Path,
     recent_messages: usize,
+    offload_enabled: bool,
 ) -> Result<(String, Vec<PrefixSource>)> {
     let (base, base_source) = if let Some(path) = &config.file {
         let resolved = resolve_path(cwd, path);
@@ -610,20 +635,37 @@ fn build_system_prompt(
             sections.push(content);
         }
     }
-    sections.push(transcript_contract(transcript_path, recent_messages));
+    sections.push(transcript_contract(
+        transcript_path,
+        recent_messages,
+        offload_enabled,
+    ));
     sections.push("After each model turn, I add a separate [harness] note. It reports provider-measured context for the last request and an approximate estimate for the next request. The estimate can be wrong. If it warns that context is near the limit, decide whether to shorten the editable transcript before the next request. I do not shorten it automatically.".to_string());
     Ok((sections.join("\n\n"), sources))
 }
 
-fn transcript_contract(transcript_path: &Path, recent_messages: usize) -> String {
+fn transcript_contract(
+    transcript_path: &Path,
+    recent_messages: usize,
+    offload_enabled: bool,
+) -> String {
+    let outputs = outputs_dir_for_transcript(transcript_path);
+    let outputs_note = if offload_enabled {
+        format!(
+            " Large tool outputs are saved under {} (Bash exposes this directory as $FREEHAND_OUTPUTS); each offloaded result gives the exact file path and a short preview.",
+            outputs.display()
+        )
+    } else {
+        String::new()
+    };
     if recent_messages == 0 {
         format!(
-            "Your editable conversation is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. You are responsible for keeping the conversation within the model context window. After each model response I add a [harness] note with context usage and the model limit. If the harness warns that context is near the limit, decide whether to use Bash to replace the file with a shorter valid JSON array before the next request. Keep needed work and tool calls paired with their results. After Bash finishes, I reload the file and append this step before the next model call.",
+            "Your editable conversation is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. You are responsible for keeping the conversation within the model context window. After each model response I add a [harness] note with context usage and the model limit. If the harness warns that context is near the limit, decide whether to use Bash to replace the file with a shorter valid JSON array before the next request. Keep needed work and tool calls paired with their results. After Bash finishes, I reload the file and append this step before the next model call.{outputs_note}",
             transcript_path.display()
         )
     } else {
         format!(
-            "Your editable conversation history is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. The latest {recent_messages} messages and their tool results stay in recent context outside the file so they are never lost during edits. You are responsible for keeping the conversation within the model context window. After each model response I add a [harness] note with context usage and the model limit. If the harness warns that context is near the limit, decide whether to use Bash to replace the file with a shorter valid JSON array before the next request. Keep needed work, the latest messages, and tool calls paired with their results. After Bash finishes, I reload the editable file and append recent context and this step before the next model call.",
+            "Your editable conversation history is a JSON array in {}. Bash exposes its path as $FREEHAND_TRANSCRIPT. The latest {recent_messages} messages and their tool results stay in recent context outside the file so they are never lost during edits. You are responsible for keeping the conversation within the model context window. After each model response I add a [harness] note with context usage and the model limit. If the harness warns that context is near the limit, decide whether to use Bash to replace the file with a shorter valid JSON array before the next request. Keep needed work, the latest messages, and tool calls paired with their results. After Bash finishes, I reload the editable file and append recent context and this step before the next model call.{outputs_note}",
             transcript_path.display()
         )
     }
@@ -1280,6 +1322,11 @@ mod tests {
         assert!(block.contains(&format!("- Git root: {}", dir.path().display())));
         assert!(block.contains(&format!("- Editable transcript: {}", transcript.display())));
         assert!(block.contains("$FREEHAND_TRANSCRIPT"));
+        assert!(block.contains(&format!(
+            "- Tool outputs: {} ($FREEHAND_OUTPUTS)",
+            dir.path().join("outputs").display()
+        )));
+        assert!(prefix.system_blocks[0].contains("$FREEHAND_OUTPUTS"));
         assert!(block.contains("- Session time:"));
         assert!(block.contains("- Loaded skills: 0"));
         assert!(block.contains("- Available CLI tools:"));
@@ -1291,6 +1338,37 @@ mod tests {
         assert!(rendered.contains("flake.nix:"));
         assert!(rendered.contains(&format!("Editable transcript: {}", transcript.display())));
         assert!(rendered.contains("CLI tools:"));
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_omits_output_offload_note_when_disabled() -> Result<()> {
+        let context = ContextSettings::builder()
+            .offload_output_bytes(0)
+            .offload_preview_bytes(0)
+            .global_agents(GlobalAgentsSettings::builder().enabled(false).build())
+            .project_agents(ProjectAgentsSettings::builder().enabled(false).build())
+            .build();
+        let prefix = StablePrefix::build(&PrefixInputs {
+            cwd: Path::new("."),
+            transcript_path: Path::new("/tmp/transcript.json"),
+            fallback_system_prompt: "Base",
+            context: &context,
+            skills: &SkillCatalog::default(),
+        })?;
+        assert!(
+            !prefix
+                .system_blocks
+                .iter()
+                .any(|block| block.contains("$FREEHAND_OUTPUTS"))
+        );
+        assert!(!prefix.summary.format_message().contains("Tool outputs:"));
+        let environment = prefix
+            .summary
+            .environment
+            .as_ref()
+            .context("environment info")?;
+        assert!(!environment.offload_enabled);
         Ok(())
     }
 
@@ -1341,6 +1419,7 @@ mod tests {
         let inputs = EnvironmentGatherInputs {
             cwd: &sub,
             transcript_path: &transcript,
+            offload_enabled: true,
             skills: 3,
             shell: Some("/bin/zsh"),
             path: Some(path_env.as_os_str()),
@@ -1361,6 +1440,7 @@ mod tests {
         );
         assert_eq!(environment.session_time, "2026-12-20 12:34:56 UTC");
         assert_eq!(environment.transcript_path, transcript);
+        assert_eq!(environment.outputs_path, sub.join("outputs"));
         assert_eq!(environment.skills, 3);
         assert_eq!(environment.tools, vec!["rg", "ast-grep", "rtk", "jq"]);
 
@@ -1393,6 +1473,7 @@ mod tests {
         let inputs = EnvironmentGatherInputs {
             cwd: dir.path(),
             transcript_path: Path::new("/tmp/transcript.json"),
+            offload_enabled: true,
             skills: 0,
             shell: None,
             path: None,

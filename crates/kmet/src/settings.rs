@@ -56,7 +56,7 @@ pub struct Settings {
     #[serde(with = "humantime_serde")]
     pub bash_timeout: Duration,
     /// Maximum bytes of Bash output kept.
-    #[builder(default = 32768)]
+    #[builder(default = 1_048_576)]
     pub bash_output_bytes: usize,
     /// Maximum transcript JSON size in bytes.
     #[builder(default = 16 * 1024 * 1024)]
@@ -128,6 +128,12 @@ pub struct ContextSettings {
     /// Number of latest messages kept in recent context outside `$FREEHAND_TRANSCRIPT`.
     #[builder(default = 2)]
     pub recent_messages: usize,
+    /// Tool output larger than this many bytes is saved to a session file instead of the context; 0 disables offloading.
+    #[builder(default = 8192)]
+    pub offload_output_bytes: usize,
+    /// Total head and tail preview bytes included in an offloaded output stub.
+    #[builder(default = 1024)]
+    pub offload_preview_bytes: usize,
     /// Print a summary of the constructed stable prefix when a new session starts.
     #[builder(default = true)]
     pub show_prefix_summary: bool,
@@ -601,8 +607,11 @@ model = "gpt-4o-mini"
     #[test]
     fn context_defaults_and_toml_overrides() -> bonfig::Result<()> {
         let defaults = Settings::default();
+        assert_eq!(defaults.bash_output_bytes, 1_048_576);
         assert_eq!(defaults.context.cache_ttl, "short");
         assert_eq!(defaults.context.recent_messages, 2);
+        assert_eq!(defaults.context.offload_output_bytes, 8192);
+        assert_eq!(defaults.context.offload_preview_bytes, 1024);
         assert!(defaults.context.show_prefix_summary);
         assert!(defaults.context.global_agents.enabled);
         assert!(defaults.context.project_agents.enabled);
@@ -618,6 +627,8 @@ model = "m"
 [context]
 cache_ttl = "long"
 recent_messages = 4
+offload_output_bytes = 4096
+offload_preview_bytes = 512
 show_prefix_summary = false
 
 [context.system_prompt]
@@ -649,6 +660,8 @@ input_schema = '{"type":"object","properties":{"path":{"type":"string"}}}'
         )?;
         assert_eq!(settings.context.cache_ttl, "long");
         assert_eq!(settings.context.recent_messages, 4);
+        assert_eq!(settings.context.offload_output_bytes, 4096);
+        assert_eq!(settings.context.offload_preview_bytes, 512);
         assert!(!settings.context.show_prefix_summary);
         assert_eq!(
             settings.context.system_prompt.file.as_deref(),

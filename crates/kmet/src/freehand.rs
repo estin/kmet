@@ -8,7 +8,10 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -1151,11 +1154,32 @@ fn resume_session(
     }
 }
 
+fn next_output_index(outputs_dir: &Path) -> u64 {
+    let mut highest = 0u64;
+    let Ok(entries) = fs::read_dir(outputs_dir) else {
+        return 1;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((prefix, _)) = name.split_once('-') else {
+            continue;
+        };
+        if let Ok(index) = prefix.parse::<u64>() {
+            highest = highest.max(index);
+        }
+    }
+    highest.saturating_add(1)
+}
+
 struct Transcript {
     dir: PathBuf,
     temp: Option<TempDir>,
     limit: u64,
     recent_messages: usize,
+    output_index: AtomicU64,
 }
 
 impl Transcript {
@@ -1173,11 +1197,14 @@ impl Transcript {
             temp: Some(temp),
             limit,
             recent_messages,
+            output_index: AtomicU64::new(1),
         })
     }
 
     fn bind(&mut self, dir: PathBuf) -> Result<()> {
         create_dir_private(&dir)?;
+        let next_index = next_output_index(&dir.join("outputs"));
+        self.output_index.store(next_index, Ordering::Relaxed);
         self.dir = dir;
         let old_temp = self.temp.take();
         drop(old_temp);
@@ -1194,6 +1221,39 @@ impl Transcript {
 
     fn backup_path(&self) -> PathBuf {
         self.dir.join("transcript.backup.json")
+    }
+
+    fn outputs_dir(&self) -> PathBuf {
+        self.dir.join("outputs")
+    }
+
+    fn write_tool_output(&self, tool_use_id: &str, text: &str) -> Result<PathBuf> {
+        let dir = self.outputs_dir();
+        create_dir_private(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let sequence = self.output_index.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{sequence:04}-{}.txt", sanitize_tool_use_id(tool_use_id));
+        let path = dir.join(name);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(path)
     }
 
     fn recent_path(&self) -> PathBuf {
@@ -1568,6 +1628,96 @@ fn save_step(
     Ok(())
 }
 
+fn sanitize_tool_use_id(id: &str) -> String {
+    let mut sanitized: String = id
+        .chars()
+        .take(64)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        sanitized.push_str("tool");
+    }
+    sanitized
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+fn format_output_stub(path: &Path, output: &str, preview_bytes: usize) -> String {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let bytes = output.len();
+    let lines = output.lines().count();
+    let mut stub = format!(
+        "Tool output too large: {bytes} bytes, {lines} lines.\nfull output file: {}\nUse standard Bash tools such as rg, sed, head, or tail to read slices of the file.\n",
+        path.display()
+    );
+    let head_budget = preview_bytes / 2;
+    let tail_budget = preview_bytes.saturating_sub(head_budget);
+    let head_end = floor_char_boundary(output, head_budget);
+    let tail_start =
+        ceil_char_boundary(output, output.len().saturating_sub(tail_budget)).max(head_end);
+    let head = &output[..head_end];
+    let tail = &output[tail_start..];
+    if !head.is_empty() {
+        stub.push_str("\n--- head ---\n");
+        stub.push_str(head);
+    }
+    if !tail.is_empty() {
+        stub.push_str("\n--- tail ---\n");
+        stub.push_str(tail);
+    }
+    if (!head.is_empty() || !tail.is_empty()) && !stub.ends_with('\n') {
+        stub.push('\n');
+    }
+    stub
+}
+
+fn offload_tool_output(
+    transcript: &Transcript,
+    tool_use_id: &str,
+    output: &str,
+    settings: &AgentSettings,
+) -> Option<String> {
+    let threshold = settings.context.offload_output_bytes;
+    if threshold == 0 || output.len() <= threshold {
+        return None;
+    }
+    let path = match transcript.write_tool_output(tool_use_id, output) {
+        Ok(path) => path,
+        Err(error) => {
+            settings.logger.warn(
+                "tool",
+                format!("Failed to save large tool output for '{tool_use_id}': {error}"),
+            );
+            return None;
+        }
+    };
+    Some(format_output_stub(
+        &path,
+        output,
+        settings.context.offload_preview_bytes,
+    ))
+}
+
 async fn run_tool_calls(
     reply: &Message,
     transcript: &Transcript,
@@ -1586,22 +1736,33 @@ async fn run_tool_calls(
         } else {
             mcp_tool(call, settings, id, events).await
         };
-        let (output, is_error) = match outcome {
+        let (body, prefix, is_error) = match outcome {
             Ok(text) => {
                 settings.logger.info(
                     "tool",
                     format!("Tool {} completed ({} bytes)", call.name, text.len()),
                 );
-                (text, false)
+                (text, String::new(), false)
             }
             Err(error) => {
-                let message = error.to_string();
-                settings
-                    .logger
-                    .warn("tool", format!("Tool {} failed: {message}", call.name));
-                (message, true)
+                if let Some(failure) = error.downcast_ref::<BashCommandFailure>() {
+                    (failure.output.clone(), failure.prefix.clone(), true)
+                } else {
+                    (error.to_string(), String::new(), true)
+                }
             }
         };
+        let output = if let Some(stub) = offload_tool_output(transcript, &call.id, &body, settings)
+        {
+            format!("{prefix}{stub}")
+        } else {
+            format!("{prefix}{body}")
+        };
+        if is_error {
+            settings
+                .logger
+                .warn("tool", format!("Tool {} failed: {output}", call.name));
+        }
         emit(
             events,
             id,
@@ -2182,6 +2343,20 @@ async fn mcp_tool(
     manager.call_tool(&call.name, call.args.clone()).await
 }
 
+#[derive(Debug)]
+struct BashCommandFailure {
+    prefix: String,
+    output: String,
+}
+
+impl std::fmt::Display for BashCommandFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}{}", self.prefix, self.output)
+    }
+}
+
+impl std::error::Error for BashCommandFailure {}
+
 async fn bash(
     call: &ToolUse,
     transcript: &Transcript,
@@ -2210,6 +2385,10 @@ async fn bash(
         CommandOptions::new("bash", cwd)
             .args(["-c", command])
             .env("FREEHAND_TRANSCRIPT", transcript.path().to_string_lossy())
+            .env(
+                "FREEHAND_OUTPUTS",
+                transcript.outputs_dir().to_string_lossy(),
+            )
             .no_stdin(),
         settings.bash_timeout,
         settings.bash_output_bytes,
@@ -2218,12 +2397,20 @@ async fn bash(
     drop(summary_finished);
     let output = output?;
     let text = format_bash_output(&output);
-    ensure!(!output.timed_out, "Bash timed out: {text}");
-    ensure!(
-        output.exit_code == Some(0),
-        "Bash exited with {:?}: {text}",
-        output.exit_code
-    );
+    if output.timed_out {
+        return Err(BashCommandFailure {
+            prefix: "Bash timed out: ".into(),
+            output: text,
+        }
+        .into());
+    }
+    if output.exit_code != Some(0) {
+        return Err(BashCommandFailure {
+            prefix: format!("Bash exited with {:?}: ", output.exit_code),
+            output: text,
+        }
+        .into());
+    }
     Ok(text)
 }
 
@@ -4780,6 +4967,359 @@ for raw in sys.stdin:
             &msg.event,
             Evt::MessageDelta(text) if text == "done"
         )));
+        Ok(())
+    }
+
+    #[test]
+    fn output_offload_helpers_sanitize_ids_and_keep_utf8_previews_safe() {
+        assert_eq!(sanitize_tool_use_id("call/big id"), "call_big_id");
+        assert_eq!(sanitize_tool_use_id(""), "tool");
+        let text = format!("{}middle{}", "é".repeat(80), "终".repeat(80));
+        let stub = format_output_stub(Path::new("/tmp/outputs/0001-x.txt"), &text, 15);
+        assert!(stub.contains("full output file: /tmp/outputs/0001-x.txt"));
+        assert!(stub.contains(&format!("{} bytes, 1 lines", text.len())));
+        assert!(stub.contains("rg, sed, head, or tail"));
+        assert!(stub.contains("--- head ---"));
+        assert!(stub.contains("--- tail ---"));
+        assert!(stub.contains('é'));
+        assert!(stub.contains('终'));
+        let tiny = format_output_stub(Path::new("/tmp/x.txt"), "abc", 1);
+        assert!(!tiny.contains("--- head ---"));
+        assert!(tiny.contains("--- tail ---"));
+    }
+
+    #[test]
+    fn resumed_outputs_continue_after_highest_existing_prefix() -> Result<()> {
+        let session = TempDir::new()?;
+        let outputs = session.path().join("outputs");
+        fs::create_dir_all(&outputs)?;
+        fs::write(outputs.join("0003-old.txt"), b"old")?;
+        fs::write(outputs.join("0012-keep.txt"), b"keep")?;
+        fs::write(outputs.join("notes.txt"), b"ignore")?;
+        let mut transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.bind(session.path().to_path_buf())?;
+        let path = transcript.write_tool_output("new", "fresh")?;
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("0013-new.txt")
+        );
+        assert_eq!(fs::read(outputs.join("0012-keep.txt"))?, b"keep");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_tool_outputs_are_offloaded_with_matching_tui_stub() -> Result<()> {
+        let dir = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (mut settings, _prefix) = test_agent_settings(&transcript, 0)?;
+        settings.bash_output_bytes = 1_048_576;
+        settings.context.offload_output_bytes = 256;
+        settings.context.offload_preview_bytes = 64;
+        let call = ToolUse::new(
+            "call/big",
+            "Bash",
+            json!({"command": "printf 'start-'; head -c 500 /dev/zero | tr '\\0' x; printf '%s\\n' '-end'"}),
+        );
+        let reply = Message::new(
+            Role::Model,
+            Content::Parts(vec![ContentPart::ToolUse(call)]),
+        );
+        let (results, ran_tool) = run_tool_calls(
+            &reply,
+            &transcript,
+            dir.path(),
+            Id::ses(),
+            Id::op(),
+            &events,
+            &settings,
+        )
+        .await;
+        assert!(ran_tool);
+        let Some(ContentPart::ToolResult(result)) = results.first() else {
+            bail!("missing tool result");
+        };
+        assert!(!result.is_error);
+        let output = result.content.as_text();
+        assert!(output.contains("full output file: "));
+        assert!(output.contains("bytes, 2 lines"));
+        assert!(output.contains("rg, sed, head, or tail"));
+        assert!(output.contains("start-"));
+        assert!(output.contains("-end"));
+        assert!(!output.contains(&"x".repeat(500)));
+        let path = output
+            .lines()
+            .find_map(|line| line.strip_prefix("full output file: "))
+            .context("stub file path")?;
+        let path = PathBuf::from(path);
+        assert!(path.is_absolute());
+        assert!(path.starts_with(transcript.outputs_dir()));
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("0001-call_big.txt")
+        );
+        let saved = fs::read_to_string(&path)?;
+        assert!(saved.starts_with("stdout:\nstart-"));
+        assert!(saved.contains("-end\n"));
+        let end = rx
+            .try_recv()
+            .into_iter()
+            .chain(std::iter::from_fn(|| rx.try_recv().ok()))
+            .find_map(|msg| match msg.event {
+                Evt::ToolEnd(end) => Some(end),
+                _ => None,
+            })
+            .context("missing ToolEnd event")?;
+        assert_eq!(end.result_json, json!(output));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(transcript.outputs_dir())?.permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_and_small_outputs_stay_inline_without_outputs_dir() -> Result<()> {
+        let dir = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (mut settings, _prefix) = test_agent_settings(&transcript, 0)?;
+        settings.bash_output_bytes = 1_048_576;
+
+        settings.context.offload_output_bytes = 1024;
+        let small = ToolUse::new("small", "Bash", json!({"command": "printf small"}));
+        let reply = Message::new(
+            Role::Model,
+            Content::Parts(vec![ContentPart::ToolUse(small)]),
+        );
+        let (results, _) = run_tool_calls(
+            &reply,
+            &transcript,
+            dir.path(),
+            Id::ses(),
+            Id::op(),
+            &events,
+            &settings,
+        )
+        .await;
+        let Some(ContentPart::ToolResult(result)) = results.first() else {
+            bail!("missing tool result");
+        };
+        let small_text = result.content.as_text();
+        assert!(small_text.contains("small"));
+        assert!(!small_text.contains("full output file"));
+        assert!(!transcript.outputs_dir().exists());
+
+        settings.context.offload_output_bytes = 0;
+        let large = ToolUse::new(
+            "large",
+            "Bash",
+            json!({"command": "head -c 2000 /dev/zero | tr '\\0' q"}),
+        );
+        let reply = Message::new(
+            Role::Model,
+            Content::Parts(vec![ContentPart::ToolUse(large)]),
+        );
+        let (results, _) = run_tool_calls(
+            &reply,
+            &transcript,
+            dir.path(),
+            Id::ses(),
+            Id::op(),
+            &events,
+            &settings,
+        )
+        .await;
+        let Some(ContentPart::ToolResult(result)) = results.first() else {
+            bail!("missing tool result");
+        };
+        let large_text = result.content.as_text();
+        assert!(large_text.contains(&"q".repeat(2000)));
+        assert!(!large_text.contains("full output file"));
+        assert!(!transcript.outputs_dir().exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_large_bash_output_keeps_error_prefix_and_write_errors_fall_back_inline()
+    -> Result<()> {
+        let dir = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (mut settings, _prefix) = test_agent_settings(&transcript, 0)?;
+        settings.bash_output_bytes = 1_048_576;
+        settings.context.offload_output_bytes = 256;
+        settings.context.offload_preview_bytes = 64;
+        let call = ToolUse::new(
+            "fail/big",
+            "Bash",
+            json!({"command": "head -c 400 /dev/zero | tr '\\0' e; exit 7"}),
+        );
+        let reply = Message::new(
+            Role::Model,
+            Content::Parts(vec![ContentPart::ToolUse(call)]),
+        );
+        let (results, _) = run_tool_calls(
+            &reply,
+            &transcript,
+            dir.path(),
+            Id::ses(),
+            Id::op(),
+            &events,
+            &settings,
+        )
+        .await;
+        let Some(ContentPart::ToolResult(result)) = results.first() else {
+            bail!("missing tool result");
+        };
+        assert!(result.is_error);
+        let output = result.content.as_text();
+        assert!(output.starts_with("Bash exited with Some(7): "));
+        assert!(output.contains("full output file: "));
+        let path = output
+            .lines()
+            .find_map(|line| line.strip_prefix("full output file: "))
+            .context("stub file path")?;
+        let saved = fs::read_to_string(path)?;
+        assert!(!saved.starts_with("Bash exited with"));
+        assert!(saved.starts_with("stdout:\n"));
+
+        // A file where the outputs directory belongs forces a write failure.
+        if transcript.outputs_dir().exists() {
+            fs::remove_dir_all(transcript.outputs_dir())?;
+        }
+        fs::write(transcript.outputs_dir(), b"not a dir")?;
+        let call = ToolUse::new(
+            "fallback",
+            "Bash",
+            json!({"command": "head -c 400 /dev/zero | tr '\\0' f"}),
+        );
+        let reply = Message::new(
+            Role::Model,
+            Content::Parts(vec![ContentPart::ToolUse(call)]),
+        );
+        let (results, _) = run_tool_calls(
+            &reply,
+            &transcript,
+            dir.path(),
+            Id::ses(),
+            Id::op(),
+            &events,
+            &settings,
+        )
+        .await;
+        let Some(ContentPart::ToolResult(result)) = results.first() else {
+            bail!("missing tool result");
+        };
+        let output = result.content.as_text();
+        assert!(!output.contains("full output file"));
+        assert!(output.contains(&"f".repeat(400)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bash_receives_outputs_directory_in_environment() -> Result<()> {
+        let dir = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (settings, _prefix) = test_agent_settings(&transcript, 0)?;
+        let call = ToolUse::new(
+            "env-check",
+            "Bash",
+            json!({"command": "printf '%s' \"$FREEHAND_OUTPUTS\""}),
+        );
+        let output = bash(
+            &call,
+            &transcript,
+            dir.path(),
+            Id::ses(),
+            Id::op(),
+            &events,
+            &settings,
+        )
+        .await?;
+        assert_eq!(
+            output,
+            format!("stdout:\n{}", transcript.outputs_dir().display())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_mcp_result_is_offloaded() -> Result<()> {
+        let temp = TempDir::new()?;
+        let transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let script = write_fake_mcp_script(temp.path())?;
+        let config = write_mcp_config(
+            temp.path(),
+            &json!({
+                "fake": {
+                    "command": "python3",
+                    "args": [script.display().to_string()]
+                }
+            }),
+        )?;
+        let info = SessionInfo {
+            cwd: temp.path().to_path_buf(),
+            ..SessionInfo::default()
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let (mut settings, _) = test_agent_settings(&transcript, 0)?;
+        settings.context.offload_output_bytes = 80;
+        settings.context.offload_preview_bytes = 32;
+        enable_mcp(&mut settings, config);
+        let mut session_prefix = None;
+        let mut is_new = true;
+        ensure_session_prefix(
+            &mut session_prefix,
+            &mut is_new,
+            &info,
+            &transcript,
+            &settings,
+            &events,
+            Id::op(),
+        )
+        .await
+        .context("prefix with MCP should build")?;
+        let call = ToolUse::new(
+            "mcp-big",
+            "mcp__fake__echo",
+            json!({"text": "z".repeat(300)}),
+        );
+        let reply = Message::new(
+            Role::Model,
+            Content::Parts(vec![ContentPart::ToolUse(call)]),
+        );
+        let (results, _) = run_tool_calls(
+            &reply,
+            &transcript,
+            temp.path(),
+            Id::ses(),
+            Id::op(),
+            &events,
+            &settings,
+        )
+        .await;
+        let Some(ContentPart::ToolResult(result)) = results.first() else {
+            bail!("missing MCP result");
+        };
+        assert!(!result.is_error);
+        let output = result.content.as_text();
+        assert!(output.contains("full output file: "));
+        assert!(output.contains("0001-mcp-big.txt"));
+        assert!(output.contains("rg, sed, head, or tail"));
+        shutdown_mcp(&settings).await;
         Ok(())
     }
 

@@ -169,6 +169,8 @@ Configure each part under `[context]` (or with `KMET__CONTEXT__*` environment va
 [context]
 cache_ttl = "short" # short, long, or off
 recent_messages = 2
+offload_output_bytes = 8192 # save larger tool outputs to files in the session outputs directory; 0 disables
+offload_preview_bytes = 1024 # total head and tail preview bytes in the offloaded output stub
 show_prefix_summary = true # print constructed prefix info on first prompt in a new session
 
 [context.system_prompt]
@@ -195,6 +197,14 @@ include_bash = true
 # bash_description = "Run a Bash command in the working directory."
 # bash_schema = '{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}'
 ```
+
+Tool results larger than `context.offload_output_bytes` are saved under the
+session transcript directory in `outputs/` instead of entering the model
+context directly. The tool result keeps a byte and line count, the absolute
+file path, and a UTF-8-safe head and tail preview. Bash receives this directory
+as `$FREEHAND_OUTPUTS`. Failed commands keep their exit code or timeout prefix
+outside the stub, and a write failure falls back to the inline output.
+`bash_output_bytes` defaults to 1 MiB (1048576) for Bash capture.
 
 Kmet includes the Bash tool by default. Tool files and inline definitions may
 override the Bash description or schema, but any other static tool name is
