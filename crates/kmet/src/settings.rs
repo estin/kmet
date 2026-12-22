@@ -44,8 +44,8 @@ pub struct Settings {
     /// Maximum model calls in one turn.
     #[builder(default = 120)]
     pub max_steps: usize,
-    /// Model context window size in tokens, used for the context percentage.
-    #[builder(default = 200_000)]
+    /// Fallback model context window size in tokens, used when the provider and catalog do not report one.
+    #[builder(default = 1_000_000)]
     pub context_limit: u32,
     /// Bash timeout in seconds.
     #[builder(default = 120)]
@@ -425,7 +425,7 @@ mod tests {
         assert_eq!(settings.max_steps, 5);
         assert_eq!(settings.prompt_symbol, "λ");
         assert_eq!(settings.bash_timeout_secs, 120);
-        assert_eq!(settings.context_limit, 200_000);
+        assert_eq!(settings.context_limit, 1_000_000);
         Ok(())
     }
 

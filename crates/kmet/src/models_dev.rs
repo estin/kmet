@@ -21,6 +21,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct Catalog {
     #[serde(default)]
     providers: HashMap<String, Provider>,
+    #[serde(default)]
+    models: HashMap<String, Model>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -215,29 +217,47 @@ impl Catalog {
         base_url: Option<&str>,
         model_id: &str,
     ) -> Option<ModelInfo> {
-        let (provider, model_id) = if let Some(provider) = self.provider(provider_id, base_url) {
-            (provider, model_id)
-        } else if provider_id == "openai-compatible" {
-            let (prefix, id) = model_id.split_once(':')?;
+        let (provider, lookup_id) = if let Some(provider) = self.provider(provider_id, base_url) {
+            (Some(provider), model_id)
+        } else if provider_id == "openai-compatible"
+            && let Some((prefix, id)) = model_id.split_once(':')
+        {
             let upstream = match prefix {
                 "opencodego" | "opencodego-fx" => "opencode-go",
                 "ms" => "alibaba",
                 "tr" => "tokenrouter",
                 other => other,
             };
-            (self.providers.get(upstream)?, id)
+            (self.providers.get(upstream), id)
         } else {
-            return None;
+            (None, model_id)
         };
-        let model = provider.models.get(model_id).or_else(|| {
+        if let Some(provider) = provider
+            && let Some(model) = Self::find_provider_model(provider, lookup_id)
+        {
+            return Some(model.info_with_canonical(&self.models));
+        }
+        let canonical_id = if self.models.contains_key(model_id) {
+            Some(model_id)
+        } else if provider_id == "openai-compatible" {
+            model_id.split_once(':').map(|(_, id)| id)
+        } else {
+            None
+        };
+        canonical_id
+            .and_then(|id| self.models.get(id))
+            .map(Model::info)
+    }
+
+    fn find_provider_model<'a>(provider: &'a Provider, model_id: &str) -> Option<&'a Model> {
+        provider.models.get(model_id).or_else(|| {
             let mut matches = provider.models.values().filter(|model| {
                 model.id.as_deref() == Some(model_id)
                     || model.canonical_model_id.as_deref() == Some(model_id)
             });
             let model = matches.next()?;
             matches.next().is_none().then_some(model)
-        })?;
-        Some(model.info())
+        })
     }
 
     fn provider(&self, provider_id: &str, base_url: Option<&str>) -> Option<&Provider> {
@@ -287,18 +307,33 @@ impl Catalog {
 }
 
 impl Model {
+    fn context_limit(&self) -> Option<u32> {
+        self.limit
+            .as_ref()
+            .and_then(|limit| limit.context)
+            .and_then(|limit| u32::try_from(limit).ok())
+            .filter(|limit| *limit > 0)
+    }
+
     fn info(&self) -> ModelInfo {
         ModelInfo {
             name: self.name.clone(),
-            context_limit: self
-                .limit
-                .as_ref()
-                .and_then(|limit| limit.context)
-                .and_then(|limit| u32::try_from(limit).ok())
-                .filter(|limit| *limit > 0),
+            context_limit: self.context_limit(),
             cost: self.cost.clone(),
             supported_efforts: Some(self.supported_efforts()),
         }
+    }
+
+    fn info_with_canonical(&self, models: &HashMap<String, Model>) -> ModelInfo {
+        let mut info = self.info();
+        if info.context_limit.is_none() {
+            info.context_limit = self
+                .canonical_model_id
+                .as_deref()
+                .and_then(|canonical| models.get(canonical))
+                .and_then(Model::context_limit);
+        }
+        info
     }
 
     fn supported_efforts(&self) -> Vec<Effort> {
@@ -484,6 +519,11 @@ mod tests {
                         ],
                         "limit": {"context": 64000},
                         "cost": {"input": 0.5, "output": 1.5}
+                    },
+                    "canonical-alias": {
+                        "id": "canonical-alias",
+                        "canonical_model_id": "vendor/canonical-model",
+                        "name": "Canonical Alias"
                     }
                 }
             },
@@ -498,7 +538,18 @@ mod tests {
                 }
             }
         },
-        "models": {}
+        "models": {
+            "vendor/canonical-model": {
+                "id": "vendor/canonical-model",
+                "name": "Canonical Model",
+                "limit": {"context": 999000}
+            },
+            "vendor/canonical-only": {
+                "id": "vendor/canonical-only",
+                "name": "Canonical Only",
+                "limit": {"context": 250000}
+            }
+        }
     }"#;
 
     #[test]
@@ -540,6 +591,44 @@ mod tests {
             .context("Gemini model")?;
         assert_eq!(gemini.context_limit, Some(100_000));
         assert_eq!(gemini.supported_efforts, Some(Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn finds_context_limit_by_canonical_model_name() -> Result<()> {
+        let catalog: Catalog = serde_json::from_str(CATALOG)?;
+        let alias = catalog
+            .find_model("openrouter", None, "canonical-alias")
+            .context("provider alias model")?;
+        assert_eq!(alias.context_limit, Some(999_000));
+        assert_eq!(alias.name.as_deref(), Some("Canonical Alias"));
+
+        let direct = catalog
+            .find_model("openai-compatible", None, "vendor/canonical-only")
+            .context("direct canonical model")?;
+        assert_eq!(direct.context_limit, Some(250_000));
+        assert_eq!(direct.name.as_deref(), Some("Canonical Only"));
+
+        let prefixed = catalog
+            .find_model(
+                "openai-compatible",
+                None,
+                "custom-provider:vendor/canonical-only",
+            )
+            .context("prefixed canonical model")?;
+        assert_eq!(prefixed.context_limit, Some(250_000));
+        Ok(())
+    }
+
+    #[test]
+    fn enrich_models_uses_canonical_context_limit_when_provider_lacks_one() -> Result<()> {
+        let catalog: Catalog = serde_json::from_str(CATALOG)?;
+        let mut models = vec![ante_protocol_shape::ModelSpec {
+            id: "canonical-alias".into(),
+            ..Default::default()
+        }];
+        catalog.enrich_models("openrouter", None, &mut models);
+        assert_eq!(models[0].context_limit, Some(999_000));
         Ok(())
     }
 

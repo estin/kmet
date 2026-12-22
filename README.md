@@ -115,8 +115,9 @@ Other settings include `effort`, `max_steps`, `context_limit`,
 `bash_output_bytes`, `transcript_limit_bytes`, `system_prompt`, `skills`,
 `mcp`, and `retry`.
 `context_limit` sets the fallback model context window used for the status
-line percentage, defaulting to `200000`. At startup Kmet also asks the current
-provider's `list_models` endpoint for the model's context limit when available.
+line percentage, defaulting to `1000000`. At startup Kmet also asks the current
+provider's `list_models` endpoint for the model's context limit when available,
+and the models.dev catalog lookup can fill in the limit by canonical model name.
 Before each request Kmet estimates the input tokens and clamps `max_tokens`
 to the remaining window. If the request still does not fit, Kmet stops before
 sending and reports the estimated size. The model is responsible for shortening
