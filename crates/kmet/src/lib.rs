@@ -3471,6 +3471,8 @@ Subcommands:
 Options:
   -p, --print                  Run one prompt without the TUI
   --output-format <text|json>  Output format for --print (default: text)
+  --provider <name>            Select a provider or named provider profile
+  --model <id>                 Select a model for this process
   --resume <id>                Resume a saved session
   --continue                   Resume the latest session for this directory
   --no-sessions                Disable session persistence
@@ -3515,6 +3517,8 @@ struct Cli {
     print: bool,
     prompt: Option<String>,
     output_format: OutputFormat,
+    provider: Option<String>,
+    model: Option<String>,
     summaryd: Option<command_summary::SummarydOptions>,
     command_summary_fetch: Option<command_summary::FetchModelOptions>,
     version: bool,
@@ -3665,6 +3669,20 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
             cli.output_format = OutputFormat::parse(value)?;
             continue;
         }
+        if let Some(value) = arg.strip_prefix("--provider=") {
+            if value.trim().is_empty() {
+                bail!("--provider needs a provider name");
+            }
+            cli.provider = Some(value.to_owned());
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--model=") {
+            if value.trim().is_empty() {
+                bail!("--model needs a model id");
+            }
+            cli.model = Some(value.to_owned());
+            continue;
+        }
         match arg.as_str() {
             "--no-sessions" => cli.no_sessions = true,
             "--continue" => cli.continue_latest = true,
@@ -3680,6 +3698,24 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
                     bail!("--output-format needs text or json");
                 };
                 cli.output_format = OutputFormat::parse(&value)?;
+            }
+            "--provider" => {
+                let Some(value) = args.next() else {
+                    bail!("--provider needs a provider name");
+                };
+                if value.trim().is_empty() {
+                    bail!("--provider needs a provider name");
+                }
+                cli.provider = Some(value);
+            }
+            "--model" => {
+                let Some(value) = args.next() else {
+                    bail!("--model needs a model id");
+                };
+                if value.trim().is_empty() {
+                    bail!("--model needs a model id");
+                }
+                cli.model = Some(value);
             }
             "-h" | "--help" => cli.help = true,
             "-V" | "--version" => cli.version = true,
@@ -3921,7 +3957,13 @@ pub async fn run() -> Result<()> {
     } else {
         None
     };
-    let settings = Settings::load().context("load settings")?;
+    let mut settings = Settings::load().context("load settings")?;
+    if let Some(provider) = cli.provider {
+        settings.provider = provider;
+    }
+    if let Some(model) = cli.model {
+        settings.model = model;
+    }
     let project_path = std::env::current_dir().context("read current directory")?;
     let skills = Arc::new(SkillCatalog::load(&settings.skills, &project_path));
     let prompt = match raw_prompt {
@@ -4870,6 +4912,19 @@ mod tests {
         assert!(!cli.version);
         assert!(!cli.help);
         assert!(parse_cli(["--continue".to_string(), "--resume".to_string()]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parses_provider_and_model_overrides() -> Result<()> {
+        let cli = parse_cli(
+            ["--provider=work", "--model", "company-model", "-p", "hello"].map(str::to_string),
+        )?;
+        assert_eq!(cli.provider.as_deref(), Some("work"));
+        assert_eq!(cli.model.as_deref(), Some("company-model"));
+        assert_eq!(cli.prompt.as_deref(), Some("hello"));
+        assert!(parse_cli(["--provider"].map(str::to_string)).is_err());
+        assert!(parse_cli(["--model="].map(str::to_string)).is_err());
         Ok(())
     }
 

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ante_protocol_shape::Effort;
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use bonfig::{Loader, Secret};
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,9 @@ pub struct Settings {
     pub api_key: Option<Secret<String>>,
     /// Base URL for the `openai-compatible` provider.
     pub base_url: Option<String>,
+    /// Named provider profiles. `provider` selects a profile name or a built-in kind.
+    #[builder(default)]
+    pub providers: BTreeMap<String, ProviderProfileSettings>,
     /// System prompt sent to the model.
     #[builder(default = DEFAULT_SYSTEM_PROMPT)]
     pub system_prompt: String,
@@ -98,6 +101,39 @@ pub struct Settings {
     /// Local Bash command summaries and automatic session titles.
     #[builder(default)]
     pub command_summary: CommandSummarySettings,
+}
+
+/// One named provider profile. Secrets are read from environment variables, not stored here.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderProfileSettings {
+    /// Provider protocol: `openai`, `anthropic`, `gemini`, or `openai-compatible`.
+    #[serde(default)]
+    pub kind: String,
+    /// Optional endpoint override. Required for `openai-compatible` profiles.
+    pub base_url: Option<String>,
+    /// Environment variable that contains this profile's key.
+    pub api_key_env: Option<String>,
+    /// Authentication mode: `default`, `none`, `bearer`, or `header`.
+    #[serde(default = "default_provider_auth")]
+    pub auth: String,
+    /// Header name used when `auth = "header"`.
+    pub auth_header: Option<String>,
+}
+
+fn default_provider_auth() -> String {
+    "default".to_owned()
+}
+
+/// Validated provider settings with credentials deliberately left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedProvider {
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) base_url: Option<String>,
+    pub(crate) api_key_env: Option<String>,
+    pub(crate) auth: String,
+    pub(crate) auth_header: Option<String>,
 }
 
 /// A command line or argument list from settings.
@@ -396,6 +432,92 @@ pub struct ThemeSettings {
 
 impl Settings {
     pub(crate) fn compatible_base_url(&self) -> Option<String> {
+        self.resolved_provider(&self.provider)
+            .ok()
+            .and_then(|provider| provider.base_url)
+    }
+
+    pub(crate) fn resolved_provider(&self, name: &str) -> Result<ResolvedProvider> {
+        let profile = self.providers.get(name);
+        let kind = profile.map_or(name, |profile| profile.kind.as_str());
+        if !matches!(
+            kind,
+            "openai" | "anthropic" | "gemini" | "openai-compatible"
+        ) {
+            if profile.is_some() && kind.is_empty() {
+                bail!("Provider profile '{name}' must set kind.");
+            }
+            bail!(
+                "Unknown provider kind '{kind}' for '{name}'. Choose openai, anthropic, gemini, or openai-compatible."
+            );
+        }
+
+        let base_url = profile
+            .and_then(|profile| profile.base_url.as_deref())
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                (kind == "openai-compatible")
+                    .then(|| self.legacy_compatible_base_url())
+                    .flatten()
+            });
+        if kind == "openai-compatible" && base_url.is_none() {
+            bail!(
+                "Set KMET__BASE_URL, LLM_BASE_URL, or providers.{name}.base_url for provider '{name}'."
+            );
+        }
+        if let Some(url) = &base_url {
+            let parsed = reqwest::Url::parse(url)
+                .with_context(|| format!("Provider '{name}' has an invalid base_url."))?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                bail!("Provider '{name}' base_url must be an http:// or https:// URL with a host.");
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                bail!("Provider '{name}' base_url must not contain credentials.");
+            }
+        }
+
+        let auth = profile.map_or("default", |profile| profile.auth.as_str());
+        if !matches!(auth, "default" | "none" | "bearer" | "header") {
+            bail!("Provider '{name}' auth must be 'default', 'none', 'bearer', or 'header'.");
+        }
+        let mut auth_header = profile
+            .and_then(|profile| profile.auth_header.as_deref())
+            .map(str::trim)
+            .filter(|header| !header.is_empty())
+            .map(str::to_owned);
+        if auth == "header" {
+            let header = auth_header.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("Provider '{name}' auth = 'header' needs auth_header.")
+            })?;
+            let parsed =
+                reqwest::header::HeaderName::from_bytes(header.as_bytes()).map_err(|_| {
+                    anyhow::anyhow!("Provider '{name}' has an invalid auth_header name.")
+                })?;
+            auth_header = Some(parsed.as_str().to_owned());
+        } else if auth_header.is_some() {
+            bail!("Provider '{name}' auth_header requires auth = 'header'.");
+        }
+
+        Ok(ResolvedProvider {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            base_url,
+            api_key_env: profile.and_then(|profile| {
+                profile
+                    .api_key_env
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|env| !env.is_empty())
+                    .map(str::to_owned)
+            }),
+            auth: auth.to_owned(),
+            auth_header,
+        })
+    }
+
+    fn legacy_compatible_base_url(&self) -> Option<String> {
         self.base_url
             .clone()
             .filter(|url| !url.trim().is_empty())
@@ -404,6 +526,55 @@ impl Settings {
                     .ok()
                     .filter(|url| !url.trim().is_empty())
             })
+    }
+
+    pub(crate) fn provider_api_key(&self, provider: &ResolvedProvider) -> Result<Option<String>> {
+        self.provider_api_key_with(provider, nonempty_env)
+    }
+
+    fn provider_api_key_with(
+        &self,
+        provider: &ResolvedProvider,
+        mut env_value: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Option<String>> {
+        if provider.auth == "none" {
+            return Ok(None);
+        }
+        if let Some(env_name) = provider.api_key_env.as_deref()
+            && let Some(key) = env_value(env_name)
+        {
+            return Ok(Some(key));
+        }
+        if let Some(key) = self
+            .api_key
+            .as_ref()
+            .map(Secret::expose)
+            .filter(|key| !key.is_empty())
+        {
+            return Ok(Some(key.clone()));
+        }
+        let legacy_env = provider_default_key_env(&provider.kind);
+        if let Some(env_name) = legacy_env
+            && Some(env_name) != provider.api_key_env.as_deref()
+            && let Some(key) = env_value(env_name)
+        {
+            return Ok(Some(key));
+        }
+        if provider.kind == "openai-compatible"
+            && provider.auth == "default"
+            && provider.api_key_env.is_none()
+        {
+            return Ok(None);
+        }
+        let source = provider
+            .api_key_env
+            .as_deref()
+            .or(legacy_env)
+            .unwrap_or("KMET__API_KEY");
+        bail!(
+            "Set {source} or KMET__API_KEY for provider {}.",
+            provider.name
+        )
     }
 
     /// Load settings from defaults, the kmet config file, and `KMET__*` vars.
@@ -440,6 +611,20 @@ impl Settings {
     }
 }
 
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn provider_default_key_env(kind: &str) -> Option<&'static str> {
+    match kind {
+        "openai" => Some("OPENAI_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "gemini" => Some("GEMINI_API_KEY"),
+        "openai-compatible" => Some("LLM_API_KEY"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,6 +646,159 @@ mod tests {
         let remaining =
             Settings::from_toml("model = \"m\"\ncontext_usage_direction = \"remaining\"")?;
         assert_eq!(remaining.context_usage_direction, "remaining");
+        Ok(())
+    }
+
+    #[test]
+    fn named_provider_profile_resolves_endpoint_and_auth() -> Result<()> {
+        let settings = Settings::from_toml(
+            r#"
+provider = "work"
+model = "company-model"
+[providers.work]
+kind = "openai-compatible"
+base_url = "https://llm.example.test/v1"
+api_key_env = "WORK_LLM_KEY"
+auth = "header"
+auth_header = "X-API-KEY"
+"#,
+        )?;
+        let provider = settings.resolved_provider("work")?;
+        assert_eq!(provider.name, "work");
+        assert_eq!(provider.kind, "openai-compatible");
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://llm.example.test/v1")
+        );
+        assert_eq!(provider.api_key_env.as_deref(), Some("WORK_LLM_KEY"));
+        assert_eq!(provider.auth, "header");
+        assert_eq!(provider.auth_header.as_deref(), Some("x-api-key"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_provider_settings_still_resolve() -> Result<()> {
+        let settings = Settings::from_toml(
+            r#"
+provider = "openai-compatible"
+model = "local-model"
+base_url = "http://127.0.0.1:8317/v1"
+api_key = "legacy-secret"
+"#,
+        )?;
+        let provider = settings.resolved_provider("openai-compatible")?;
+        assert_eq!(provider.kind, "openai-compatible");
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("http://127.0.0.1:8317/v1")
+        );
+        assert_eq!(
+            settings.provider_api_key(&provider)?.as_deref(),
+            Some("legacy-secret")
+        );
+        let debug = format!("{settings:?}");
+        assert!(!debug.contains("legacy-secret"));
+        assert!(debug.contains("***"));
+        Ok(())
+    }
+
+    #[test]
+    fn configured_profile_key_env_is_required_when_no_key_fallback_exists() -> Result<()> {
+        let settings = Settings::from_toml(
+            r#"
+model = "m"
+[providers.work]
+kind = "openai-compatible"
+base_url = "https://llm.example.test/v1"
+api_key_env = "WORK_LLM_KEY"
+"#,
+        )?;
+        let provider = settings.resolved_provider("work")?;
+        let error = settings
+            .provider_api_key_with(&provider, |_| None)
+            .err()
+            .map(|error| error.to_string());
+        assert!(error.is_some_and(|message| message.contains("WORK_LLM_KEY")));
+        Ok(())
+    }
+
+    #[test]
+    fn named_compatible_profile_keeps_legacy_endpoint_fallback() -> Result<()> {
+        let settings = Settings::from_toml(
+            r#"
+provider = "local"
+model = "local-model"
+base_url = "http://127.0.0.1:8317/v1"
+[providers.local]
+kind = "openai-compatible"
+auth = "none"
+"#,
+        )?;
+        let provider = settings.resolved_provider("local")?;
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("http://127.0.0.1:8317/v1")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn provider_profile_rejects_bad_endpoint_and_auth() -> Result<()> {
+        let bad_url = Settings::from_toml(
+            r#"
+model = "m"
+[providers.local]
+kind = "openai-compatible"
+base_url = "file:///tmp/llm"
+"#,
+        )?;
+        assert!(bad_url.resolved_provider("local").is_err());
+
+        let bad_auth = Settings::from_toml(
+            r#"
+model = "m"
+[providers.local]
+kind = "openai-compatible"
+base_url = "http://127.0.0.1:8317/v1"
+auth = "header"
+"#,
+        )?;
+        assert!(bad_auth.resolved_provider("local").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn provider_key_precedence_and_anonymous_mode() -> Result<()> {
+        let settings = Settings::from_toml(
+            r#"
+model = "m"
+api_key = "global-key"
+[providers.work]
+kind = "openai-compatible"
+base_url = "http://127.0.0.1:8317/v1"
+api_key_env = "WORK_KEY"
+"#,
+        )?;
+        let provider = settings.resolved_provider("work")?;
+        let key = settings.provider_api_key_with(&provider, |name| {
+            (name == "WORK_KEY").then(|| "profile-key".into())
+        })?;
+        assert_eq!(key.as_deref(), Some("profile-key"));
+
+        let anonymous = Settings::from_toml(
+            r#"
+model = "m"
+[providers.local]
+kind = "openai-compatible"
+base_url = "http://127.0.0.1:8317/v1"
+auth = "none"
+"#,
+        )?;
+        let provider = anonymous.resolved_provider("local")?;
+        assert!(matches!(
+            anonymous.provider_api_key_with(&provider, |_| Some("ignored".into())),
+            Ok(None)
+        ));
         Ok(())
     }
 

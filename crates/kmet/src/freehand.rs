@@ -70,6 +70,7 @@ struct McpAgentSettings {
 #[derive(Clone)]
 struct AgentSettings {
     base_url: Option<String>,
+    provider_kind: String,
     default_context_limit: Option<u32>,
     fallback_system_prompt: String,
     context: ContextSettings,
@@ -89,43 +90,44 @@ fn emit(events: &Events, id: Id, event: Evt) {
     let _ = events.send(event_msg(event, Some(id)));
 }
 
-fn optional_api_key(settings: &Settings, env_name: &str) -> Option<String> {
-    settings
-        .api_key
-        .as_ref()
-        .map(bonfig::Secret::expose)
-        .filter(|key| !key.is_empty())
-        .cloned()
-        .or_else(|| env::var(env_name).ok().filter(|key| !key.is_empty()))
-}
-
-fn api_key(settings: &Settings, env_name: &str, provider_id: &str) -> Result<String> {
-    optional_api_key(settings, env_name)
-        .with_context(|| format!("Set {env_name} or KMET__API_KEY for provider {provider_id}."))
-}
-
 fn provider(id: &str, settings: &Settings) -> Result<Arc<dyn ChatClient>> {
-    Ok(match id {
-        "openai" => Arc::new(OpenAi::from_key(api_key(settings, "OPENAI_API_KEY", id)?)),
-        "anthropic" => Arc::new(Anthropic::from_key(api_key(
-            settings,
-            "ANTHROPIC_API_KEY",
-            id,
-        )?)),
-        "gemini" => Arc::new(Gemini::from_key(api_key(settings, "GEMINI_API_KEY", id)?)),
-        "openai-compatible" => {
-            let url = settings
-                .compatible_base_url()
-                .context("Set KMET__BASE_URL or LLM_BASE_URL for provider openai-compatible.")?;
-            let http = reqwest::Client::new();
-            let auth = match optional_api_key(settings, "LLM_API_KEY") {
-                Some(key) => AuthedClient::static_key(http, Placement::Bearer, key),
-                None => AuthedClient::unauthenticated(http),
-            };
-            Arc::new(OpenAiCompatible::new(Transport::new(url, auth)))
-        }
+    let profile = settings.resolved_provider(id)?;
+    let key = settings.provider_api_key(&profile)?;
+    let placement = match profile.auth.as_str() {
+        "none" => None,
+        "bearer" => Some(Placement::Bearer),
+        "header" => profile.auth_header.clone().map(Placement::Header),
+        _ => match profile.kind.as_str() {
+            "anthropic" => Some(Placement::Header("x-api-key".into())),
+            "gemini" => Some(Placement::Header("x-goog-api-key".into())),
+            "openai" | "openai-compatible" => Some(Placement::Bearer),
+            _ => None,
+        },
+    };
+    let http = reqwest::Client::new();
+    let auth = match (key, placement) {
+        (Some(key), Some(placement)) => AuthedClient::static_key(http, placement, key),
+        _ => AuthedClient::unauthenticated(http),
+    };
+    let base_url = profile
+        .base_url
+        .as_deref()
+        .unwrap_or(match profile.kind.as_str() {
+            "openai" => ante_llm::openai::BASE_URL,
+            "anthropic" => ante_llm::anthropic::BASE_URL,
+            "gemini" => ante_llm::gemini::BASE_URL,
+            _ => "",
+        });
+    let transport = Transport::new(base_url, auth);
+    Ok(match profile.kind.as_str() {
+        "openai" => Arc::new(OpenAi::new(transport)),
+        "anthropic" => Arc::new(Anthropic::new(transport)),
+        "gemini" => Arc::new(Gemini::new(transport)),
+        "openai-compatible" => Arc::new(OpenAiCompatible::new(transport)),
         _ => bail!(
-            "Unknown FreeHand provider: {id}. Choose openai, anthropic, gemini, or openai-compatible."
+            "Unknown provider kind '{}' for '{}'.",
+            profile.kind,
+            profile.name
         ),
     })
 }
@@ -152,6 +154,7 @@ pub fn start(
         Some(model) if !model.is_empty() => model.to_string(),
         _ => settings.model_id()?,
     };
+    let resolved_provider = settings.resolved_provider(id)?;
     let backend = provider(id, settings)?;
     let default_context_limit = Some(settings.context_limit).filter(|limit| *limit > 0);
     let mut info = SessionInfo::default();
@@ -175,7 +178,8 @@ pub fn start(
     let mcp_timeout = settings.mcp.timeout.max(Duration::from_millis(1));
     let (notice_tx, notice_rx) = mpsc::unbounded_channel::<Notice>();
     let agent = AgentSettings {
-        base_url: settings.compatible_base_url(),
+        base_url: resolved_provider.base_url.clone(),
+        provider_kind: resolved_provider.kind,
         default_context_limit,
         fallback_system_prompt,
         context: settings.context.clone(),
@@ -1898,7 +1902,7 @@ async fn run_turn_inner(
     let model_info = if let Some(catalog) = model_catalog {
         match crate::models_dev::load_shared(catalog).await {
             Ok(catalog) => catalog.find_model(
-                &info.provider.id,
+                &settings.provider_kind,
                 settings.base_url.as_deref(),
                 &info.model.id,
             ),
@@ -2448,6 +2452,7 @@ mod tests {
             .build();
         let settings = AgentSettings {
             base_url: None,
+            provider_kind: "openai-compatible".into(),
             default_context_limit: None,
             fallback_system_prompt: "test".into(),
             context,

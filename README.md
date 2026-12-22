@@ -112,6 +112,41 @@ Supported providers are `openai`, `anthropic`, `gemini`, and
 provider environment variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 `GEMINI_API_KEY`, or `LLM_API_KEY` for `openai-compatible`.
 
+Named provider profiles let one configuration hold several providers and
+accounts. `provider` selects a profile name or a built-in provider kind:
+
+```toml
+provider = "work"
+model = "company-model"
+
+[providers.work]
+kind = "openai-compatible"
+base_url = "https://llm.example.com/v1"
+api_key_env = "COMPANY_LLM_KEY"
+auth = "bearer"
+```
+
+A profile defines its protocol with `kind`, an optional endpoint with
+`base_url`, and where its key comes from with `api_key_env`. The
+`openai-compatible` kind needs `base_url` unless the legacy `base_url` or
+`LLM_BASE_URL` value is set. The built-in kinds keep their official endpoint
+unless the profile overrides `base_url`.
+
+Authentication is per profile:
+- `auth = "default"` keeps the provider behavior: built-in keys stay on
+  `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `LLM_API_KEY`,
+  while `openai-compatible` can run without a key.
+- `auth = "none"` sends no credential, for a trusted local server.
+- `auth = "bearer"` sends `Authorization: Bearer <key>`.
+- `auth = "header"` sends the key in `auth_header`, for example `x-api-key`.
+
+A profile key from `api_key_env` wins over the shared `api_key` and the
+provider-specific environment variable. Keys are read from the environment,
+not stored in the config file.
+
+Use `--provider <name>` and `--model <id>` for a one-off provider or model
+selection. They override the settings for this process only.
+
 Other settings include `effort`, `max_steps`, `context_limit`,
 `context_usage_direction`, `prompt_symbol`, `ascii_symbols`, `herdr`,
 `bash_timeout`, `bash_output_bytes`, `transcript_limit_bytes`,
