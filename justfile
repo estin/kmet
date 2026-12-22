@@ -21,6 +21,7 @@ release-binary target="x86_64-unknown-linux-gnu.2.28" target_dir="x86_64-unknown
     export RUSTFLAGS=""
     export "${target_rustflags_env}="
     cargo zigbuild --release --locked --target "{{target}}" -p kmet \
+      --features local-command-summaries \
       --config "target.{{target_dir}}.rustflags=[]"
     binary="target/{{target_dir}}/release/kmet"
     ldd_output="$(ldd "$binary")"

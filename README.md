@@ -57,12 +57,14 @@ Linux release builds use `cargo-zigbuild` with a glibc 2.28 baseline:
 just release-binary
 ```
 
-The recipe builds `target/x86_64-unknown-linux-gnu/release/kmet`, checks with
-`ldd` that it depends only on base glibc/system libraries, checks with
-`objdump` that the maximum `GLIBC_*` symbol version is at most 2.28, and runs
-`--help` to confirm it starts. The release profile enables LTO, one codegen
-unit, symbol stripping, and abort on panic. The release workflow builds this
-binary only for release tags.
+The recipe builds `target/x86_64-unknown-linux-gnu/release/kmet` with the
+`local-command-summaries` feature enabled, so release binaries include local
+and daemon command summaries, `kmet summaryd`, and `command-summary fetch`.
+It checks with `ldd` that the binary depends only on base glibc/system
+libraries, checks with `objdump` that the maximum `GLIBC_*` symbol version is
+at most 2.28, and runs `--help` to confirm it starts. The release profile
+enables LTO, one codegen unit, symbol stripping, and abort on panic. The
+release workflow builds this binary only for release tags.
 
 ## Releases
 
@@ -315,9 +317,10 @@ max_retries = 3
 
 Kmet can add a short one-line summary to each Bash call and use the first
 valid summary as a fallback session title. The feature is off by default.
-`daemon` and `http` modes work in standard builds; `local` mode and the
-`kmet summaryd` daemon subcommand need the optional `local-command-summaries`
-feature.
+`daemon` and `http` modes work in standard builds; `local` mode, the built-in
+inference engine, and the `kmet summaryd` daemon subcommand need the optional
+`local-command-summaries` feature. Release binaries enable this feature by
+default.
 
 `local` and `daemon` modes also need a compatible ONNX Runtime native library
 at runtime. Kmet uses the `ort` crate with dynamic loading, so the Kmet binary
@@ -358,8 +361,8 @@ pause_after_slow = "5m"
 To download the default ONNX model
 (`Mitchins/codet5-small-terminal-describer-ONNX`, int8 encoder and decoder
 files plus its RoBERTa tokenizer files) into `~/.cache/kmet/command-summary-model`
-(or `[command_summary].model_dir`), build with `command-summary-fetch` (also
-included in `local-command-summaries`) and run:
+(or `[command_summary].model_dir`), use a release binary or build with
+`command-summary-fetch` (also included in `local-command-summaries`) and run:
 
 ```bash
 cargo run -p kmet --features command-summary-fetch -- command-summary fetch
