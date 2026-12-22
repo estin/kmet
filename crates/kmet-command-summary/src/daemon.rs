@@ -57,7 +57,7 @@ pub async fn run_daemon(
         last_activity: AtomicU64::new(0),
         request_counter: AtomicU64::new(0),
     });
-    let result = serve(&listener, &state, config.idle_shutdown_secs, &mut shutdown).await;
+    let result = serve(&listener, &state, config.idle_shutdown, &mut shutdown).await;
     drop(listener);
     let _ = std::fs::remove_file(&socket_path);
     drop(lock);
@@ -99,10 +99,9 @@ impl DaemonState {
 async fn serve(
     listener: &UnixListener,
     state: &Arc<DaemonState>,
-    idle_shutdown_secs: u64,
+    idle_shutdown: Duration,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), SummaryError> {
-    let idle = Duration::from_secs(idle_shutdown_secs);
     let mut idle_tick = tokio::time::interval(Duration::from_millis(500));
     let mut connections = JoinSet::new();
     loop {
@@ -128,8 +127,8 @@ async fn serve(
                     break;
                 }
             }
-            _ = idle_tick.tick(), if idle_shutdown_secs > 0 => {
-                if connections.is_empty() && state.idle_for() >= idle {
+            _ = idle_tick.tick(), if !idle_shutdown.is_zero() => {
+                if connections.is_empty() && state.idle_for() >= idle_shutdown {
                     break;
                 }
             }

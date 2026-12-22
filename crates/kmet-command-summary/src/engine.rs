@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use half::f16;
 use ort::ep::CPU;
@@ -259,7 +259,7 @@ impl OnnxEngine {
 
     #[allow(clippy::too_many_lines)]
     fn generate(&self, request: &InferenceRequest) -> Result<String, SummaryError> {
-        let deadline = Instant::now() + Duration::from_millis(request.limits.timeout_ms);
+        let deadline = Instant::now() + request.limits.timeout;
         let prompt_ids = self.encode_prompt(request)?;
         if prompt_ids.is_empty() {
             return Err(SummaryError::Inference("empty prompt".to_owned()));

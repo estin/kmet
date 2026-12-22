@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Default ONNX model filename inside `model_dir`.
 pub const DEFAULT_MODEL_FILE: &str = ENCODER_MODEL_FILE;
@@ -145,8 +146,9 @@ pub struct Limits {
     pub max_new_tokens: usize,
     /// Legacy summary length limit accepted for compatibility; summaries are not rejected by length.
     pub max_chars: usize,
-    /// Total deadline for one request in milliseconds.
-    pub timeout_ms: u64,
+    /// Total deadline for one request.
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
 }
 
 impl Default for Limits {
@@ -155,7 +157,7 @@ impl Default for Limits {
             max_input_tokens: 512,
             max_new_tokens: 24,
             max_chars: 60,
-            timeout_ms: 2_000,
+            timeout: Duration::from_secs(2),
         }
     }
 }
@@ -167,12 +169,14 @@ pub struct CacheConfig {
     pub max_entries: usize,
     /// Maximum total bytes of keys and summaries kept in the cache.
     pub max_bytes: usize,
-    /// Time to live for successful summaries in milliseconds.
-    pub ttl_ms: u64,
-    /// Optional short time to live for failed summaries in milliseconds.
+    /// Time to live for successful summaries.
+    #[serde(with = "humantime_serde")]
+    pub ttl: Duration,
+    /// Optional short time to live for failed summaries.
     ///
     /// Off by default. Negative entries never outlive a model or daemon change.
-    pub negative_ttl_ms: Option<u64>,
+    #[serde(with = "humantime_serde::option")]
+    pub negative_ttl: Option<Duration>,
 }
 
 impl Default for CacheConfig {
@@ -180,8 +184,8 @@ impl Default for CacheConfig {
         Self {
             max_entries: 512,
             max_bytes: 1024 * 1024,
-            ttl_ms: 60 * 60 * 1000,
-            negative_ttl_ms: None,
+            ttl: Duration::from_hours(1),
+            negative_ttl: None,
         }
     }
 }
@@ -214,16 +218,18 @@ pub struct SummaryConfig {
     pub model: Option<String>,
     /// Bounded queue and active request limit in the daemon.
     pub queue_capacity: usize,
-    /// Daemon idle shutdown in seconds. Zero keeps the daemon alive.
-    pub idle_shutdown_secs: u64,
+    /// Daemon idle shutdown. Zero keeps the daemon alive.
+    #[serde(with = "humantime_serde")]
+    pub idle_shutdown: Duration,
     /// Start the daemon when its socket is absent.
     pub autostart: bool,
     /// Optional daemon command override: program followed by arguments.
     pub daemon_command: Option<Vec<String>>,
     /// Optional path to the ONNX Runtime dynamic library (`libonnxruntime.so`).
     pub onnxruntime_lib: Option<PathBuf>,
-    /// Maximum time to wait for a cold daemon start in milliseconds.
-    pub startup_timeout_ms: u64,
+    /// Maximum time to wait for a cold daemon start.
+    #[serde(with = "humantime_serde")]
+    pub startup_timeout: Duration,
     /// Shared result cache settings.
     pub cache: CacheConfig,
 }
@@ -243,11 +249,11 @@ impl fmt::Debug for SummaryConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("model", &self.model)
             .field("queue_capacity", &self.queue_capacity)
-            .field("idle_shutdown_secs", &self.idle_shutdown_secs)
+            .field("idle_shutdown", &self.idle_shutdown)
             .field("autostart", &self.autostart)
             .field("daemon_command", &self.daemon_command)
             .field("onnxruntime_lib", &self.onnxruntime_lib)
-            .field("startup_timeout_ms", &self.startup_timeout_ms)
+            .field("startup_timeout", &self.startup_timeout)
             .field("cache", &self.cache)
             .finish()
     }
@@ -268,11 +274,11 @@ impl Default for SummaryConfig {
             api_key: None,
             model: None,
             queue_capacity: 8,
-            idle_shutdown_secs: 300,
+            idle_shutdown: Duration::from_secs(300),
             autostart: true,
             daemon_command: None,
             onnxruntime_lib: None,
-            startup_timeout_ms: 15_000,
+            startup_timeout: Duration::from_secs(15),
             cache: CacheConfig::default(),
         }
     }
@@ -399,10 +405,13 @@ impl SummaryConfig {
             self.model_identity(),
             self.cache.max_entries,
             self.cache.max_bytes,
-            self.cache.ttl_ms,
-            self.cache.negative_ttl_ms,
+            humantime::format_duration(self.cache.ttl),
+            self.cache.negative_ttl.map_or_else(
+                || "none".to_owned(),
+                |ttl| humantime::format_duration(ttl).to_string(),
+            ),
             self.queue_capacity,
-            self.limits.timeout_ms
+            humantime::format_duration(self.limits.timeout)
         )
     }
 
@@ -558,6 +567,29 @@ mod tests {
 
         config.base_url = Some("ftp://example.com".to_owned());
         assert!(config.chat_completions_url().is_err());
+    }
+
+    #[test]
+    fn json_config_parses_humantime_durations() {
+        let config: SummaryConfig = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "mode": "local",
+                "limits": {"max_input_tokens": 512, "max_new_tokens": 24, "max_chars": 60, "timeout": "250ms"},
+                "cache": {"max_entries": 512, "max_bytes": 1048576, "ttl": "1m", "negative_ttl": "30s"},
+                "idle_shutdown": "5m",
+                "startup_timeout": "2s"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.limits.timeout, Duration::from_millis(250));
+        assert_eq!(config.cache.ttl, Duration::from_secs(60));
+        assert_eq!(config.cache.negative_ttl, Some(Duration::from_secs(30)));
+        assert_eq!(config.idle_shutdown, Duration::from_secs(300));
+        assert_eq!(config.startup_timeout, Duration::from_secs(2));
+        let encoded = serde_json::to_string(&config).unwrap();
+        assert!(encoded.contains("\"250ms\""));
+        assert!(encoded.contains("\"1m\""));
     }
 
     #[test]

@@ -880,9 +880,10 @@ impl App {
     fn start_tool(&mut self, tool: ToolUse) {
         self.pause_thinking();
         let command = tool_command(&tool);
+        let name = self.display_tool_name(&tool.name);
         self.push_entry(EntryKind::Tool(ToolEntry {
             id: tool.id,
-            name: tool.name,
+            name,
             command,
             summary: None,
             output: String::new(),
@@ -2316,8 +2317,8 @@ impl App {
             "Summary status",
             if summary.failed {
                 "disabled for session".to_string()
-            } else if let Some(secs) = summary.paused_remaining_secs {
-                format!("paused ({secs}s left)")
+            } else if let Some(remaining) = summary.paused_remaining {
+                format!("paused ({} left)", humantime::format_duration(remaining))
             } else {
                 "ok".to_string()
             },
@@ -2325,10 +2326,10 @@ impl App {
         add(
             "Summary gate",
             format!(
-                "min command {}s · slow {}ms · pause {}s",
-                summary.min_command_duration_secs,
-                summary.slow_inference_ms,
-                summary.pause_after_slow_secs
+                "min command {} · slow {} · pause {}",
+                humantime::format_duration(summary.min_command_duration),
+                humantime::format_duration(summary.slow_inference),
+                humantime::format_duration(summary.pause_after_slow)
             ),
         );
         let columns = vec![
@@ -2503,18 +2504,41 @@ impl App {
                 tools: server
                     .tools
                     .iter()
-                    .map(|tool| McpToolItem {
-                        qualified_name: if tool.qualified_name.is_empty() {
+                    .map(|tool| {
+                        let qualified_name = if tool.qualified_name.is_empty() {
                             tool.name.clone()
                         } else {
                             tool.qualified_name.clone()
-                        },
-                        description: tool.description.clone(),
+                        };
+                        let name = if tool.name.trim().is_empty() {
+                            kmet_mcp::display_tool_name(&qualified_name)
+                        } else {
+                            kmet_mcp::humanize_name(&tool.name)
+                        };
+                        McpToolItem {
+                            name,
+                            qualified_name,
+                            description: tool.description.clone(),
+                        }
                     })
                     .collect(),
             })
             .collect();
         self.refresh_mcp_widget();
+    }
+
+    fn display_tool_name(&self, name: &str) -> String {
+        if !name.starts_with("mcp__") {
+            return name.to_owned();
+        }
+        self.mcp_servers
+            .iter()
+            .flat_map(|server| &server.tools)
+            .find(|tool| tool.qualified_name == name)
+            .map_or_else(
+                || kmet_mcp::display_tool_name(name),
+                |tool| tool.name.clone(),
+            )
     }
 
     fn refresh_mcp_widget(&mut self) {
@@ -3735,7 +3759,11 @@ fn entries_from_messages(messages: &[Message]) -> Vec<Entry> {
                             entries.push(Entry {
                                 kind: EntryKind::Tool(ToolEntry {
                                     id: call.id.clone(),
-                                    name: call.name.clone(),
+                                    name: if call.name.starts_with("mcp__") {
+                                        kmet_mcp::display_tool_name(&call.name)
+                                    } else {
+                                        call.name.clone()
+                                    },
                                     command,
                                     summary: None,
                                     output: String::new(),
@@ -7939,6 +7967,56 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tool_entries_use_pretty_names() {
+        use ante_protocol_shape::{ExtensionRefreshed, McpToolInfo};
+
+        let mut app = test_app();
+        app.on_event(Evt::ExtensionRefreshed(Box::new(ExtensionRefreshed {
+            session_id: Id::ses(),
+            skills: Vec::new(),
+            subagents: Vec::new(),
+            mcp_servers: vec![McpServerInfo {
+                name: "memory".into(),
+                command: "codebase-memory-mcp".into(),
+                args: Vec::new(),
+                url: None,
+                tools: vec![McpToolInfo {
+                    name: "Search graph".into(),
+                    qualified_name: "mcp__memory__search_graph".into(),
+                    description: "Find symbols".into(),
+                    parameters: Vec::new(),
+                }],
+            }],
+        })));
+        app.on_event(Evt::ToolStart(ToolUse::new(
+            "tool-1",
+            "mcp__memory__search_graph",
+            serde_json::json!({}),
+        )));
+        let name = app
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                EntryKind::Tool(tool) if tool.id == "tool-1" => Some(tool.name.as_str()),
+                _ => None,
+            });
+        assert_eq!(name, Some("Search graph"));
+        assert_eq!(
+            kmet_mcp::display_tool_name("mcp__memory__list_projects"),
+            "List projects"
+        );
+        assert_eq!(
+            kmet_mcp::pretty_tool_name(None, "get_architecture"),
+            "Get architecture"
+        );
+        assert_eq!(
+            kmet_mcp::pretty_tool_name(Some("Read file"), "read"),
+            "Read file"
+        );
+    }
+
+    #[test]
     fn mcp_command_shows_connected_dot_tools_and_disconnects_server() -> Result<()> {
         use ante_protocol_shape::{ExtensionRefreshed, McpToolInfo};
 
@@ -7954,7 +8032,7 @@ mod tests {
                     args: vec!["server.py".into()],
                     url: None,
                     tools: vec![McpToolInfo {
-                        name: "read".into(),
+                        name: "Read file".into(),
                         qualified_name: "mcp__files__read".into(),
                         description: "Read a file".into(),
                         parameters: Vec::new(),
@@ -7998,7 +8076,8 @@ mod tests {
         assert!(matches!(action, Action::None));
         let rendered = render_buffer_text(&mut terminal, &mut app)?;
         assert!(rendered.contains("Tools (1)"));
-        assert!(rendered.contains("mcp__files__read"));
+        assert!(rendered.contains("Read file"));
+        assert!(!rendered.contains("mcp__files__read"));
         assert!(rendered.contains("Read a file"));
         assert!(rendered.contains("Disconnect server"));
         assert!(rendered.contains("d / x / Del"));

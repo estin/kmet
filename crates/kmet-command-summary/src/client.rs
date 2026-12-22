@@ -115,7 +115,7 @@ pub struct HttpClient {
 impl HttpClient {
     fn new(config: SummaryConfig) -> Result<Self, SummaryError> {
         let url = config.chat_completions_url()?;
-        let timeout = Duration::from_millis(config.limits.timeout_ms.max(1));
+        let timeout = config.limits.timeout.max(Duration::from_millis(1));
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .user_agent(concat!("kmet/", env!("CARGO_PKG_VERSION")))
@@ -259,7 +259,11 @@ impl DaemonClient {
         )
         .await?;
 
-        let deadline = Duration::from_millis(self.config.limits.timeout_ms.saturating_add(250));
+        let deadline = self
+            .config
+            .limits
+            .timeout
+            .saturating_add(Duration::from_millis(250));
         let response = tokio::time::timeout(deadline, read_http_response(&mut reader))
             .await
             .map_err(|_| SummaryError::Timeout)??;
@@ -282,7 +286,7 @@ impl DaemonClient {
         if let Some(parent) = path.parent() {
             crate::socket::ensure_private_dir(parent)?;
         }
-        let startup_timeout = Duration::from_millis(self.config.startup_timeout_ms);
+        let startup_timeout = self.config.startup_timeout;
         let Ok(lock) = StartupLock::acquire(path) else {
             // Another client is starting the daemon. Wait for it.
             return wait_until_live(path, startup_timeout).await;

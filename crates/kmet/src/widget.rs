@@ -482,6 +482,7 @@ impl LogsWidget {
 /// One MCP tool exposed by a server, shown in the `/mcp` detail view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct McpToolItem {
+    pub name: String,
     pub qualified_name: String,
     pub description: String,
 }

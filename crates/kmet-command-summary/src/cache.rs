@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +89,10 @@ pub struct CacheStats {
     pub negative_hits: u64,
 }
 
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Bounded cache with entry and byte limits.
 #[derive(Debug)]
 pub struct Cache {
@@ -148,16 +153,16 @@ impl Cache {
 
     /// Store a validated summary.
     pub fn insert_summary(&mut self, key: CacheKey, summary: String, now_ms: u64) {
-        let ttl = self.config.ttl_ms;
+        let ttl = duration_ms(self.config.ttl);
         self.insert(key, CacheValue::Summary(summary), ttl, now_ms);
     }
 
     /// Store a short-lived failure when a negative TTL is configured.
     pub fn insert_negative(&mut self, key: CacheKey, error: SummaryError, now_ms: u64) {
-        if let Some(ttl) = self.config.negative_ttl_ms
-            && ttl > 0
+        if let Some(ttl) = self.config.negative_ttl
+            && !ttl.is_zero()
         {
-            self.insert(key, CacheValue::Negative(error), ttl, now_ms);
+            self.insert(key, CacheValue::Negative(error), duration_ms(ttl), now_ms);
         }
     }
 
@@ -279,7 +284,7 @@ mod tests {
     #[test]
     fn hit_and_ttl_expiration() {
         let mut cache = Cache::new(CacheConfig {
-            ttl_ms: 100,
+            ttl: Duration::from_millis(100),
             ..CacheConfig::default()
         });
         let k = key("ls", "/tmp");
@@ -343,7 +348,7 @@ mod tests {
         assert!(cache.get(&k, 0).is_none());
 
         let mut cache = Cache::new(CacheConfig {
-            negative_ttl_ms: Some(10),
+            negative_ttl: Some(Duration::from_millis(10)),
             ..CacheConfig::default()
         });
         cache.insert_negative(k.clone(), SummaryError::Inference("bad".to_owned()), 0);

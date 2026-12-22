@@ -19,6 +19,8 @@ model-fetch = ["dep:hf-hub"]
 [dependencies]
 half = { workspace = true, optional = true }
 hf-hub = { workspace = true, optional = true }
+humantime.workspace = true
+humantime-serde.workspace = true
 ort = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["rustls", "json"] }
 serde.workspace = true

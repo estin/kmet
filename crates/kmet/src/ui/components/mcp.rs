@@ -171,9 +171,9 @@ fn draw_detail(
         for tool in &item.tools {
             let description = tool.description.trim();
             let text = if description.is_empty() {
-                format!("  • {}", tool.qualified_name)
+                format!("  • {}", tool.name)
             } else {
-                format!("  • {} - {}", tool.qualified_name, description)
+                format!("  • {} - {}", tool.name, description)
             };
             lines.push(Line::from(Span::styled(
                 truncate_to_width(&text, width),

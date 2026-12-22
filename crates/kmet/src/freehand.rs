@@ -169,7 +169,7 @@ pub fn start(
         .as_deref()
         .unwrap_or(&settings.system_prompt)
         .to_string();
-    let mcp_timeout = Duration::from_secs(settings.mcp.timeout_secs.max(1));
+    let mcp_timeout = settings.mcp.timeout.max(Duration::from_millis(1));
     let (notice_tx, notice_rx) = mpsc::unbounded_channel::<Notice>();
     let agent = AgentSettings {
         base_url: settings.compatible_base_url(),
@@ -177,7 +177,7 @@ pub fn start(
         fallback_system_prompt,
         context: settings.context.clone(),
         max_steps: request.max_steps_per_turn.unwrap_or(settings.max_steps),
-        bash_timeout: Duration::from_secs(settings.bash_timeout_secs),
+        bash_timeout: settings.bash_timeout,
         bash_output_bytes: settings.bash_output_bytes,
         skills,
         retry: settings.retry.clone(),
@@ -1027,7 +1027,7 @@ fn emit_extension_refreshed(
                 .tools
                 .iter()
                 .map(|tool| McpToolInfo {
-                    name: tool.original_name.clone(),
+                    name: tool.display_name.clone(),
                     qualified_name: tool.name.clone(),
                     description: tool.description.clone().unwrap_or_default(),
                     parameters: mcp_tool_parameters(&tool.input_schema),
@@ -2102,7 +2102,7 @@ fn spawn_command_summary(
     if !settings.summaries.is_active() {
         return None;
     }
-    let min_duration = Duration::from_secs(settings.command_summary.min_command_duration_secs);
+    let min_duration = settings.command_summary.min_command_duration;
     let handle = Arc::clone(&settings.summaries);
     let notices = settings.notices.clone();
     let events = events.clone();

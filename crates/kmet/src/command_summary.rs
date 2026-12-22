@@ -40,10 +40,10 @@ pub(crate) struct SummaryStatus {
     pub socket_live: bool,
     pub loaded: bool,
     pub failed: bool,
-    pub paused_remaining_secs: Option<u64>,
-    pub min_command_duration_secs: u64,
-    pub slow_inference_ms: u64,
-    pub pause_after_slow_secs: u64,
+    pub paused_remaining: Option<Duration>,
+    pub min_command_duration: Duration,
+    pub slow_inference: Duration,
+    pub pause_after_slow: Duration,
 }
 
 /// Lazily loaded command summarizer for one Kmet session.
@@ -95,13 +95,13 @@ impl CommandSummaryHandle {
 
     /// Current status for the `/info` popup.
     pub(crate) fn status(&self) -> SummaryStatus {
-        let paused_remaining_secs = self
+        let paused_remaining = self
             .paused_until
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .and_then(|until| {
                 let now = Instant::now();
-                (until > now).then(|| until.duration_since(now).as_secs().max(1))
+                (until > now).then(|| until.duration_since(now).max(Duration::from_millis(1)))
             });
         let loaded = self
             .state
@@ -123,10 +123,10 @@ impl CommandSummaryHandle {
             socket_live,
             loaded,
             failed,
-            paused_remaining_secs,
-            min_command_duration_secs: self.settings.min_command_duration_secs,
-            slow_inference_ms: self.settings.slow_inference_ms,
-            pause_after_slow_secs: self.settings.pause_after_slow_secs,
+            paused_remaining,
+            min_command_duration: self.settings.min_command_duration,
+            slow_inference: self.settings.slow_inference,
+            pause_after_slow: self.settings.pause_after_slow,
         }
     }
 
@@ -160,7 +160,8 @@ impl CommandSummaryHandle {
         let client = self.client().await?;
         let started = Instant::now();
         let outcome = client.summarize_in(command, cwd).await;
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed = started.elapsed();
+        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let summary = match outcome {
             Ok(summary) if !summary.is_empty() => summary,
             Ok(_) => {
@@ -178,7 +179,7 @@ impl CommandSummaryHandle {
                             "Command summary request timed out after {duration_ms} ms: {error}"
                         ),
                     );
-                    self.maybe_pause_after_slow_request(duration_ms);
+                    self.maybe_pause_after_slow_request(elapsed);
                 } else {
                     self.logger.error(
                         LOG_TARGET,
@@ -191,7 +192,7 @@ impl CommandSummaryHandle {
                 return None;
             }
         };
-        self.maybe_pause_after_slow_request(duration_ms);
+        self.maybe_pause_after_slow_request(elapsed);
         Some(SummaryOutput {
             summary,
             duration_ms,
@@ -214,33 +215,36 @@ impl CommandSummaryHandle {
         false
     }
 
-    fn maybe_pause_after_slow_request(&self, duration_ms: u64) {
-        let threshold = self.settings.slow_inference_ms;
-        if threshold == 0 || duration_ms <= threshold {
+    fn maybe_pause_after_slow_request(&self, elapsed: Duration) {
+        let threshold = self.settings.slow_inference;
+        if threshold.is_zero() || elapsed <= threshold {
             return;
         }
-        let pause_secs = self.settings.pause_after_slow_secs;
-        if pause_secs == 0 {
+        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let threshold = humantime::format_duration(threshold);
+        let pause = self.settings.pause_after_slow;
+        if pause.is_zero() {
             self.logger.warn(
                 LOG_TARGET,
-                format!("Slow command summary request ({duration_ms} ms > {threshold} ms)"),
+                format!("Slow command summary request ({duration_ms} ms > {threshold})"),
             );
             return;
         }
+        let pause_text = humantime::format_duration(pause);
         self.logger.warn(
             LOG_TARGET,
             format!(
-                "Slow command summary request ({duration_ms} ms > {threshold} ms); pausing summaries for {pause_secs}s"
+                "Slow command summary request ({duration_ms} ms > {threshold}); pausing summaries for {pause_text}"
             ),
         );
-        let until = Instant::now() + Duration::from_secs(pause_secs);
+        let until = Instant::now() + pause;
         *self
             .paused_until
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(until);
         if !self.pause_notice_sent.swap(true, Ordering::SeqCst) {
             let text = format!(
-                "Command summaries paused for {pause_secs}s after slow request ({duration_ms} ms > {threshold} ms)."
+                "Command summaries paused for {pause_text} after slow request ({duration_ms} ms > {threshold})."
             );
             *self
                 .warning
@@ -348,7 +352,7 @@ fn load_client(
             max_input_tokens: settings.max_input_tokens,
             max_new_tokens: settings.max_new_tokens,
             max_chars: settings.max_chars,
-            timeout_ms: settings.timeout_ms,
+            timeout: settings.timeout,
         },
         worker_threads: settings.worker_threads,
         socket_path: settings.socket_path.clone(),
@@ -663,9 +667,9 @@ mod tests {
             mode: "http".to_owned(),
             base_url: Some(format!("http://{addr}")),
             model: Some("test-model".to_owned()),
-            timeout_ms: 2_000,
-            slow_inference_ms: 20,
-            pause_after_slow_secs: 0,
+            timeout: Duration::from_secs(2),
+            slow_inference: Duration::from_millis(20),
+            pause_after_slow: Duration::ZERO,
             ..CommandSummarySettings::default()
         };
         let handle = CommandSummaryHandle::new(settings).with_logger(logger);

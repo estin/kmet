@@ -112,8 +112,9 @@ provider environment variable: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 
 Other settings include `effort`, `max_steps`, `context_limit`,
 `context_usage_direction`, `prompt_symbol`, `ascii_symbols`, `herdr`,
-`bash_timeout_secs`, `bash_output_bytes`, `transcript_limit_bytes`,
-`system_prompt`, `skills`, `mcp`, and `retry`.
+`bash_timeout`, `bash_output_bytes`, `transcript_limit_bytes`,
+`system_prompt`, `skills`, `mcp`, and `retry`. Timeout and delay settings use
+humantime strings such as `"30s"`, `"2m"`, or `"1500ms"`.
 `context_limit` sets the fallback model context window used for the status
 line percentage, defaulting to `1000000`. `context_usage_direction` sets the
 status line percentage direction: `used` counts up from `0%` to `100%`, while
@@ -251,7 +252,7 @@ unset, Kmet does not read the MCP config file and does not spawn any server.
 [mcp]
 enabled = false              # set true to opt in
 # config_path = "~/.config/kmet/mcp.json"
-timeout_secs = 30            # startup and one tool call timeout
+timeout = "30s"              # startup and one tool call timeout
 max_output_bytes = 65536     # maximum bytes returned from one MCP tool call
 ```
 
@@ -289,7 +290,7 @@ tools and the disconnect option; press `d`, `x`, or `Delete` to disconnect it.
 
 Text results from MCP tools are converted to tool results. Unsupported result
 content such as images or embedded resources returns a clear tool error. Calls
-are bounded by `timeout_secs` and `max_output_bytes`. Kmet never executes MCP
+are bounded by `timeout` and `max_output_bytes`. Kmet never executes MCP
 output as commands. Server processes are closed on session shutdown and
 cancellation.
 
@@ -342,16 +343,16 @@ mode = "disabled" # disabled, local, daemon, or http
 # base_url = "https://api.openai.com/v1"
 # api_key = "sk-..."
 # model = "gpt-4o-mini"
-timeout_ms = 2000
+timeout = "2s"
 max_input_tokens = 512
 max_new_tokens = 24
 # worker_threads = 4 # unset uses 1/3 of available CPU threads
 # socket_path = "/run/user/1000/kmet/command-summary.sock"
 # daemon_command = "kmet summaryd"
 # onnxruntime_lib = "/path/to/libonnxruntime.so"
-min_command_duration_secs = 3
-slow_inference_ms = 1500
-pause_after_slow_secs = 300
+min_command_duration = "3s"
+slow_inference = "1500ms"
+pause_after_slow = "5m"
 ```
 
 To download the default ONNX model
@@ -391,13 +392,13 @@ available CPU threads (minimum one, so 12 CPUs gives 4 workers). The legacy
 `max_chars` setting is accepted but ignored: summary length is not limited.
 The compact tool view truncates long summaries, and expanding the tool with
 `Ctrl+O` or a click shows the full summary text. Kmet summarizes only commands
-that run at least `min_command_duration_secs`. The summary request
+that run at least `min_command_duration`. The summary request
 starts asynchronously after that threshold while the command is still running,
 does not wait for the command result, measures request duration on the Kmet
 side, and logs load failures, request errors, and slow requests to the session
 log under `[command_summary]`. If a request takes
-longer than `slow_inference_ms`, Kmet pauses new summary requests for
-`pause_after_slow_secs` (5 minutes by default) to reduce load. The raw Bash
+longer than `slow_inference`, Kmet pauses new summary requests for
+`pause_after_slow` (5 minutes by default) to reduce load. The raw Bash
 command always stays in the transcript, and any failure falls back to the raw
 command.
 

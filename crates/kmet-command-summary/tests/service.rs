@@ -86,7 +86,7 @@ async fn failures_do_not_poison_cache_and_ttl_expires() {
     let engine = MockEngine::new();
     let mut cfg = config(SummaryMode::Local);
     cfg.cache = CacheConfig {
-        ttl_ms: 30,
+        ttl: Duration::from_millis(30),
         ..CacheConfig::default()
     };
     let service = SummaryService::new(cfg, engine.clone());
@@ -102,7 +102,7 @@ async fn failures_do_not_poison_cache_and_ttl_expires() {
 async fn negative_cache_is_opt_in_and_expires() {
     let engine = MockEngine::with_fixed("cargo test && echo done");
     let mut cfg = config(SummaryMode::Local);
-    cfg.cache.negative_ttl_ms = Some(40);
+    cfg.cache.negative_ttl = Some(Duration::from_millis(40));
     let service = SummaryService::new(cfg, engine.clone());
     assert_eq!(
         service.summarize("ls", None).await,
@@ -167,7 +167,7 @@ async fn model_identity_change_invalidates_cache() {
 async fn timeout_returns_error_and_releases_waiters() {
     let engine = MockEngine::with_delay(200);
     let mut cfg = config(SummaryMode::Local);
-    cfg.limits.timeout_ms = 20;
+    cfg.limits.timeout = Duration::from_millis(20);
     let service = SummaryService::new(cfg, engine);
     assert_eq!(
         service.summarize("ls", None).await,

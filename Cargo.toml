@@ -33,6 +33,8 @@ ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "
 half = "2"
 tokenizers = "0.22.2"
 hf-hub = "0.4.3"
+humantime = "2.4"
+humantime-serde = "1.1"
 unicode-width = "0.2"
 kmet-mcp = { path = "crates/kmet-mcp" }
 

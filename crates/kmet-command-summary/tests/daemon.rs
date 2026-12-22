@@ -25,10 +25,10 @@ fn daemon_config() -> SummaryConfig {
     SummaryConfig {
         enabled: true,
         mode: SummaryMode::Daemon,
-        idle_shutdown_secs: 0,
+        idle_shutdown: Duration::ZERO,
         autostart: false,
         limits: Limits {
-            timeout_ms: 2_000,
+            timeout: Duration::from_secs(2),
             ..Limits::default()
         },
         ..SummaryConfig::default()
@@ -225,7 +225,7 @@ async fn full_queue_returns_busy_without_blocking() {
     let gate = engine.gate.clone().unwrap();
     let mut config = daemon_config();
     config.queue_capacity = 1;
-    config.limits.timeout_ms = 5_000;
+    config.limits.timeout = Duration::from_secs(5);
     let client_cfg = client_config_from(&config, &socket);
     let daemon = start_daemon(config, &socket, engine.clone()).await;
 
@@ -257,7 +257,7 @@ async fn client_disconnect_cancels_request() {
     let engine = MockEngine::with_gate();
     let gate = engine.gate.clone().unwrap();
     let mut config = daemon_config();
-    config.limits.timeout_ms = 5_000;
+    config.limits.timeout = Duration::from_secs(5);
     let client_cfg = client_config_from(&config, &socket);
     let daemon = start_daemon(config.clone(), &socket, engine.clone()).await;
 
@@ -304,7 +304,7 @@ async fn leader_disconnect_keeps_coalesced_waiter_alive() {
     let engine = MockEngine::with_gate();
     let gate = engine.gate.clone().unwrap();
     let mut config = daemon_config();
-    config.limits.timeout_ms = 5_000;
+    config.limits.timeout = Duration::from_secs(5);
     let client_cfg = client_config_from(&config, &socket);
     let daemon = start_daemon(config.clone(), &socket, engine.clone()).await;
 
@@ -382,7 +382,7 @@ async fn idle_daemon_shuts_down_and_cleans_up() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("summary.sock");
     let mut config = daemon_config();
-    config.idle_shutdown_secs = 1;
+    config.idle_shutdown = Duration::from_secs(1);
     let (shutdown, receiver) = shutdown_channel();
     let handle = tokio::spawn(run_daemon(
         config,
@@ -468,7 +468,7 @@ async fn external_http_endpoint_sends_openai_request_with_bearer_key() {
         api_key: Some("test-secret-key".to_owned()),
         model: Some("gpt-4o-mini".to_owned()),
         limits: Limits {
-            timeout_ms: 2_000,
+            timeout: Duration::from_secs(2),
             ..Limits::default()
         },
         ..SummaryConfig::default()
@@ -510,7 +510,7 @@ async fn external_http_endpoint_maps_errors_and_timeouts() {
         mode: SummaryMode::Http,
         base_url: Some(format!("http://{addr}/v1")),
         limits: Limits {
-            timeout_ms: 150,
+            timeout: Duration::from_millis(150),
             ..Limits::default()
         },
         ..SummaryConfig::default()

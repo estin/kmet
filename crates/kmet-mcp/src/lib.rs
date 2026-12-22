@@ -183,6 +183,8 @@ pub struct McpToolSpec {
     pub server: String,
     /// Original MCP tool name.
     pub original_name: String,
+    /// Human-friendly name for TUI display.
+    pub display_name: String,
     pub description: Option<String>,
     /// Provider-neutral input schema normalized with `ante_llm::types::normalize_tool_schema`.
     pub input_schema: Value,
@@ -337,10 +339,17 @@ impl McpManager {
                             .map(str::trim)
                             .filter(|description| !description.is_empty())
                             .map(ToOwned::to_owned);
+                        let title = tool.title.as_deref().or_else(|| {
+                            tool.annotations
+                                .as_ref()
+                                .and_then(|annotations| annotations.title.as_deref())
+                        });
+                        let display_name = pretty_tool_name(title, &original_name);
                         let spec = McpToolSpec {
                             name: qualified_name.clone(),
                             server: name.clone(),
                             original_name: original_name.clone(),
+                            display_name,
                             description,
                             input_schema,
                         };
@@ -515,6 +524,50 @@ fn validate_name_part(part: &str, kind: &str, server: &str) -> Result<()> {
     Ok(())
 }
 
+/// Convert an MCP tool name or title into a short TUI label.
+///
+/// MCP `title` wins when present. Otherwise underscores and hyphens become
+/// spaces and the first letter is capitalized, so `search_graph` becomes
+/// `Search graph`.
+#[must_use]
+pub fn pretty_tool_name(title: Option<&str>, original_name: &str) -> String {
+    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+        return title.to_owned();
+    }
+    humanize_name(original_name)
+}
+
+/// Humanize an MCP tool name for TUI display.
+#[must_use]
+pub fn humanize_name(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|ch: char| ch == '_' || ch == '-' || ch.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.is_empty() {
+        return name.trim().to_owned();
+    }
+    let mut label = words.join(" ");
+    let mut chars = label.chars();
+    if let Some(first) = chars.next() {
+        let mut capitalized = first.to_uppercase().collect::<String>();
+        capitalized.push_str(chars.as_str());
+        label = capitalized;
+    }
+    label
+}
+
+/// Derive a TUI label from a model-facing MCP tool name.
+#[must_use]
+pub fn display_tool_name(qualified_name: &str) -> String {
+    if let Some(rest) = qualified_name.strip_prefix("mcp__")
+        && let Some((_server, tool)) = rest.split_once("__")
+    {
+        return humanize_name(tool);
+    }
+    humanize_name(qualified_name)
+}
+
 fn validate_tool_name(server: &str, original_name: &str, qualified: &str) -> Result<()> {
     validate_name_part(original_name, "tool", server)?;
     let chars = qualified.chars().count();
@@ -617,6 +670,7 @@ tool_names = [name for name in os.environ.get("FAKE_TOOLS", "echo,error,image,bi
 tools = [
     {
         "name": name,
+        "title": "Fake " + name.capitalize(),
         "description": "Fake " + name,
         "inputSchema": {
             "type": "object",
@@ -810,6 +864,7 @@ for raw in sys.stdin:
             .find(|tool| tool.original_name == "echo")
             .ok_or_else(|| anyhow!("missing echo tool"))?;
         assert_eq!(echo.description.as_deref(), Some("Fake echo"));
+        assert_eq!(echo.display_name, "Fake Echo");
         assert_eq!(echo.input_schema["type"], "object");
         assert!(echo.input_schema["properties"]["text"].is_object());
         assert!(echo.input_schema.get("$schema").is_none());

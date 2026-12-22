@@ -139,7 +139,7 @@ impl SummaryService {
         let engine = Arc::clone(&self.engine);
         let cache = Arc::clone(&self.cache);
         let inflight = Arc::clone(&self.inflight);
-        let timeout = std::time::Duration::from_millis(self.config.limits.timeout_ms);
+        let timeout = self.config.limits.timeout;
         let max_chars = self.config.limits.max_chars;
         let started_at = self.started_at;
         let task_key = key.clone();
