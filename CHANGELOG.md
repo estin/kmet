@@ -2,6 +2,21 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.5.0 (2026-12-22)
+
+### Features
+
+- **kmet:** Improve model context limit resolution
+- **kmet:** Estimate restored context usage and add direction option
+- **kmet:** Default command summaries to CodeT5 ONNX
+- **kmet:** Humanize MCP tool names and use humantime durations
+- **kmet:** Enable command summaries in release binary
+
+### Bug Fixes
+
+- **kmet:** Address review findings
+- **kmet:** Use rustls for model fetch in release builds
+
 ## v0.4.0 (2026-12-22)
 
 ### Features
