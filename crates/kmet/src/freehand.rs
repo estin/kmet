@@ -1791,12 +1791,17 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn format_output_stub(path: &Path, output: &str, preview_bytes: usize) -> String {
+fn format_output_stub(
+    path: &Path,
+    output: &str,
+    limit_bytes: usize,
+    preview_bytes: usize,
+) -> String {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let bytes = output.len();
     let lines = output.lines().count();
     let mut stub = format!(
-        "Tool output too large: {bytes} bytes, {lines} lines.\nfull output file: {}\nUse standard Bash tools such as rg, sed, head, or tail to read slices of the file.\n",
+        "Tool output too large: {bytes} bytes, {lines} lines (output limit: {limit_bytes} bytes).\nfull output file: {}\n",
         path.display()
     );
     let head_budget = preview_bytes / 2;
@@ -1843,6 +1848,7 @@ fn offload_tool_output(
     Some(format_output_stub(
         &path,
         output,
+        threshold,
         settings.context.offload_preview_bytes,
     ))
 }
@@ -5155,15 +5161,16 @@ for raw in sys.stdin:
         assert_eq!(sanitize_tool_use_id("call/big id"), "call_big_id");
         assert_eq!(sanitize_tool_use_id(""), "tool");
         let text = format!("{}middle{}", "é".repeat(80), "终".repeat(80));
-        let stub = format_output_stub(Path::new("/tmp/outputs/0001-x.txt"), &text, 15);
+        let stub = format_output_stub(Path::new("/tmp/outputs/0001-x.txt"), &text, 16, 15);
         assert!(stub.contains("full output file: /tmp/outputs/0001-x.txt"));
         assert!(stub.contains(&format!("{} bytes, 1 lines", text.len())));
-        assert!(stub.contains("rg, sed, head, or tail"));
+        assert!(stub.contains("output limit: 16 bytes"));
+        assert!(!stub.contains("Use standard Bash tools"));
         assert!(stub.contains("--- head ---"));
         assert!(stub.contains("--- tail ---"));
         assert!(stub.contains('é'));
         assert!(stub.contains('终'));
-        let tiny = format_output_stub(Path::new("/tmp/x.txt"), "abc", 1);
+        let tiny = format_output_stub(Path::new("/tmp/x.txt"), "abc", 1, 1);
         assert!(!tiny.contains("--- head ---"));
         assert!(tiny.contains("--- tail ---"));
     }
@@ -5223,7 +5230,8 @@ for raw in sys.stdin:
         let output = result.content.as_text();
         assert!(output.contains("full output file: "));
         assert!(output.contains("bytes, 2 lines"));
-        assert!(output.contains("rg, sed, head, or tail"));
+        assert!(output.contains("output limit: 256 bytes"));
+        assert!(!output.contains("Use standard Bash tools"));
         assert!(output.contains("start-"));
         assert!(output.contains("-end"));
         assert!(!output.contains(&"x".repeat(500)));
@@ -5483,7 +5491,8 @@ for raw in sys.stdin:
         let output = result.content.as_text();
         assert!(output.contains("full output file: "));
         assert!(output.contains("0001-mcp-big.txt"));
-        assert!(output.contains("rg, sed, head, or tail"));
+        assert!(output.contains("output limit: 80 bytes"));
+        assert!(!output.contains("Use standard Bash tools"));
         shutdown_mcp(&settings).await;
         Ok(())
     }

@@ -418,7 +418,7 @@ impl StablePrefix {
             inputs.cwd,
             inputs.transcript_path,
             inputs.context.recent_messages,
-            inputs.context.offload_output_bytes > 0,
+            inputs.context.offload_output_bytes,
         )?;
         if !system_prompt.is_empty() {
             system_blocks.push(Arc::from(system_prompt));
@@ -582,7 +582,7 @@ fn build_system_prompt(
     cwd: &Path,
     transcript_path: &Path,
     recent_messages: usize,
-    offload_enabled: bool,
+    offload_output_bytes: usize,
 ) -> Result<(String, Vec<PrefixSource>)> {
     let (base, base_source) = if let Some(path) = &config.file {
         let resolved = resolve_path(cwd, path);
@@ -638,7 +638,7 @@ fn build_system_prompt(
     sections.push(transcript_contract(
         transcript_path,
         recent_messages,
-        offload_enabled,
+        offload_output_bytes,
     ));
     sections.push("After each model turn, I add a separate [harness] note. It reports provider-measured context for the last request and an approximate estimate for the next request. The estimate can be wrong. If it warns that context is near the limit, decide whether to shorten the editable transcript before the next request. I do not shorten it automatically.".to_string());
     Ok((sections.join("\n\n"), sources))
@@ -647,12 +647,12 @@ fn build_system_prompt(
 fn transcript_contract(
     transcript_path: &Path,
     recent_messages: usize,
-    offload_enabled: bool,
+    offload_output_bytes: usize,
 ) -> String {
     let outputs = outputs_dir_for_transcript(transcript_path);
-    let outputs_note = if offload_enabled {
+    let outputs_note = if offload_output_bytes > 0 {
         format!(
-            " Large tool outputs are saved under {} (Bash exposes this directory as $FREEHAND_OUTPUTS); each offloaded result gives the exact file path and a short preview.",
+            " Tool output over {offload_output_bytes} bytes is saved under {} (Bash exposes this directory as $FREEHAND_OUTPUTS); each offloaded result gives the exact file path and a short preview. Use standard Bash tools such as rg, sed, head, or tail to read slices of the file.",
             outputs.display()
         )
     } else {
@@ -1327,6 +1327,18 @@ mod tests {
             dir.path().join("outputs").display()
         )));
         assert!(prefix.system_blocks[0].contains("$FREEHAND_OUTPUTS"));
+        assert!(prefix.system_blocks[0].contains(&format!(
+            "Tool output over {} bytes is saved",
+            context.offload_output_bytes
+        )));
+        assert_eq!(
+            prefix
+                .system_blocks
+                .iter()
+                .filter(|block| block.contains("Use standard Bash tools"))
+                .count(),
+            1
+        );
         assert!(block.contains("- Session time:"));
         assert!(block.contains("- Loaded skills: 0"));
         assert!(block.contains("- Available CLI tools:"));
@@ -1361,6 +1373,12 @@ mod tests {
                 .system_blocks
                 .iter()
                 .any(|block| block.contains("$FREEHAND_OUTPUTS"))
+        );
+        assert!(
+            !prefix
+                .system_blocks
+                .iter()
+                .any(|block| block.contains("Use standard Bash tools"))
         );
         assert!(!prefix.summary.format_message().contains("Tool outputs:"));
         let environment = prefix

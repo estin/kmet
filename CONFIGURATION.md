@@ -177,7 +177,9 @@ Tool results larger than `context.offload_output_bytes` are saved under the
 session transcript directory in `outputs/` instead of entering the model
 context directly. The tool result keeps a byte and line count, the absolute
 file path, and a UTF-8-safe head and tail preview. Bash receives this directory
-as `$FREEHAND_OUTPUTS`. Failed commands keep their exit code or timeout prefix
+as `$FREEHAND_OUTPUTS`. The stable prefix tells the model the byte threshold
+and how to read slices of an offloaded file once, instead of repeating that
+hint in every stub. Failed commands keep their exit code or timeout prefix
 outside the stub, and a write failure falls back to the inline output.
 `bash_output_bytes` defaults to 1 MiB (1048576) for Bash capture.
 
