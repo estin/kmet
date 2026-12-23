@@ -50,7 +50,8 @@ use crate::{
     logging::SessionLogger,
     models_dev::SharedCatalog,
     session_store::{
-        ReplaceReason, SessionMeta, SessionStore, create_dir_private, validate_messages,
+        LoadedSession, ReplaceReason, SessionLock, SessionMeta, SessionStore, create_dir_private,
+        validate_messages,
     },
     settings::{ContextSettings, RetrySettings, Settings},
     skills::SkillCatalog,
@@ -88,6 +89,10 @@ struct AgentSettings {
 
 fn emit(events: &Events, id: Id, event: Evt) {
     let _ = events.send(event_msg(event, Some(id)));
+}
+
+fn read_only_message(id: &Id) -> String {
+    format!("Session {id} is read-only because another Kmet instance has it active.")
 }
 
 fn provider(id: &str, settings: &Settings) -> Result<Arc<dyn ChatClient>> {
@@ -242,6 +247,8 @@ async fn serve_session(
     let mut is_new_session = true;
     let mut meter = Meter::default();
     let mut deferred_ops: VecDeque<OpMsg> = VecDeque::new();
+    let mut _active_lock: Option<SessionLock> = None;
+    let mut read_only: Option<Id> = None;
     'session: loop {
         let msg = if let Some(msg) = deferred_ops.pop_front() {
             msg
@@ -252,6 +259,16 @@ async fn serve_session(
             }
         };
         let id = msg.id;
+        if let Some(session_id) = read_only
+            && matches!(&msg.op, Op::UserInput(_) | Op::Steer(_))
+        {
+            emit(
+                &events,
+                id,
+                Evt::Error(read_only_message(&session_id).into()),
+            );
+            continue;
+        }
         if let Op::Steer(text) = &msg.op {
             if let Some(name) = crate::decode_mcp_disconnect(text) {
                 disconnect_mcp(&agent, name, &info, &events, id).await;
@@ -264,6 +281,8 @@ async fn serve_session(
         let is_steer = matches!(&msg.op, Op::Steer(_));
         match msg.op {
             Op::StartSession(_) => {
+                _active_lock = None;
+                read_only = None;
                 start_session(
                     &mut info,
                     &mut transcript,
@@ -272,6 +291,34 @@ async fn serve_session(
                     &events,
                     id,
                 );
+                if let Some(store) = store.as_deref() {
+                    match store.try_lock_session(&info.session_id) {
+                        Ok(Some(lock)) => _active_lock = Some(lock),
+                        Ok(None) => emit(
+                            &events,
+                            id,
+                            Evt::Error(
+                                format!(
+                                    "Session {} is already active in another Kmet instance.",
+                                    info.session_id
+                                )
+                                .into(),
+                            ),
+                        ),
+                        Err(error) => emit(
+                            &events,
+                            id,
+                            Evt::Error(
+                                format!("Failed to lock session {}: {error}", info.session_id)
+                                    .into(),
+                            ),
+                        ),
+                    }
+                }
+                let _ = agent.notices.send(Notice::SessionMode {
+                    session_id: info.session_id,
+                    read_only: false,
+                });
                 meter = Meter::default();
                 session_persisted = false;
                 session_prefix = None;
@@ -285,6 +332,14 @@ async fn serve_session(
                 }
             }
             Op::UpdateSession(update) => {
+                if let Some(session_id) = read_only {
+                    emit(
+                        &events,
+                        id,
+                        Evt::Error(read_only_message(&session_id).into()),
+                    );
+                    continue;
+                }
                 update_session(
                     update,
                     backend.as_ref(),
@@ -298,7 +353,7 @@ async fn serve_session(
                 .await;
             }
             Op::ResumeSession { session_id, .. } => {
-                if resume_session(
+                match resume_session(
                     session_id,
                     &mut info,
                     &mut transcript,
@@ -307,33 +362,61 @@ async fn serve_session(
                     &events,
                     id,
                 ) {
-                    session_persisted = true;
-                    session_prefix = None;
-                    is_new_session = false;
-                    meter = Meter::default();
-                    info.model.context_limit = resolve_context_limit(
-                        backend.as_ref(),
-                        &info.model.id,
-                        default_context_limit,
-                    )
-                    .await;
-                    emit(&events, id, Evt::SessionUpdated(Box::new(info.clone())));
-                    if matches!(
-                        connect_mcp_with_ops(
-                            &agent,
-                            &info,
-                            &events,
-                            id,
-                            &mut ops,
-                            &mut deferred_ops,
+                    ResumeOutcome::Writable(lock) => {
+                        _active_lock = Some(lock);
+                        read_only = None;
+                        session_persisted = true;
+                        session_prefix = None;
+                        is_new_session = false;
+                        meter = Meter::default();
+                        info.model.context_limit = resolve_context_limit(
+                            backend.as_ref(),
+                            &info.model.id,
+                            default_context_limit,
                         )
-                        .await,
-                        McpWait::Shutdown
-                    ) {
-                        break 'session;
+                        .await;
+                        emit(&events, id, Evt::SessionUpdated(Box::new(info.clone())));
+                        let _ = agent.notices.send(Notice::SessionMode {
+                            session_id: info.session_id,
+                            read_only: false,
+                        });
+                        if matches!(
+                            connect_mcp_with_ops(
+                                &agent,
+                                &info,
+                                &events,
+                                id,
+                                &mut ops,
+                                &mut deferred_ops,
+                            )
+                            .await,
+                            McpWait::Shutdown
+                        ) {
+                            break 'session;
+                        }
                     }
-                } else {
-                    session_persisted = false;
+                    ResumeOutcome::ReadOnly => {
+                        _active_lock = None;
+                        read_only = Some(info.session_id);
+                        session_persisted = false;
+                        session_prefix = None;
+                        is_new_session = false;
+                        meter = Meter::default();
+                        info.model.context_limit = resolve_context_limit(
+                            backend.as_ref(),
+                            &info.model.id,
+                            default_context_limit,
+                        )
+                        .await;
+                        emit(&events, id, Evt::SessionUpdated(Box::new(info.clone())));
+                        let _ = agent.notices.send(Notice::SessionMode {
+                            session_id: info.session_id,
+                            read_only: true,
+                        });
+                    }
+                    ResumeOutcome::Failed => {
+                        session_persisted = false;
+                    }
                 }
             }
             Op::UserInput(text) | Op::Steer(text) => {
@@ -1108,6 +1191,20 @@ async fn shutdown_mcp(agent: &AgentSettings) {
     }
 }
 
+enum ResumeOutcome {
+    Writable(SessionLock),
+    ReadOnly,
+    Failed,
+}
+
+fn apply_loaded_session(info: &mut SessionInfo, loaded: &LoadedSession) {
+    info.session_id = loaded.meta.id;
+    info.title.clone_from(&loaded.title);
+    info.model.id.clone_from(&loaded.meta.model);
+    info.model.effort = loaded.meta.effort;
+    info.model.context_limit = None;
+}
+
 fn resume_session(
     session_id: Id,
     info: &mut SessionInfo,
@@ -1116,62 +1213,85 @@ fn resume_session(
     logger: &SessionLogger,
     events: &Events,
     id: Id,
-) -> bool {
+) -> ResumeOutcome {
     let Some(store) = store else {
         emit(events, id, Evt::Error("Session store is disabled.".into()));
-        return false;
+        return ResumeOutcome::Failed;
     };
-    match store.load_transcript(&session_id) {
-        Ok(loaded) => {
-            info.session_id = loaded.meta.id;
-            info.title.clone_from(&loaded.title);
-            info.model.id.clone_from(&loaded.meta.model);
-            info.model.effort = loaded.meta.effort;
-            info.model.context_limit = None;
-            let saved = store
-                .transcript_dir(&info.session_id)
-                .and_then(|dir| transcript.bind(dir))
-                .and_then(|()| transcript.save(&loaded.messages));
-            match saved {
-                Ok(()) => {
-                    let _ = logger.bind_path(&transcript.log_path());
-                    logger.info(
-                        "session",
-                        format!(
-                            "Resumed session {} ({} messages, source={})",
-                            info.session_id,
-                            loaded.messages.len(),
-                            loaded.path.display()
-                        ),
-                    );
-                    emit(events, id, Evt::SessionStart(Box::new(info.clone())));
-                    emit(
-                        events,
-                        id,
-                        Evt::Info(
-                            format!(
-                                "Resumed session {} from {}",
-                                info.session_id,
-                                loaded.path.display()
-                            )
-                            .into(),
-                        ),
-                    );
-                    true
-                }
-                Err(error) => {
-                    emit(events, id, Evt::Error(error.to_string().into()));
-                    false
-                }
-            }
-        }
+    let loaded = match store.load_transcript(&session_id) {
+        Ok(loaded) => loaded,
         Err(error) => {
             emit(
                 events,
                 id,
                 Evt::Error(format!("Failed to resume session {session_id}: {error}").into()),
             );
-            false
+            return ResumeOutcome::Failed;
+        }
+    };
+    let lock = match store.try_lock_session(&session_id) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            apply_loaded_session(info, &loaded);
+            logger.info(
+                "session",
+                format!(
+                    "Session {} is active in another Kmet instance; opened read-only",
+                    info.session_id
+                ),
+            );
+            emit(events, id, Evt::SessionStart(Box::new(info.clone())));
+            emit(
+                events,
+                id,
+                Evt::Info(read_only_message(&info.session_id).into()),
+            );
+            return ResumeOutcome::ReadOnly;
+        }
+        Err(error) => {
+            emit(
+                events,
+                id,
+                Evt::Error(format!("Failed to lock session {session_id}: {error}").into()),
+            );
+            return ResumeOutcome::Failed;
+        }
+    };
+    apply_loaded_session(info, &loaded);
+    let saved = store
+        .transcript_dir(&info.session_id)
+        .and_then(|dir| transcript.bind(dir))
+        .and_then(|()| transcript.save(&loaded.messages));
+    match saved {
+        Ok(()) => {
+            let _ = logger.bind_path(&transcript.log_path());
+            logger.info(
+                "session",
+                format!(
+                    "Resumed session {} ({} messages, source={})",
+                    info.session_id,
+                    loaded.messages.len(),
+                    loaded.path.display()
+                ),
+            );
+            emit(events, id, Evt::SessionStart(Box::new(info.clone())));
+            emit(
+                events,
+                id,
+                Evt::Info(
+                    format!(
+                        "Resumed session {} from {}",
+                        info.session_id,
+                        loaded.path.display()
+                    )
+                    .into(),
+                ),
+            );
+            ResumeOutcome::Writable(lock)
+        }
+        Err(error) => {
+            emit(events, id, Evt::Error(error.to_string().into()));
+            ResumeOutcome::Failed
         }
     }
 }
@@ -4075,13 +4195,86 @@ for raw in sys.stdin:
             &events,
             Id::op(),
         );
-        assert!(resumed);
+        assert!(matches!(resumed, ResumeOutcome::Writable(_)));
         assert_eq!(info.session_id, saved_id);
         assert_eq!(info.title.as_deref(), Some("Saved title"));
         assert_eq!(info.provider.id, "active-provider");
         assert_eq!(info.model.id, "saved-model");
         assert_eq!(info.model.effort, Some(Effort::High));
         assert_eq!(info.cwd, PathBuf::from("/active/cwd"));
+        assert_eq!(transcript.load()?[0].content.as_text(), "saved prompt");
+        Ok(())
+    }
+
+    #[test]
+    fn resume_while_session_locked_opens_read_only_then_recovers() -> Result<()> {
+        use crate::session_store::SessionStoreConfig;
+
+        let temp = TempDir::new()?;
+        let store = SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?;
+        let saved_id = Id::ses();
+        store.create_session(SessionMeta {
+            id: saved_id,
+            created_at: Utc::now(),
+            cwd: PathBuf::from("/saved/cwd"),
+            git_branch: None,
+            provider: "saved-provider".into(),
+            model: "saved-model".into(),
+            effort: Some(Effort::High),
+            title: Some("Saved title".into()),
+        })?;
+        store.append_messages(&saved_id, &[Message::user_text("saved prompt".into())])?;
+        let held_lock = store.try_lock_session(&saved_id)?.context("held lock")?;
+
+        let mut info = SessionInfo::default();
+        info.model.id = "active-model".into();
+        let mut transcript = Transcript::new(1024 * 1024, 0)?;
+        transcript.save(&[])?;
+        let temp_transcript_path = transcript.path();
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let logger = SessionLogger::new();
+        let outcome = resume_session(
+            saved_id,
+            &mut info,
+            &mut transcript,
+            Some(&store),
+            &logger,
+            &events,
+            Id::op(),
+        );
+        assert!(matches!(outcome, ResumeOutcome::ReadOnly));
+        assert_eq!(info.session_id, saved_id);
+        assert_eq!(info.title.as_deref(), Some("Saved title"));
+        assert_eq!(info.model.id, "saved-model");
+        assert_eq!(info.model.effort, Some(Effort::High));
+        assert_eq!(transcript.path(), temp_transcript_path);
+        let mut saw_start = false;
+        let mut saw_read_only = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg.event {
+                Evt::SessionStart(start) if start.session_id == saved_id => saw_start = true,
+                Evt::Info(text) if text.to_string().contains("read-only") => saw_read_only = true,
+                _ => {}
+            }
+        }
+        assert!(saw_start);
+        assert!(saw_read_only);
+        drop(held_lock);
+
+        let outcome = resume_session(
+            saved_id,
+            &mut info,
+            &mut transcript,
+            Some(&store),
+            &logger,
+            &events,
+            Id::op(),
+        );
+        assert!(matches!(outcome, ResumeOutcome::Writable(_)));
         assert_eq!(transcript.load()?[0].content.as_text(), "saved prompt");
         Ok(())
     }

@@ -175,6 +175,18 @@ pub struct LoadedSession {
     pub path: PathBuf,
 }
 
+/// Exclusive lock for the session currently active in one Kmet process.
+#[derive(Debug)]
+pub(crate) struct SessionLock {
+    file: File,
+}
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// Disk-backed session store.
 pub struct SessionStore {
     root: PathBuf,
@@ -225,6 +237,26 @@ impl SessionStore {
     /// Persistent log file path inside the session directory.
     pub fn log_path(&self, id: &Id) -> Result<PathBuf> {
         Ok(self.transcript_dir(id)?.join("session.log"))
+    }
+
+    /// Try to acquire the active-session lock. Returns `None` when another process holds it.
+    pub(crate) fn try_lock_session(&self, id: &Id) -> Result<Option<SessionLock>> {
+        let dir = self.transcript_dir(id)?;
+        create_dir_private(&dir)?;
+        let path = dir.join("active.lock");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(SessionLock { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 
     /// Create a new session file and return its path.
@@ -1471,6 +1503,22 @@ mod tests {
         assert!(store.list_sessions(&ListFilter::default())?.is_empty());
         assert!(store.load_transcript(&id).is_err());
         assert!(store.delete(&id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn active_session_lock_rejects_second_holder_and_recovers_after_drop() -> Result<()> {
+        let temp = TempDir::new()?;
+        let first_store = store(temp.path(), None)?;
+        let other = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        first_store.create_session(meta)?;
+
+        let lock = first_store.try_lock_session(&id)?.context("first lock")?;
+        assert!(other.try_lock_session(&id)?.is_none());
+        drop(lock);
+        assert!(other.try_lock_session(&id)?.is_some());
         Ok(())
     }
 

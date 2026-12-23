@@ -45,6 +45,10 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
         Span::styled(app.branch.clone(), styles.status_text()),
     ];
 
+    if app.session_read_only.is_some() {
+        spans.push(Span::styled(" · read-only", styles.status_text()));
+    }
+
     if let Some(session_name) = &app.session_name {
         let used: usize = spans.iter().map(|span| span.content.width()).sum();
         let separator = " · ";

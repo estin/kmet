@@ -32,6 +32,13 @@ pub(crate) enum Notice {
         /// One-line summary text.
         summary: String,
     },
+    /// Session became writable or read-only for this Kmet instance.
+    SessionMode {
+        /// Session whose mode changed.
+        session_id: Id,
+        /// True when another Kmet instance owns the active session lock.
+        read_only: bool,
+    },
 }
 
 /// One event consumed by the TUI loop.

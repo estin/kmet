@@ -403,7 +403,10 @@ with `kmet --continue`. The session list shows rough ages in one unit such as
 `3h` or `2d`, and hovering a session shows its absolute created and last-turn
 dates at the bottom. In the session list, `Ctrl+A` or `Delete` asks to confirm
 archiving the selected session, then moves it into the `archive/` directory
-under the sessions directory.
+under the sessions directory. Only one Kmet instance can hold a session active
+for writing at a time. Other instances that open the same session get a
+read-only copy: they can view and export it, but cannot send messages or change
+its title or model.
 
 ## Themes
 

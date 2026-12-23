@@ -397,6 +397,7 @@ pub(crate) struct App {
     turn_started: Option<Instant>,
     flash_notice: Option<FlashNotice>,
     active_session: Option<Id>,
+    pub(crate) session_read_only: Option<Id>,
     pub(crate) archive_confirm: Option<ArchiveConfirm>,
     pub(crate) widget: Option<InteractiveWidget>,
     pub(crate) suggest: SlashSuggest,
@@ -480,6 +481,7 @@ impl App {
             turn_started: None,
             flash_notice: None,
             active_session: None,
+            session_read_only: None,
             archive_confirm: None,
             widget: None,
             suggest: SlashSuggest::default(),
@@ -542,6 +544,7 @@ impl App {
 
     fn restore_session(&mut self, session: &LoadedSession) {
         self.active_session = Some(session.meta.id);
+        self.session_read_only = None;
         self.model_id.clone_from(&session.meta.model);
         self.base_request.model = Some(session.meta.model.clone());
         self.base_request.effort = session.meta.effort;
@@ -618,6 +621,9 @@ impl App {
     }
 
     fn adjust_effort(&mut self, increase: bool) -> Action {
+        if self.reject_if_read_only() {
+            return Action::None;
+        }
         let levels = self
             .available_models
             .iter()
@@ -846,6 +852,21 @@ impl App {
             return None;
         }
         self.suggest.inline_hint(&self.input, &self.skills)
+    }
+
+    fn read_only_message(&self) -> String {
+        self.session_read_only.map_or_else(String::new, |id| {
+            format!("Session {id} is read-only because another Kmet instance has it active.")
+        })
+    }
+
+    fn reject_if_read_only(&mut self) -> bool {
+        if self.session_read_only.is_none() {
+            return false;
+        }
+        let message = self.read_only_message();
+        self.push_entry(EntryKind::Error(message));
+        true
     }
 
     fn begin_turn(&mut self) {
@@ -1647,6 +1668,9 @@ impl App {
         if trimmed.is_empty() {
             return Action::None;
         }
+        if !trimmed.starts_with('/') && self.reject_if_read_only() {
+            return Action::None;
+        }
         if self.is_busy() && trimmed.starts_with('/') {
             let command = trimmed
                 .strip_prefix('/')
@@ -1722,6 +1746,11 @@ impl App {
         let mut parts = slash.splitn(2, char::is_whitespace);
         let name = parts.next().unwrap_or_default().trim();
         let rest = parts.next().unwrap_or_default().trim();
+        if self.session_read_only.is_some() && !slash_command_allowed_read_only(name) {
+            let message = self.read_only_message();
+            self.push_entry(EntryKind::Error(message));
+            return Action::None;
+        }
         match name {
             "exit" | "quit" => Action::Quit,
             "clear" | "new" => {
@@ -1828,6 +1857,9 @@ impl App {
         context_limit: Option<u32>,
         effort: Option<Effort>,
     ) -> Action {
+        if self.reject_if_read_only() {
+            return Action::None;
+        }
         let model_id = model_id.trim();
         if model_id.is_empty() {
             self.push_entry(EntryKind::Error("Model id must not be empty.".into()));
@@ -2935,6 +2967,15 @@ impl App {
                 self.set_tool_summary(&tool_use_id, &summary);
                 self.maybe_title_from_summary(session_id, &summary)
             }
+            Notice::SessionMode {
+                session_id,
+                read_only,
+            } => {
+                if self.active_session == Some(session_id) {
+                    self.session_read_only = read_only.then_some(session_id);
+                }
+                Action::None
+            }
         }
     }
 
@@ -3750,6 +3791,30 @@ fn resume_op(base: &SessionRequest, session_id: Id, interactive: bool) -> Op {
         permission_mode: None,
         max_steps_per_turn: base.max_steps_per_turn,
     }
+}
+
+fn slash_command_allowed_read_only(name: &str) -> bool {
+    matches!(
+        name,
+        "info"
+            | "logs"
+            | "log"
+            | "help"
+            | "keybindings"
+            | "keys"
+            | "skills"
+            | "export"
+            | "session"
+            | "sessions"
+            | "resume"
+            | "search"
+            | "copy"
+            | "exit"
+            | "quit"
+            | "queue"
+            | "queued"
+            | "mcp"
+    )
 }
 
 struct ExportArgs {
@@ -9096,6 +9161,51 @@ mod tests {
         ));
         assert_eq!(app.active_session, Some(target_id));
         Ok(())
+    }
+
+    #[test]
+    fn read_only_session_blocks_messages_and_session_mutations() {
+        let mut app = test_app();
+        let id = Id::ses();
+        app.active_session = Some(id);
+        let action = app.on_notice(Notice::SessionMode {
+            session_id: id,
+            read_only: true,
+        });
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.session_read_only, Some(id));
+
+        app.set_input("hello".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.input, "hello");
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry { kind: EntryKind::Error(text) }) if text.contains("read-only")
+        ));
+
+        app.set_input("/rename changed".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry { kind: EntryKind::Error(text) }) if text.contains("read-only")
+        ));
+
+        app.set_input("/clear".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry { kind: EntryKind::Error(text) }) if text.contains("read-only")
+        ));
+
+        let action = app.on_notice(Notice::SessionMode {
+            session_id: id,
+            read_only: false,
+        });
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.session_read_only, None);
     }
 
     #[test]
