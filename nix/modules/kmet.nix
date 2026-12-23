@@ -49,7 +49,6 @@ let
     version = workspaceVersion;
     src = cfg.source;
     cargoLock.lockFile = "${cfg.source}/Cargo.lock";
-    cargoBuildFeatures = [ "local-command-summaries" ];
     # Use vendored aws-lc and zstd dependencies, as Kmet's release build does.
     dontCargoUseSystemLibs = true;
     meta = {
@@ -81,7 +80,6 @@ let
     '') paths;
   launcher = pkgs.writeShellScriptBin "kmet-launcher" ''
     set -euo pipefail
-    export ORT_DYLIB_PATH="${pkgs.onnxruntime}/lib/libonnxruntime.so"
     exec ${selectedPackage}/bin/kmet "$@"
   '';
   sandbox = pkgs.writeShellScriptBin "kmet" ''
@@ -120,7 +118,6 @@ let
     environment=(
       --setenv="HOME=$home_directory"
       --setenv="PATH=''${PATH:-/usr/bin:/bin}"
-      --setenv="ORT_DYLIB_PATH=${pkgs.onnxruntime}/lib/libonnxruntime.so"
     )
     for name in XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_RUNTIME_DIR TERM COLORTERM LANG LC_ALL EDITOR VISUAL HERDR_ENV HERDR_TAB_ID HERDR_SOCKET_PATH HERDR_AGENT; do
       if [[ -v "$name" ]]; then

@@ -31,19 +31,7 @@ pub(crate) fn text(
         tool.command.lines().collect()
     };
     let first_line = command_lines.first().copied().unwrap_or_default();
-    let summary = tool
-        .summary
-        .as_deref()
-        .map(str::trim)
-        .filter(|summary| !summary.is_empty());
-    let description = if let Some(summary) = summary {
-        let text = if expanded {
-            summary.to_string()
-        } else {
-            truncate_to_width(summary, 72)
-        };
-        format!("{}: {}", tool.name, text)
-    } else if first_line.trim().is_empty() {
+    let description = if first_line.trim().is_empty() {
         tool.name.clone()
     } else {
         format!(

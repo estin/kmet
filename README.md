@@ -26,7 +26,7 @@ systemd sandbox.
 - Saved sessions you can resume, search, or export
 - One-shot execution with text or JSON output for scripts
 - Built-in support for OpenAI, Anthropic, Gemini, and OpenAI-compatible servers, with named provider profiles
-- Optional skills, local MCP tools, and short Bash command summaries
+- Optional skills and local MCP tools
 
 ## Get started
 

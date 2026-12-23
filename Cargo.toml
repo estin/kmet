@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kmet", "crates/kmet-command-summary", "crates/kmet-mcp"]
+members = ["crates/kmet", "crates/kmet-mcp"]
 
 [workspace.package]
 version = "0.7.0"
@@ -17,7 +17,6 @@ async-trait = "0.1"
 bonfig = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 crossterm = "0.29"
-kmet-command-summary = { path = "crates/kmet-command-summary" }
 futures-util = "0.3"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
@@ -29,10 +28,6 @@ serde_json = "1"
 serde_yaml_ng = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
-ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-27", "half"] }
-half = "2"
-tokenizers = "0.22.2"
-hf-hub = { version = "0.4.3", default-features = false, features = ["ureq"] }
 humantime = "2.4"
 humantime-serde = "1.1"
 unicode-width = "0.2"

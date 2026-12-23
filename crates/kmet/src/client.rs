@@ -23,15 +23,6 @@ impl std::error::Error for Closed {}
 /// Local notice that does not go through the shared Ante event protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Notice {
-    /// A validated display summary for one Bash tool call.
-    ToolSummary {
-        /// Session that owns the tool call.
-        session_id: Id,
-        /// Tool call id to update.
-        tool_use_id: String,
-        /// One-line summary text.
-        summary: String,
-    },
     /// Session became writable or read-only for this Kmet instance.
     SessionMode {
         /// Session whose mode changed.
@@ -42,6 +33,7 @@ pub(crate) enum Notice {
 }
 
 /// One event consumed by the TUI loop.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum ClientEvent {
     /// Agent protocol event, or `None` when the event channel closed.
     Agent(Option<EventMsg>),

@@ -32,7 +32,6 @@ use ratatui::{DefaultTerminal, layout::Rect};
 
 mod client;
 mod clipboard;
-mod command_summary;
 mod commands;
 mod context;
 mod editor;
@@ -138,7 +137,6 @@ pub(crate) struct ToolEntry {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) command: String,
-    pub(crate) summary: Option<String>,
     pub(crate) output: String,
     pub(crate) status: ToolStatus,
     pub(crate) duration: Option<Duration>,
@@ -368,7 +366,6 @@ struct FlashNotice {
 enum SessionTitleSource {
     None,
     FirstPrompt,
-    Summary,
     Explicit,
 }
 
@@ -430,7 +427,6 @@ pub(crate) struct App {
     keybindings: KeyBindings,
     pub(crate) skills: Arc<SkillCatalog>,
     logger: SessionLogger,
-    command_summary: Arc<command_summary::CommandSummaryHandle>,
 }
 
 impl App {
@@ -521,9 +517,6 @@ impl App {
             keybindings,
             skills: Arc::new(SkillCatalog::default()),
             logger: SessionLogger::new(),
-            command_summary: Arc::new(command_summary::CommandSummaryHandle::new(
-                settings.command_summary.clone(),
-            )),
         };
         if let Some(error) = theme_error {
             app.push_entry(EntryKind::Error(format!("Theme configuration: {error}")));
@@ -566,14 +559,6 @@ impl App {
             self.push_entry(EntryKind::Error(warning.clone()));
         }
         self.skills = skills;
-        self
-    }
-
-    fn with_command_summary(
-        mut self,
-        command_summary: Arc<command_summary::CommandSummaryHandle>,
-    ) -> Self {
-        self.command_summary = command_summary;
         self
     }
 
@@ -979,7 +964,6 @@ impl App {
             id: tool.id,
             name,
             command,
-            summary: None,
             output: String::new(),
             status: ToolStatus::Running,
             duration: None,
@@ -1026,21 +1010,6 @@ impl App {
             tool.duration = tool.started.take().map(|started| started.elapsed());
         }
         self.state = RunState::WaitingForTool;
-    }
-
-    fn set_tool_summary(&mut self, tool_use_id: &str, summary: &str) {
-        let summary = summary.trim();
-        if summary.is_empty() {
-            return;
-        }
-        for entry in self.entries.iter_mut().rev() {
-            if let EntryKind::Tool(tool) = &mut entry.kind
-                && tool.id == tool_use_id
-            {
-                tool.summary = Some(summary.to_owned());
-                break;
-            }
-        }
     }
 
     fn finish_running_tools(&mut self, interrupted: bool) {
@@ -2395,76 +2364,6 @@ impl App {
                 |store| store.root().display().to_string(),
             ),
         );
-        let summary = self.command_summary.status();
-        if summary.enabled {
-            add("Summaries", "enabled".to_string());
-            let is_http_mode = summary.mode.trim() == "http";
-            add("Summary mode", summary.mode);
-            if is_http_mode {
-                add(
-                    "Summary URL",
-                    summary.base_url.unwrap_or_else(|| "(not set)".to_string()),
-                );
-                add(
-                    "Summary model",
-                    summary.model.unwrap_or_else(|| "(default)".to_string()),
-                );
-            } else {
-                add(
-                    "Summary model",
-                    summary
-                        .model_dir
-                        .as_ref()
-                        .map_or_else(|| "(not set)".to_string(), |p| p.display().to_string()),
-                );
-            }
-            add(
-                "Summary socket",
-                summary
-                    .socket
-                    .as_ref()
-                    .map_or_else(|| "(not used)".to_string(), |p| p.display().to_string()),
-            );
-            add(
-                "Summary daemon",
-                if summary.socket_live {
-                    "connected/listening".to_string()
-                } else if summary.socket.is_some() {
-                    "not connected".to_string()
-                } else {
-                    "(n/a)".to_string()
-                },
-            );
-            add(
-                "Summary loaded",
-                if summary.loaded {
-                    "yes".to_string()
-                } else {
-                    "no".to_string()
-                },
-            );
-            add(
-                "Summary status",
-                if summary.failed {
-                    "disabled for session".to_string()
-                } else if let Some(remaining) = summary.paused_remaining {
-                    format!("paused ({} left)", humantime::format_duration(remaining))
-                } else {
-                    "ok".to_string()
-                },
-            );
-            add(
-                "Summary gate",
-                format!(
-                    "min command {} · slow {} · pause {}",
-                    humantime::format_duration(summary.min_command_duration),
-                    humantime::format_duration(summary.slow_inference),
-                    humantime::format_duration(summary.pause_after_slow)
-                ),
-            );
-        } else {
-            add("Summaries", "disabled".to_string());
-        }
         let columns = vec![
             BrowserColumn::fixed("Field", 14),
             BrowserColumn::fill("Value"),
@@ -3021,49 +2920,18 @@ impl App {
         self.on_event_with_parent(event, None);
     }
 
-    fn on_notice(&mut self, notice: Notice) -> Action {
+    fn on_notice(&mut self, notice: &Notice) -> Action {
         match notice {
-            Notice::ToolSummary {
-                session_id,
-                tool_use_id,
-                summary,
-            } => {
-                if self.active_session != Some(session_id) {
-                    return Action::None;
-                }
-                self.set_tool_summary(&tool_use_id, &summary);
-                self.maybe_title_from_summary(session_id, &summary)
-            }
             Notice::SessionMode {
                 session_id,
                 read_only,
             } => {
-                if self.active_session == Some(session_id) {
-                    self.session_read_only = read_only.then_some(session_id);
+                if self.active_session == Some(*session_id) {
+                    self.session_read_only = read_only.then_some(*session_id);
                 }
                 Action::None
             }
         }
-    }
-
-    fn maybe_title_from_summary(&mut self, session_id: Id, summary: &str) -> Action {
-        if !matches!(
-            self.session_title_source,
-            SessionTitleSource::None | SessionTitleSource::FirstPrompt
-        ) || self.active_session != Some(session_id)
-        {
-            return Action::None;
-        }
-        let title = summary.trim();
-        if title.is_empty() {
-            return Action::None;
-        }
-        self.session_name = Some(title.to_owned());
-        self.session_title_source = SessionTitleSource::Summary;
-        Action::send(Op::UpdateSession(SessionUpdate {
-            title: Some(title.to_owned()),
-            ..Default::default()
-        }))
     }
 
     pub(crate) fn set_branch(&mut self, branch: String) -> bool {
@@ -3202,8 +3070,6 @@ impl App {
             .title
             .as_deref()
             .filter(|title| !title.trim().is_empty())
-            && !(self.session_title_source == SessionTitleSource::Summary
-                && self.session_name.as_deref() == Some(title))
         {
             self.session_name = Some(title.to_string());
             self.session_title_source = SessionTitleSource::Explicit;
@@ -3548,12 +3414,6 @@ Kmet - terminal coding agent
 Usage:
   kmet [options] [prompt]
   kmet -p [options] [prompt]
-  kmet summaryd [options]
-  kmet command-summary fetch [options]
-
-Subcommands:
-  summaryd                     Run the shared command summary daemon
-  command-summary fetch        Download the ONNX model for local/daemon command summaries
 
 Options:
   -p, --print                  Run one prompt without the TUI
@@ -3564,34 +3424,6 @@ Options:
   --continue                   Resume the latest session for this directory
   --no-sessions                Disable session persistence
   -V, --version                Show the version
-  -h, --help                   Show this help
-";
-
-const SUMMARYD_HELP: &str = "\
-Run the shared command summary daemon
-
-Usage:
-  kmet summaryd [--socket <path>] [--config <path>]
-
-Options:
-  --socket <path>              Unix socket path (default: config socket_path or $XDG_RUNTIME_DIR/kmet/command-summary.sock)
-  --config <path>              JSON SummaryConfig file (default: KMET_COMMAND_SUMMARY_DAEMON_CONFIG)
-  -h, --help                   Show this help
-";
-
-const COMMAND_SUMMARY_FETCH_HELP: &str = "\
-Download an ONNX model for local or daemon command summaries
-
-Usage:
-  kmet command-summary fetch [options]
-
-Options:
-  --dir <path>                 Target model directory (default: [command_summary].model_dir or ~/.cache/kmet/command-summary-model)
-  --repo <repo-id>             Hugging Face repo (default: Mitchins/codet5-small-terminal-describer-ONNX)
-  --revision <rev>             Hugging Face revision (default: main)
-  --remote-file <path>         Remote ONNX file path in repo (default: int8/encoder_model.onnx)
-  --model-file <name>          Local ONNX filename in target dir (default: encoder_model.onnx)
-  --quiet                      Disable download progress output
   -h, --help                   Show this help
 ";
 
@@ -3606,123 +3438,8 @@ struct Cli {
     output_format: OutputFormat,
     provider: Option<String>,
     model: Option<String>,
-    summaryd: Option<command_summary::SummarydOptions>,
-    command_summary_fetch: Option<command_summary::FetchModelOptions>,
     version: bool,
     help: bool,
-}
-
-fn parse_summaryd_cli(
-    mut args: impl Iterator<Item = String>,
-) -> Result<command_summary::SummarydOptions> {
-    let mut options = command_summary::SummarydOptions::default();
-    while let Some(arg) = args.next() {
-        if let Some(value) = arg.strip_prefix("--socket=") {
-            if value.is_empty() {
-                bail!("--socket needs a path");
-            }
-            options.socket = Some(PathBuf::from(value));
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--config=") {
-            if value.is_empty() {
-                bail!("--config needs a path");
-            }
-            options.config = Some(PathBuf::from(value));
-            continue;
-        }
-        match arg.as_str() {
-            "--socket" => {
-                let Some(value) = args.next() else {
-                    bail!("--socket needs a path");
-                };
-                options.socket = Some(PathBuf::from(value));
-            }
-            "--config" => {
-                let Some(value) = args.next() else {
-                    bail!("--config needs a path");
-                };
-                options.config = Some(PathBuf::from(value));
-            }
-            "-h" | "--help" => options.help = true,
-            other => bail!("Unknown argument for summaryd: {other}"),
-        }
-    }
-    Ok(options)
-}
-
-fn parse_command_summary_cli(
-    mut args: impl Iterator<Item = String>,
-) -> Result<command_summary::FetchModelOptions> {
-    let mut options = command_summary::FetchModelOptions::default();
-    match args.next().as_deref() {
-        None | Some("-h" | "--help") => {
-            options.help = true;
-            return Ok(options);
-        }
-        Some("fetch") => {}
-        Some(other) => {
-            bail!("Unknown command-summary subcommand: {other} (expected `fetch`)");
-        }
-    }
-    while let Some(arg) = args.next() {
-        if let Some(value) = arg.strip_prefix("--dir=") {
-            options.dir = Some(PathBuf::from(value));
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--repo=") {
-            options.repo = value.to_string();
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--revision=") {
-            options.revision = value.to_string();
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--remote-file=") {
-            options.remote_file = value.to_string();
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--model-file=") {
-            options.model_file = value.to_string();
-            continue;
-        }
-        match arg.as_str() {
-            "--dir" => {
-                let Some(value) = args.next() else {
-                    bail!("--dir needs a directory path");
-                };
-                options.dir = Some(PathBuf::from(value));
-            }
-            "--repo" => {
-                let Some(value) = args.next() else {
-                    bail!("--repo needs a Hugging Face repository id");
-                };
-                options.repo = value;
-            }
-            "--revision" => {
-                let Some(value) = args.next() else {
-                    bail!("--revision needs a git ref or commit");
-                };
-                options.revision = value;
-            }
-            "--remote-file" => {
-                let Some(value) = args.next() else {
-                    bail!("--remote-file needs a file path in the repo");
-                };
-                options.remote_file = value;
-            }
-            "--model-file" => {
-                let Some(value) = args.next() else {
-                    bail!("--model-file needs a local filename");
-                };
-                options.model_file = value;
-            }
-            "--quiet" => options.quiet = true,
-            "-h" | "--help" => options.help = true,
-            other => bail!("Unknown argument for command-summary fetch: {other}"),
-        }
-    }
-    Ok(options)
 }
 
 fn set_prompt(cli: &mut Cli, value: String) -> Result<()> {
@@ -3736,16 +3453,6 @@ fn set_prompt(cli: &mut Cli, value: String) -> Result<()> {
 fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<Cli> {
     let mut cli = Cli::default();
     let mut args = args.into_iter().peekable();
-    if args.peek().map(String::as_str) == Some("summaryd") {
-        let _ = args.next();
-        cli.summaryd = Some(parse_summaryd_cli(args)?);
-        return Ok(cli);
-    }
-    if args.peek().map(String::as_str) == Some("command-summary") {
-        let _ = args.next();
-        cli.command_summary_fetch = Some(parse_command_summary_cli(args)?);
-        return Ok(cli);
-    }
     let mut positional_only = false;
     while let Some(arg) = args.next() {
         if positional_only {
@@ -4039,7 +3746,6 @@ fn entries_from_messages(messages: &[Message]) -> Vec<Entry> {
                                         call.name.clone()
                                     },
                                     command,
-                                    summary: None,
                                     output: String::new(),
                                     status: ToolStatus::Completed,
                                     duration: None,
@@ -4106,31 +3812,6 @@ pub async fn run() -> Result<()> {
         stdout.flush()?;
         return Ok(());
     }
-    if let Some(summaryd_options) = cli.summaryd {
-        if summaryd_options.help {
-            let mut stdout = std::io::stdout();
-            stdout.write_all(SUMMARYD_HELP.as_bytes())?;
-            stdout.flush()?;
-            return Ok(());
-        }
-        return command_summary::run_summaryd(summaryd_options).await;
-    }
-    if let Some(fetch_options) = cli.command_summary_fetch {
-        if fetch_options.help {
-            let mut stdout = std::io::stdout();
-            stdout.write_all(COMMAND_SUMMARY_FETCH_HELP.as_bytes())?;
-            stdout.flush()?;
-            return Ok(());
-        }
-        let configured_dir = if fetch_options.dir.is_none() {
-            Settings::load()
-                .ok()
-                .and_then(|settings| settings.command_summary.model_dir)
-        } else {
-            None
-        };
-        return command_summary::run_fetch_model(fetch_options, configured_dir).await;
-    }
     let noninteractive = cli.print || cli.prompt.is_some();
     let raw_prompt = if noninteractive {
         Some(read_noninteractive_prompt(cli.prompt.as_deref())?)
@@ -4188,16 +3869,6 @@ pub async fn run() -> Result<()> {
         let _ = models_dev::load_shared(&catalog_target).await;
     });
     let logger = SessionLogger::new();
-    let command_summary = Arc::new(
-        command_summary::CommandSummaryHandle::new(
-            if noninteractive || !freehand::command_summaries_enabled(&settings) {
-                crate::settings::CommandSummarySettings::default()
-            } else {
-                settings.command_summary.clone()
-            },
-        )
-        .with_logger(logger.clone()),
-    );
     let mut client = freehand::start(
         &request,
         &settings,
@@ -4205,7 +3876,6 @@ pub async fn run() -> Result<()> {
         Arc::clone(&skills),
         model_catalog.clone(),
         logger.clone(),
-        Arc::clone(&command_summary),
     )?;
     let initial_session = match async {
         if let Some(id) = resume_id {
@@ -4253,7 +3923,6 @@ pub async fn run() -> Result<()> {
         &settings,
         initial_session,
         model_catalog,
-        command_summary,
     )
     .await;
     let _ = execute!(
@@ -4310,7 +3979,7 @@ async fn open_external_editor(
 fn handle_client_event(app: &mut App, event: ClientEvent) -> Action {
     match event {
         ClientEvent::Agent(message) => handle_agent_event(app, message),
-        ClientEvent::Notice(notice) => app.on_notice(notice),
+        ClientEvent::Notice(notice) => app.on_notice(&notice),
     }
 }
 
@@ -4333,13 +4002,10 @@ async fn run_ui(
     settings: &Settings,
     initial_session: Option<LoadedSession>,
     model_catalog: models_dev::SharedCatalog,
-    command_summary: Arc<command_summary::CommandSummaryHandle>,
 ) -> Result<()> {
     let history =
         PromptHistory::default_path().map_or_else(PromptHistory::new, PromptHistory::load);
-    app = app
-        .with_history(history)
-        .with_command_summary(command_summary);
+    app = app.with_history(history);
     if let Some(session) = &initial_session {
         app.restore_session(session);
     }
@@ -5013,114 +4679,6 @@ mod tests {
             .iter()
             .filter(|entry| matches!(entry.kind, EntryKind::QueuedUser { .. }))
             .count()
-    }
-
-    #[test]
-    fn cli_parses_summaryd_subcommand() -> Result<()> {
-        let cli = parse_cli(["summaryd"].map(str::to_string))?;
-        let summaryd = cli.summaryd.context("expected summaryd options")?;
-        assert_eq!(summaryd, command_summary::SummarydOptions::default());
-
-        let cli = parse_cli(
-            [
-                "summaryd",
-                "--socket",
-                "/tmp/command-summary.sock",
-                "--config=/tmp/config.json",
-            ]
-            .map(str::to_string),
-        )?;
-        let summaryd = cli.summaryd.context("expected custom summaryd options")?;
-        assert_eq!(
-            summaryd.socket.as_deref(),
-            Some(Path::new("/tmp/command-summary.sock"))
-        );
-        assert_eq!(
-            summaryd.config.as_deref(),
-            Some(Path::new("/tmp/config.json"))
-        );
-        assert!(!summaryd.help);
-
-        let cli = parse_cli(["summaryd", "--socket=/tmp/other.sock"].map(str::to_string))?;
-        assert_eq!(
-            cli.summaryd.and_then(|options| options.socket).as_deref(),
-            Some(Path::new("/tmp/other.sock"))
-        );
-        let help_cli = parse_cli(["summaryd", "--help"].map(str::to_string))?;
-        assert!(help_cli.summaryd.is_some_and(|options| options.help));
-        assert!(parse_cli(["summaryd", "--bogus"].map(str::to_string)).is_err());
-        assert!(parse_cli(["summaryd", "--socket"].map(str::to_string)).is_err());
-        assert!(parse_cli(["summaryd", "--config="].map(str::to_string)).is_err());
-
-        let prompt_cli = parse_cli(["--", "summaryd"].map(str::to_string))?;
-        assert_eq!(prompt_cli.summaryd, None);
-        assert_eq!(prompt_cli.prompt.as_deref(), Some("summaryd"));
-        Ok(())
-    }
-
-    #[test]
-    fn cli_parses_command_summary_fetch_subcommand() -> Result<()> {
-        let cli = parse_cli(["command-summary", "fetch"].map(str::to_string))?;
-        let fetch = cli
-            .command_summary_fetch
-            .context("expected command-summary fetch options")?;
-        assert_eq!(fetch, command_summary::FetchModelOptions::default());
-        assert_eq!(fetch.repo, "Mitchins/codet5-small-terminal-describer-ONNX");
-        assert_eq!(fetch.remote_file, "int8/encoder_model.onnx");
-        assert_eq!(fetch.model_file, "encoder_model.onnx");
-
-        let cli = parse_cli(
-            [
-                "command-summary",
-                "fetch",
-                "--dir",
-                "/tmp/smol-model",
-                "--repo=onnx-community/SmolLM2-360M-Instruct-ONNX",
-                "--revision",
-                "abc123",
-                "--remote-file=onnx/model_int8.onnx",
-                "--model-file",
-                "model_q4f16.onnx",
-                "--quiet",
-            ]
-            .map(str::to_string),
-        )?;
-        let fetch = cli
-            .command_summary_fetch
-            .context("expected custom command-summary fetch options")?;
-        assert_eq!(fetch.dir.as_deref(), Some(Path::new("/tmp/smol-model")));
-        assert_eq!(fetch.repo, "onnx-community/SmolLM2-360M-Instruct-ONNX");
-        assert_eq!(fetch.revision, "abc123");
-        assert_eq!(fetch.remote_file, "onnx/model_int8.onnx");
-        assert_eq!(fetch.model_file, "model_q4f16.onnx");
-        assert!(fetch.quiet);
-        assert!(!fetch.help);
-
-        let help_cli = parse_cli(["command-summary", "--help"].map(str::to_string))?;
-        assert!(
-            help_cli
-                .command_summary_fetch
-                .is_some_and(|options| options.help)
-        );
-        let fetch_help_cli = parse_cli(["command-summary", "fetch", "-h"].map(str::to_string))?;
-        assert!(
-            fetch_help_cli
-                .command_summary_fetch
-                .is_some_and(|options| options.help)
-        );
-
-        assert!(parse_cli(["command-summary", "unknown"].map(str::to_string)).is_err());
-        assert!(parse_cli(["command-summary", "fetch", "--bogus"].map(str::to_string)).is_err());
-        assert!(parse_cli(["command-summary", "fetch", "--dir"].map(str::to_string)).is_err());
-
-        // Passing `--` or `-p` first still treats `command-summary` as a prompt.
-        let prompt_cli = parse_cli(["--", "command-summary"].map(str::to_string))?;
-        assert_eq!(prompt_cli.command_summary_fetch, None);
-        assert_eq!(prompt_cli.prompt.as_deref(), Some("command-summary"));
-        let print_cli = parse_cli(["-p", "command-summary"].map(str::to_string))?;
-        assert_eq!(print_cli.command_summary_fetch, None);
-        assert_eq!(print_cli.prompt.as_deref(), Some("command-summary"));
-        Ok(())
     }
 
     #[test]
@@ -7406,7 +6964,6 @@ mod tests {
                 id: format!("t{n}"),
                 name: "Bash".into(),
                 command: format!("sleep 5s && echo \"{n} done\""),
-                summary: None,
                 output: format!("{n} done"),
                 status: ToolStatus::Completed,
                 duration: Some(Duration::from_secs(5)),
@@ -7455,7 +7012,6 @@ mod tests {
                 id: format!("t{n}"),
                 name: "Bash".into(),
                 command: format!("sleep 5s && echo \"{n} done\""),
-                summary: None,
                 output: format!("{n} done"),
                 status: ToolStatus::Completed,
                 duration: Some(Duration::from_secs(5)),
@@ -7467,7 +7023,6 @@ mod tests {
             id: "t3".into(),
             name: "Bash".into(),
             command: "sleep 5s && echo \"3 done\"".into(),
-            summary: None,
             output: String::new(),
             status: ToolStatus::Running,
             duration: None,
@@ -7504,7 +7059,6 @@ mod tests {
             id: "t1".into(),
             name: "Bash".into(),
             command: "cd /tmp".into(),
-            summary: None,
             output,
             status: ToolStatus::Completed,
             duration: Some(Duration::from_secs(1)),
@@ -7550,7 +7104,6 @@ mod tests {
             id: "t1".into(),
             name: "Bash".into(),
             command: "cd /tmp && echo hi".into(),
-            summary: None,
             output,
             status: ToolStatus::Completed,
             duration: Some(Duration::from_millis(58400)),
@@ -7561,7 +7114,6 @@ mod tests {
             id: "t2".into(),
             name: "Bash".into(),
             command: "echo first\necho second".into(),
-            summary: None,
             output: "second output".into(),
             status: ToolStatus::Completed,
             duration: Some(Duration::from_millis(1200)),
@@ -7853,7 +7405,6 @@ mod tests {
                 id: "t1".into(),
                 name: "Bash".into(),
                 command: "sleep 10".into(),
-                summary: None,
                 output: String::new(),
                 status: ToolStatus::Running,
                 duration: None,
@@ -9443,7 +8994,7 @@ mod tests {
         let mut app = test_app();
         let id = Id::ses();
         app.active_session = Some(id);
-        let action = app.on_notice(Notice::SessionMode {
+        let action = app.on_notice(&Notice::SessionMode {
             session_id: id,
             read_only: true,
         });
@@ -9475,7 +9026,7 @@ mod tests {
             Some(Entry { kind: EntryKind::Error(text) }) if text.contains("read-only")
         ));
 
-        let action = app.on_notice(Notice::SessionMode {
+        let action = app.on_notice(&Notice::SessionMode {
             session_id: id,
             read_only: false,
         });
@@ -9825,7 +9376,6 @@ mod tests {
             "Branch: main",
             "Skills: 2",
             "MCP servers: files",
-            "Summaries: disabled",
             &format!("Session store: {}", store.root().display()),
         ] {
             assert!(
@@ -9834,8 +9384,6 @@ mod tests {
             );
         }
         assert!(!text.contains("MCP servers: files, down"));
-        assert!(!text.contains("Summary mode"));
-        assert!(!text.contains("Summary gate"));
         assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
 
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -9874,37 +9422,6 @@ mod tests {
             .and_then(|row| row.cells.get(1))
             .map(String::as_str);
         assert_eq!(skills, Some("2"));
-        Ok(())
-    }
-
-    #[test]
-    fn slash_info_shows_summary_details_when_enabled() -> Result<()> {
-        let summary = crate::settings::CommandSummarySettings {
-            enabled: true,
-            mode: "http".into(),
-            base_url: Some("http://localhost:8080".into()),
-            ..Default::default()
-        };
-        let mut app = test_app().with_command_summary(Arc::new(
-            command_summary::CommandSummaryHandle::new(summary),
-        ));
-        app.set_input("/info".into());
-        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(matches!(action, Action::None));
-        let Some(InteractiveWidget::Popup(popup)) = app.widget.as_ref() else {
-            bail!("expected info popup");
-        };
-        let rows: std::collections::HashMap<&str, &str> = popup
-            .rows
-            .iter()
-            .filter_map(|row| match (row.cells.first(), row.cells.get(1)) {
-                (Some(field), Some(value)) => Some((field.as_str(), value.as_str())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(rows.get("Summaries"), Some(&"enabled"));
-        assert_eq!(rows.get("Summary mode"), Some(&"http"));
-        assert_eq!(rows.get("Summary URL"), Some(&"http://localhost:8080"));
         Ok(())
     }
 
@@ -10425,268 +9942,6 @@ mod tests {
             &entry.kind,
             EntryKind::Info(text) if text == "No session log file available yet."
         )));
-        Ok(())
-    }
-
-    #[test]
-    fn first_command_summary_replaces_first_prompt_title_and_emits_update() {
-        let mut app = test_app();
-        let session_id = Id::ses();
-        app.active_session = Some(session_id);
-        app.set_input("check the workspace status".into());
-        let _ = app.submit_input();
-        assert_eq!(
-            app.session_name.as_deref(),
-            Some("check the workspace status")
-        );
-
-        app.entries.push(Entry {
-            kind: EntryKind::Tool(ToolEntry {
-                id: "tool-1".into(),
-                name: "Bash".into(),
-                command: "git status".into(),
-                summary: None,
-                output: String::new(),
-                status: ToolStatus::Completed,
-                duration: None,
-                expanded: None,
-                started: None,
-            }),
-        });
-
-        let action = handle_client_event(
-            &mut app,
-            ClientEvent::Notice(Notice::ToolSummary {
-                session_id,
-                tool_use_id: "tool-1".into(),
-                summary: "Check git status".into(),
-            }),
-        );
-        assert_eq!(app.session_name.as_deref(), Some("Check git status"));
-        assert!(matches!(
-            action,
-            Action::Send(op) if matches!(
-                *op,
-                Op::UpdateSession(SessionUpdate {
-                    title: Some(ref title),
-                    ..
-                }) if title == "Check git status"
-            )
-        ));
-        assert!(matches!(
-            app.entries.last(),
-            Some(Entry {
-                kind: EntryKind::Tool(tool)
-            }) if tool.summary.as_deref() == Some("Check git status")
-        ));
-
-        // A second summary updates the tool row but does not replace the first summary title.
-        app.entries.push(Entry {
-            kind: EntryKind::Tool(ToolEntry {
-                id: "tool-2".into(),
-                name: "Bash".into(),
-                command: "cargo test".into(),
-                summary: None,
-                output: String::new(),
-                status: ToolStatus::Completed,
-                duration: None,
-                expanded: None,
-                started: None,
-            }),
-        });
-        let second = handle_client_event(
-            &mut app,
-            ClientEvent::Notice(Notice::ToolSummary {
-                session_id,
-                tool_use_id: "tool-2".into(),
-                summary: "Run workspace tests".into(),
-            }),
-        );
-        assert!(matches!(second, Action::None));
-        assert_eq!(app.session_name.as_deref(), Some("Check git status"));
-        assert!(matches!(
-            app.entries.last(),
-            Some(Entry {
-                kind: EntryKind::Tool(tool)
-            }) if tool.summary.as_deref() == Some("Run workspace tests")
-        ));
-    }
-
-    #[test]
-    fn tool_summary_notice_renders_while_turn_is_still_running() -> Result<()> {
-        let mut app = test_app();
-        let session_id = Id::ses();
-        app.active_session = Some(session_id);
-        app.session_name = Some("Session".into());
-        app.session_title_source = SessionTitleSource::Explicit;
-        app.state = RunState::ExecutingTool;
-        app.entries.push(Entry {
-            kind: EntryKind::Tool(ToolEntry {
-                id: "tool-1".into(),
-                name: "Bash".into(),
-                command: "sleep 10s".into(),
-                summary: None,
-                output: String::new(),
-                status: ToolStatus::Running,
-                duration: None,
-                expanded: None,
-                started: Some(Instant::now()),
-            }),
-        });
-
-        let mut terminal = Terminal::new(TestBackend::new(100, 20))?;
-        let before = render_buffer_text(&mut terminal, &mut app)?;
-        assert!(before.contains("Bash: sleep 10s"));
-        assert!(!before.contains("Bash: Sleep 10 seconds"));
-
-        let action = handle_client_event(
-            &mut app,
-            ClientEvent::Notice(Notice::ToolSummary {
-                session_id,
-                tool_use_id: "tool-1".into(),
-                summary: "Sleep 10 seconds".into(),
-            }),
-        );
-        assert!(matches!(action, Action::None));
-        assert_eq!(app.state, RunState::ExecutingTool);
-
-        let after = render_buffer_text(&mut terminal, &mut app)?;
-        assert!(after.contains("Bash: Sleep 10 seconds"));
-        assert!(after.contains("sleep 10s"));
-        Ok(())
-    }
-
-    #[test]
-    fn long_tool_summary_truncates_compact_and_expands_full_width() -> Result<()> {
-        let mut app = test_app();
-        let long_summary = "Sleep for ten seconds while preserving every repeated word in the expanded summary line";
-        app.entries.push(Entry {
-            kind: EntryKind::Tool(ToolEntry {
-                id: "tool-1".into(),
-                name: "Bash".into(),
-                command: "sleep 10s".into(),
-                summary: Some(long_summary.into()),
-                output: String::new(),
-                status: ToolStatus::Completed,
-                duration: None,
-                expanded: None,
-                started: None,
-            }),
-        });
-
-        let mut terminal = Terminal::new(TestBackend::new(220, 12))?;
-        let compact = render_buffer_text(&mut terminal, &mut app)?;
-        assert!(compact.contains("Bash: Sleep for ten seconds"));
-        assert!(compact.contains('…'));
-        assert!(!compact.contains("expanded summary line"));
-
-        app.expanded_output = true;
-        let expanded = render_buffer_text(&mut terminal, &mut app)?;
-        assert!(expanded.contains(&format!("Bash: {long_summary}")));
-        assert!(expanded.contains("Sleep for ten seconds while preserving every repeated word"));
-        Ok(())
-    }
-
-    #[test]
-    fn command_summary_preserves_renamed_and_restored_titles_and_ignores_stale_session()
-    -> Result<()> {
-        let mut app = test_app();
-        let session_id = Id::ses();
-        app.active_session = Some(session_id);
-        app.set_input("/rename My explicit title".into());
-        let _ = app.submit_input();
-        let action = handle_client_event(
-            &mut app,
-            ClientEvent::Notice(Notice::ToolSummary {
-                session_id,
-                tool_use_id: "tool-1".into(),
-                summary: "Check git status".into(),
-            }),
-        );
-        assert!(matches!(action, Action::None));
-        assert_eq!(app.session_name.as_deref(), Some("My explicit title"));
-
-        let temp = tempfile::TempDir::new()?;
-        let store = SessionStore::open(session_store::SessionStoreConfig {
-            dir: Some(temp.path().to_path_buf()),
-            max_sessions: None,
-            transcript_limit_bytes: 1024 * 1024,
-        })?;
-        let restored_id = Id::ses();
-        store.create_session(session_store::SessionMeta {
-            id: restored_id,
-            created_at: Utc::now(),
-            cwd: PathBuf::from("/tmp/kmet"),
-            git_branch: None,
-            provider: "anthropic".into(),
-            model: "claude-sonnet-4-5-20250929".into(),
-            effort: None,
-            title: None,
-        })?;
-        store.append_messages(&restored_id, &[Message::user_text("old prompt".into())])?;
-        let loaded = store.load_transcript(&restored_id)?;
-        let mut restored = test_app();
-        restored.restore_session(&loaded);
-        assert_eq!(restored.session_name.as_deref(), Some("old prompt"));
-        let action = handle_client_event(
-            &mut restored,
-            ClientEvent::Notice(Notice::ToolSummary {
-                session_id: restored_id,
-                tool_use_id: "tool-1".into(),
-                summary: "Run tests".into(),
-            }),
-        );
-        assert!(matches!(action, Action::None));
-        assert_eq!(restored.session_name.as_deref(), Some("old prompt"));
-
-        // Notice from a different session is ignored completely.
-        let mut stale_app = test_app();
-        let active_id = Id::ses();
-        let other_id = Id::ses();
-        stale_app.active_session = Some(active_id);
-        stale_app.entries.push(Entry {
-            kind: EntryKind::Tool(ToolEntry {
-                id: "tool-1".into(),
-                name: "Bash".into(),
-                command: "git status".into(),
-                summary: None,
-                output: String::new(),
-                status: ToolStatus::Completed,
-                duration: None,
-                expanded: None,
-                started: None,
-            }),
-        });
-        let stale = handle_client_event(
-            &mut stale_app,
-            ClientEvent::Notice(Notice::ToolSummary {
-                session_id: other_id,
-                tool_use_id: "tool-1".into(),
-                summary: "Stale summary".into(),
-            }),
-        );
-        assert!(matches!(stale, Action::None));
-        assert_eq!(stale_app.session_name, None);
-        assert!(matches!(
-            stale_app.entries.last(),
-            Some(Entry {
-                kind: EntryKind::Tool(tool)
-            }) if tool.summary.is_none()
-        ));
-
-        // Notice arriving before a new session has an active_session id is also ignored.
-        let mut reset_app = test_app();
-        reset_app.active_session = None;
-        let reset_notice = handle_client_event(
-            &mut reset_app,
-            ClientEvent::Notice(Notice::ToolSummary {
-                session_id: other_id,
-                tool_use_id: "tool-1".into(),
-                summary: "Stale summary after reset".into(),
-            }),
-        );
-        assert!(matches!(reset_notice, Action::None));
-        assert_eq!(reset_app.session_name, None);
         Ok(())
     }
 

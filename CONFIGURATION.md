@@ -8,7 +8,7 @@ These examples use the `kmet` binary from [GitHub Releases](https://github.com/e
 - [General settings](#general-settings)
 - [Context](#context)
 - [Skills](#skills) and [MCP](#mcp)
-- [Retries](#retries) and [command summaries](#command-summaries)
+- [Retries](#retries)
 - [Sessions](#sessions), [themes](#themes), and [keybindings](#keybindings)
 - [Non-interactive mode](#non-interactive-mode) and [controls](#controls)
 
@@ -298,95 +298,6 @@ max_retries = 3
 `max_retries` counts retries after the first request attempt. Set
 `enabled = false` to fail on the first error.
 
-## Command summaries
-
-Kmet can add a short one-line summary to each Bash call and use the first
-valid summary as a fallback session title. The feature is off by default.
-Kmet also skips command summaries when `output_mode = "focus"`.
-The release binary supports `local`, `daemon`, and `http` modes.
-
-`local` and `daemon` modes also need a compatible ONNX Runtime native library
-at runtime. Kmet uses the `ort` crate with dynamic loading, so the Kmet binary
-does not embed ONNX Runtime, and `command-summary fetch` downloads only the
-model, tokenizer, and model config. Install ONNX Runtime from a system package
-or use the library shipped with a Python `onnxruntime` wheel. Kmet resolves the
-library in this order:
-
-1. `[command_summary].onnxruntime_lib`
-2. `ORT_DYLIB_PATH`
-3. `libonnxruntime.so` from the system dynamic loader, such as `LD_LIBRARY_PATH`
-   or the system library path
-
-Keep `libonnxruntime.so` and `libonnxruntime_providers_shared.so` from the same
-ONNX Runtime installation together.
-
-```toml
-[command_summary]
-enabled = false
-mode = "disabled" # disabled, local, daemon, or http
-# model_dir = "/path/to/model"
-# prompt_template = "codet5" # codet5 for CodeT5 terminal describer, chatml for Qwen/SmolLM2, plain for Flan-T5
-# base_url = "https://api.openai.com/v1"
-# api_key = "sk-..."
-# model = "gpt-4o-mini"
-timeout = "2s"
-max_input_tokens = 512
-max_new_tokens = 24
-# worker_threads = 4 # unset uses 1/3 of available CPU threads
-# socket_path = "/run/user/1000/kmet/command-summary.sock"
-# daemon_command = "kmet summaryd"
-# onnxruntime_lib = "/path/to/libonnxruntime.so"
-min_command_duration = "3s"
-slow_inference = "1500ms"
-pause_after_slow = "5m"
-```
-
-To download the default ONNX model
-(`Mitchins/codet5-small-terminal-describer-ONNX`, int8 encoder and decoder
-files plus its RoBERTa tokenizer files) into `~/.cache/kmet/command-summary-model`
-(or `[command_summary].model_dir`), run:
-
-```sh
-kmet command-summary fetch
-```
-
-`local` and `daemon` modes default `model_dir` to
-`$XDG_CACHE_HOME/kmet/command-summary-model` (or
-`~/.cache/kmet/command-summary-model`) when unset. The default model is
-`Mitchins/codet5-small-terminal-describer-ONNX` with the `codet5` prompt
-template and `max_input_tokens = 512`. For decoder-only ONNX models the
-directory needs the configured `model_file`, `tokenizer.json`, and `config.json`.
-Encoder-decoder models are detected from `config.json` (`is_encoder_decoder` or
-`model_type = "t5"`) and need `encoder_model.onnx`, `decoder_model.onnx`,
-`tokenizer.json` (or `vocab.json` and `merges.txt`), `tokenizer_config.json`
-for added tokens, and `config.json`; `model_file` is not required for them.
-Set `prompt_template` to the template the model expects: `codet5` (default,
-`describe: <command>`, for the CodeT5 terminal describer), `chatml` (for Qwen
-and SmolLM2), or `plain` (instruction text without chat markers, for Flan-T5).
-`local` mode loads one ONNX model and tokenizer per Kmet process. `daemon` mode sends OpenAI
-`/v1/chat/completions` requests to a shared `kmet summaryd` process over a
-Unix socket under `$XDG_RUNTIME_DIR/kmet/`, starts it on first use with
-`kmet summaryd --socket ...`, and keeps one model and one shared cache for all
-Kmet processes. Override the autostart command with
-`[command_summary].daemon_command` (a command string or argument array) or the
-`KMET_COMMAND_SUMMARYD` environment variable. You can also run
-`kmet summaryd --socket <path> --config <json-file>` manually. `http` mode sends `/v1/chat/completions`
-requests to an external OpenAI-compatible HTTP endpoint configured with
-`base_url`, optional `api_key`, and optional `model`. `worker_threads` is optional: when unset, Kmet uses one third of the
-available CPU threads (minimum one, so 12 CPUs gives 4 workers). The legacy
-`max_chars` setting is accepted but ignored: summary length is not limited.
-The compact tool view truncates long summaries, and expanding the tool with
-`Ctrl+O` or a click shows the full summary text. Kmet summarizes only commands
-that run at least `min_command_duration`. The summary request
-starts asynchronously after that threshold while the command is still running,
-does not wait for the command result, measures request duration on the Kmet
-side, and logs load failures, request errors, and slow requests to the session
-log under `[command_summary]`. If a request takes
-longer than `slow_inference`, Kmet pauses new summary requests for
-`pause_after_slow` (5 minutes by default) to reduce load. The raw Bash
-command always stays in the transcript, and any failure falls back to the raw
-command.
-
 ## Sessions
 
 Kmet saves conversations as JSONL files under `~/.local/share/kmet/sessions`
@@ -580,7 +491,7 @@ exits non-zero.
 - `/queue` (or `/queued`): open the queued messages list, also available with `Ctrl+Q` or the `show_queue` keybinding command while a turn runs. Use `Up`/`Down` to move, `Enter` to view the full original text, `d`/`Delete` to remove the selected item, `Ctrl+X`/`Ctrl+D` or `Shift+D` to remove all, and `Esc` to close. Multiline, duplicate, long, or similar-prefix messages ask for confirmation before removal, and removing all always asks. Items are tracked by queue id, not by text, so duplicate text stays safe. A message already handed to the agent cannot be removed. The widget refreshes its count and closes when the queue becomes empty
 - `/rename <name>` (or `/name <name>`): rename the current session. It runs immediately even while a turn or tool call is running
 - `/resume [id]`: open the session browser without an id, or resume a saved session by id
-- `/info`: show current session id, model, effort, context usage, project, branch, loaded skill count, connected MCP servers, session store, and command summary status. It opens immediately even while a turn or tool call is running. Press `y` in the popup to copy the info text
+- `/info`: show current session id, model, effort, context usage, project, branch, loaded skill count, connected MCP servers, session store. It opens immediately even while a turn or tool call is running. Press `y` in the popup to copy the info text
 - `/logs` (or `/log`): show recent session log lines and the absolute path to the session log file (`session.log` in the session directory) in a full-width viewer. It opens immediately even while a turn or tool call is running. Press `y` to copy the log file path
 - `/search <query>`: search session content
 - `/delete <id>`: delete a saved session

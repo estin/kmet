@@ -43,7 +43,6 @@ use tokio::sync::mpsc;
 
 use crate::{
     client::{Client, Notice, OpSender},
-    command_summary::CommandSummaryHandle,
     context::{
         BASH_TOOL_NAME, PrefixInputs, StablePrefix, assemble_request, split_editable_and_recent,
     },
@@ -82,8 +81,6 @@ struct AgentSettings {
     retry: RetrySettings,
     mcp: McpAgentSettings,
     logger: SessionLogger,
-    command_summary: crate::settings::CommandSummarySettings,
-    summaries: Arc<CommandSummaryHandle>,
     notices: mpsc::UnboundedSender<Notice>,
 }
 
@@ -138,15 +135,6 @@ fn provider(id: &str, settings: &Settings) -> Result<Arc<dyn ChatClient>> {
 }
 
 /// Reuse the UI's event channel without starting or connecting to an Ante host.
-/// Command summaries are skipped in focus output mode, where only the
-/// grouped call count and timing are shown.
-pub(crate) fn command_summaries_enabled(settings: &Settings) -> bool {
-    !matches!(
-        crate::OutputMode::parse(&settings.output_mode),
-        Ok(crate::OutputMode::Focus)
-    )
-}
-
 pub fn start(
     request: &SessionRequest,
     settings: &Settings,
@@ -154,16 +142,8 @@ pub fn start(
     skills: Arc<SkillCatalog>,
     model_catalog: SharedCatalog,
     logger: SessionLogger,
-    summaries: Arc<CommandSummaryHandle>,
 ) -> Result<Client> {
     let id = request.provider.as_deref().unwrap_or(&settings.provider);
-    let summaries = if request.terminal == Some(true) && command_summaries_enabled(settings) {
-        summaries
-    } else {
-        Arc::new(CommandSummaryHandle::new(
-            crate::settings::CommandSummarySettings::default(),
-        ))
-    };
     let model = match request.model.as_deref().map(str::trim) {
         Some(model) if !model.is_empty() => model.to_string(),
         _ => settings.model_id()?,
@@ -215,8 +195,6 @@ pub fn start(
             notices_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
         logger,
-        command_summary: summaries.settings().clone(),
-        summaries,
         notices: notice_tx,
     };
     let (sender, ops) = mpsc::channel::<OpMsg>(16);
@@ -1873,7 +1851,6 @@ async fn run_tool_calls(
     reply: &Message,
     transcript: &Transcript,
     cwd: &Path,
-    session_id: Id,
     id: Id,
     events: &Events,
     settings: &AgentSettings,
@@ -1883,7 +1860,7 @@ async fn run_tool_calls(
     for call in reply.content.tool_uses() {
         ran_tool = true;
         let outcome = if call.name == BASH_TOOL_NAME {
-            bash(call, transcript, cwd, session_id, id, events, settings).await
+            bash(call, transcript, cwd, id, events, settings).await
         } else {
             mcp_tool(call, settings, id, events).await
         };
@@ -2109,7 +2086,6 @@ async fn run_turn_inner(
                     context_limit,
                     transcript,
                     &info.cwd,
-                    info.session_id,
                     id,
                     events,
                     settings,
@@ -2168,16 +2144,8 @@ async fn run_turn_inner(
         let reply = response.message;
         let text = reply.content.as_text();
         emit(events, id, Evt::AgentMessage(text));
-        let (mut results, ran_tool) = run_tool_calls(
-            &reply,
-            transcript,
-            &info.cwd,
-            info.session_id,
-            id,
-            events,
-            settings,
-        )
-        .await;
+        let (mut results, ran_tool) =
+            run_tool_calls(&reply, transcript, &info.cwd, id, events, settings).await;
         // Accept only complete editable history. Keep recent context and the current step intact.
         let edited = if ran_tool {
             apply_edited_transcript(transcript, id, events, editable, recent, &mut results)
@@ -2250,7 +2218,6 @@ async fn recover_context_with_model(
     context_limit: Option<u32>,
     transcript: &Transcript,
     cwd: &Path,
-    session_id: Id,
     id: Id,
     events: &Events,
     settings: &AgentSettings,
@@ -2289,7 +2256,7 @@ async fn recover_context_with_model(
         let reply = response.message;
         emit(events, id, Evt::AgentMessage(reply.content.as_text()));
         let (mut results, ran_tool) =
-            run_tool_calls(&reply, transcript, cwd, session_id, id, events, settings).await;
+            run_tool_calls(&reply, transcript, cwd, id, events, settings).await;
         if !ran_tool {
             return Ok(None);
         }
@@ -2402,54 +2369,6 @@ fn stream_output(bytes: &[u8], head_bytes: usize, omitted_bytes: usize) -> Strin
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_command_summary(
-    call: &ToolUse,
-    command: &str,
-    cwd: &Path,
-    session_id: Id,
-    turn_id: Id,
-    events: &Events,
-    settings: &AgentSettings,
-) -> Option<tokio::sync::oneshot::Sender<()>> {
-    if !settings.summaries.is_active() {
-        return None;
-    }
-    let min_duration = settings.command_summary.min_command_duration;
-    let handle = Arc::clone(&settings.summaries);
-    let notices = settings.notices.clone();
-    let events = events.clone();
-    let tool_use_id = call.id.clone();
-    let command = command.to_owned();
-    let cwd = cwd.to_path_buf();
-    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        if !wait_for_summary_threshold(min_duration, finished_rx).await {
-            return;
-        }
-        if let Some(result) = handle.summarize(&command, Some(&cwd)).await {
-            let _ = notices.send(Notice::ToolSummary {
-                session_id,
-                tool_use_id,
-                summary: result.summary,
-            });
-        }
-        if let Some(warning) = handle.take_warning() {
-            emit(&events, turn_id, Evt::Info(warning.into()));
-        }
-    });
-    Some(finished_tx)
-}
-
-async fn wait_for_summary_threshold(
-    min_duration: Duration,
-    finished: tokio::sync::oneshot::Receiver<()>,
-) -> bool {
-    if min_duration.is_zero() {
-        return true;
-    }
-    tokio::time::timeout(min_duration, finished).await.is_err()
-}
-
 fn format_bash_output(output: &ante_exec::RunOutput) -> String {
     let stdout = stream_output(
         &output.stdout,
@@ -2512,7 +2431,6 @@ async fn bash(
     call: &ToolUse,
     transcript: &Transcript,
     cwd: &Path,
-    session_id: Id,
     id: Id,
     events: &Events,
     settings: &AgentSettings,
@@ -2530,8 +2448,6 @@ async fn bash(
     } else {
         cwd
     };
-    let summary_finished =
-        spawn_command_summary(call, command, cwd, session_id, id, events, settings);
     let output = run_with_timeout(
         CommandOptions::new("bash", cwd)
             .args(["-c", command])
@@ -2545,7 +2461,6 @@ async fn bash(
         settings.bash_output_bytes,
     )
     .await;
-    drop(summary_finished);
     let output = output?;
     let text = format_bash_output(&output);
     if output.timed_out {
@@ -2617,10 +2532,6 @@ mod tests {
                 notices_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
             logger: SessionLogger::new(),
-            command_summary: crate::settings::CommandSummarySettings::default(),
-            summaries: Arc::new(CommandSummaryHandle::new(
-                crate::settings::CommandSummarySettings::default(),
-            )),
             notices: mpsc::unbounded_channel().0,
         };
         let prefix = StablePrefix::build(&PrefixInputs {
@@ -2631,35 +2542,6 @@ mod tests {
             skills: settings.skills.as_ref(),
         })?;
         Ok((settings, prefix))
-    }
-
-    #[test]
-    fn focus_output_mode_disables_command_summaries() {
-        let mut settings = Settings::default();
-        assert!(command_summaries_enabled(&settings));
-        settings.output_mode = "focus".into();
-        assert!(!command_summaries_enabled(&settings));
-        settings.output_mode = "minimal".into();
-        assert!(!command_summaries_enabled(&settings));
-        settings.output_mode = "full".into();
-        assert!(command_summaries_enabled(&settings));
-        settings.output_mode = "standard".into();
-        assert!(command_summaries_enabled(&settings));
-    }
-
-    #[tokio::test]
-    async fn summary_threshold_waits_while_command_is_running() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(wait_for_summary_threshold(Duration::from_millis(20), rx));
-        assert!(task.await.unwrap_or(false));
-        drop(tx);
-
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        assert!(done_tx.send(()).is_ok());
-        assert!(!wait_for_summary_threshold(Duration::from_secs(60), done_rx).await);
-
-        let (_never_tx, never_rx) = tokio::sync::oneshot::channel();
-        assert!(wait_for_summary_threshold(Duration::ZERO, never_rx).await);
     }
 
     const MCP_FAKE_SERVER: &str = r#"
@@ -5328,7 +5210,6 @@ for raw in sys.stdin:
             &reply,
             &transcript,
             dir.path(),
-            Id::ses(),
             Id::op(),
             &events,
             &settings,
@@ -5402,7 +5283,6 @@ for raw in sys.stdin:
             &reply,
             &transcript,
             dir.path(),
-            Id::ses(),
             Id::op(),
             &events,
             &settings,
@@ -5430,7 +5310,6 @@ for raw in sys.stdin:
             &reply,
             &transcript,
             dir.path(),
-            Id::ses(),
             Id::op(),
             &events,
             &settings,
@@ -5470,7 +5349,6 @@ for raw in sys.stdin:
             &reply,
             &transcript,
             dir.path(),
-            Id::ses(),
             Id::op(),
             &events,
             &settings,
@@ -5509,7 +5387,6 @@ for raw in sys.stdin:
             &reply,
             &transcript,
             dir.path(),
-            Id::ses(),
             Id::op(),
             &events,
             &settings,
@@ -5536,16 +5413,7 @@ for raw in sys.stdin:
             "Bash",
             json!({"command": "printf '%s' \"$FREEHAND_OUTPUTS\""}),
         );
-        let output = bash(
-            &call,
-            &transcript,
-            dir.path(),
-            Id::ses(),
-            Id::op(),
-            &events,
-            &settings,
-        )
-        .await?;
+        let output = bash(&call, &transcript, dir.path(), Id::op(), &events, &settings).await?;
         assert_eq!(
             output,
             format!("stdout:\n{}", transcript.outputs_dir().display())
@@ -5603,7 +5471,6 @@ for raw in sys.stdin:
             &reply,
             &transcript,
             temp.path(),
-            Id::ses(),
             Id::op(),
             &events,
             &settings,
@@ -5635,16 +5502,7 @@ for raw in sys.stdin:
             "Bash",
             json!({"command": "pwd; printf out; printf err >&2"}),
         );
-        let output = bash(
-            &call,
-            &transcript,
-            dir.path(),
-            Id::ses(),
-            Id::op(),
-            &events,
-            &settings,
-        )
-        .await?;
+        let output = bash(&call, &transcript, dir.path(), Id::op(), &events, &settings).await?;
         assert!(output.contains(&dir.path().display().to_string()));
         assert!(output.starts_with("stdout:\n"));
         assert!(output.contains("stderr:\nerr"));
@@ -5655,16 +5513,7 @@ for raw in sys.stdin:
             "Bash",
             json!({"command": "head -c 100 /dev/zero | tr '\\0' a; head -c 100 /dev/zero | tr '\\0' b >&2"}),
         );
-        let output = bash(
-            &call,
-            &transcript,
-            dir.path(),
-            Id::ses(),
-            Id::op(),
-            &events,
-            &settings,
-        )
-        .await?;
+        let output = bash(&call, &transcript, dir.path(), Id::op(), &events, &settings).await?;
         assert!(output.contains("stdout:\n"));
         assert!(output.contains("stderr:\n"));
         assert!(output.contains("truncated"));
