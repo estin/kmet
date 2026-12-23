@@ -19,6 +19,22 @@ fn prompt_text(app: &App) -> String {
     format!("{} ", app.symbols.prompt)
 }
 
+fn split_first_char(text: &str) -> Option<(char, &str)> {
+    let first = text.chars().next()?;
+    Some((first, &text[first.len_utf8()..]))
+}
+
+fn hint_spans(hint: &str, styles: Styles) -> Vec<Span<'static>> {
+    let Some((first, rest)) = split_first_char(hint) else {
+        return vec![Span::styled(END_CURSOR, styles.prompt_bar_cursor())];
+    };
+    let mut spans = vec![Span::styled(first.to_string(), styles.prompt_cursor())];
+    if !rest.is_empty() {
+        spans.push(Span::styled(rest.to_string(), styles.prompt_placeholder()));
+    }
+    spans
+}
+
 fn text_area_width(width: u16, prompt: &str) -> u16 {
     width.saturating_sub(to_u16(prompt.width()))
 }
@@ -52,7 +68,7 @@ pub(crate) fn visual_line_count(app: &App, width: u16) -> u16 {
         && let Some(hint) = app.inline_slash_hint()
         && let Some(line) = text.lines.last_mut()
     {
-        line.spans.push(Span::raw(format!("{END_CURSOR}{hint}")));
+        line.spans.push(Span::raw(hint));
     }
     to_u16(wrapped_line_count(text, text_width))
 }
@@ -61,6 +77,23 @@ fn cursor_visual_row(app: &App, text_width: u16) -> usize {
     let before = &app.input[..app.cursor];
     let text = preview_text(before);
     wrapped_line_count(text, text_width).saturating_sub(1)
+}
+
+fn prefix_style(
+    app: &App,
+    cursor_row: u16,
+    prompt_inactive: bool,
+    styles: Styles,
+) -> ratatui::style::Style {
+    if prompt_inactive {
+        styles.prompt_inactive_prefix()
+    } else if app.input.is_empty() {
+        styles.prompt_prefix()
+    } else if cursor_row == 0 {
+        styles.prompt_active_prefix()
+    } else {
+        styles.user_prefix()
+    }
 }
 
 pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
@@ -93,15 +126,7 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
     let prompt_inactive =
         !show_cursor || app.archive_confirm.is_some() || app.queue_confirm.is_some();
 
-    let prefix_style = if prompt_inactive {
-        styles.prompt_inactive_prefix()
-    } else if app.input.is_empty() {
-        styles.prompt_prefix()
-    } else if cursor_row == 0 {
-        styles.prompt_active_prefix()
-    } else {
-        styles.user_prefix()
-    };
+    let prefix_style = prefix_style(app, cursor_row, prompt_inactive, styles);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(prompt, prefix_style))).scroll((scroll, 0)),
         prefix_area,
@@ -148,9 +173,10 @@ pub(crate) fn draw(frame: &mut Frame, area: Rect, app: &App, styles: Styles) {
                         spans.push(Span::styled(rest.to_string(), styles.prompt_active_text()));
                     }
                 } else if at_end {
-                    spans.push(Span::styled(END_CURSOR, styles.prompt_bar_cursor()));
                     if let Some(hint) = app.inline_slash_hint() {
-                        spans.push(Span::styled(hint, styles.prompt_placeholder()));
+                        spans.extend(hint_spans(&hint, styles));
+                    } else {
+                        spans.push(Span::styled(END_CURSOR, styles.prompt_bar_cursor()));
                     }
                 } else {
                     spans.push(Span::styled(" ".to_string(), styles.prompt_cursor()));

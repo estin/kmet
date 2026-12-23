@@ -1693,6 +1693,7 @@ impl App {
         self.input.clear();
         self.cursor = 0;
         self.reset_paste_state();
+        self.suggest.reset();
         self.scroll = 0;
         self.follow_tail = true;
         if self.is_busy() {
@@ -6143,7 +6144,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_uses_block_inside_input_and_bar_before_inline_hint() -> Result<()> {
+    fn cursor_uses_block_inside_input_and_on_inline_hint() -> Result<()> {
         let backend = TestBackend::new(40, 10);
         let mut terminal = Terminal::new(backend)?;
         let mut app = test_app();
@@ -6170,12 +6171,33 @@ mod tests {
         app.cursor = app.input.len();
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let buffer = terminal.backend().buffer();
-        let end_cursor = &buffer[(8, 7)];
-        assert_eq!(end_cursor.symbol(), "▎");
-        assert_eq!(end_cursor.fg, Theme::dark().palette.cursor);
-        assert_eq!(end_cursor.bg, Theme::dark().palette.background);
-        assert_eq!(buffer[(9, 7)].symbol(), "n");
+        let hint_cursor = &buffer[(8, 7)];
+        assert_eq!(hint_cursor.symbol(), "n");
+        assert_eq!(hint_cursor.fg, Theme::dark().palette.background);
+        assert_eq!(hint_cursor.bg, Theme::dark().palette.cursor);
+        assert_eq!(buffer[(9, 7)].symbol(), "a");
         assert_eq!(buffer[(9, 7)].fg, Theme::dark().palette.muted);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_slash_hint_uses_filled_cursor_cell_without_gap() -> Result<()> {
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend)?;
+        let mut app = test_app();
+        app.input = "/l".into();
+        app.cursor = app.input.len();
+
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(6, 7)].symbol(), "l");
+        assert_eq!(buffer[(7, 7)].symbol(), "o");
+        assert_eq!(buffer[(7, 7)].fg, Theme::dark().palette.background);
+        assert_eq!(buffer[(7, 7)].bg, Theme::dark().palette.cursor);
+        assert_eq!(buffer[(8, 7)].symbol(), "g");
+        assert_eq!(buffer[(8, 7)].fg, Theme::dark().palette.muted);
+        assert_eq!(buffer[(9, 7)].symbol(), "s");
+        assert!(!buffer.content.iter().any(|cell| cell.symbol() == "▎"));
         Ok(())
     }
 
@@ -8960,6 +8982,87 @@ mod tests {
     }
 
     #[test]
+    fn slash_autosuggest_works_after_clearing_normal_prompt() -> Result<()> {
+        let mut app = test_app();
+        for ch in "hello".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.input, "hello");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input, "");
+        for ch in "/lo".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.input, "/lo");
+        assert!(!app.suggest.matches(&app.input, &app.skills).is_empty());
+        assert_eq!(app.inline_slash_hint().as_deref(), Some("gs"));
+
+        let backend = ratatui::backend::TestBackend::new(90, 20);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer().clone();
+        let rendered: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Commands ("));
+        assert!(rendered.contains("/logs"));
+        Ok(())
+    }
+
+    #[test]
+    fn slash_autosuggest_works_after_backspace_clearing_normal_prompt() {
+        let mut app = test_app();
+        for ch in "hello".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        for _ in 0..5 {
+            app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        }
+        assert_eq!(app.input, "");
+        for ch in "/lo".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(!app.suggest.matches(&app.input, &app.skills).is_empty());
+        assert_eq!(app.inline_slash_hint().as_deref(), Some("gs"));
+    }
+
+    #[test]
+    fn slash_autosuggest_works_after_submitting_normal_prompt() -> Result<()> {
+        let mut app = test_app();
+        for ch in "hello".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::Send(_)));
+        assert_eq!(app.input, "");
+        assert!(app.is_busy());
+        for ch in "/lo".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(app.input, "/lo");
+        assert!(!app.suggest.matches(&app.input, &app.skills).is_empty());
+        let backend = ratatui::backend::TestBackend::new(90, 20);
+        let mut terminal = ratatui::Terminal::new(backend)?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let buffer = terminal.backend().buffer().clone();
+        let rendered: String = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Commands ("), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
     fn slash_autosuggest_completes_navigates_and_dismisses_on_esc() {
         let settings = Settings::default();
         let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
@@ -9033,7 +9136,7 @@ mod tests {
             let row: String = (0..buffer.area.width)
                 .map(|x| buffer[(x, y)].symbol())
                 .collect();
-            if row.contains("Commands (") || row.contains("/rename") {
+            if row.contains("Commands (") || row.contains("Rename the current session") {
                 for x in 0..buffer.area.width {
                     let cell = &buffer[(x, y)];
                     if cell.symbol().trim().is_empty() {
