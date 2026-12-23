@@ -2374,6 +2374,20 @@ impl App {
         add("Directory", self.project_path.display().to_string());
         add("Branch", self.branch.clone());
         add("Skills", self.skills.len().to_string());
+        let connected_servers: Vec<&str> = self
+            .mcp_servers
+            .iter()
+            .filter(|server| server.connected)
+            .map(|server| server.name.as_str())
+            .collect();
+        add(
+            "MCP servers",
+            if connected_servers.is_empty() {
+                "(none)".to_string()
+            } else {
+                connected_servers.join(", ")
+            },
+        );
         add(
             "Session store",
             self.store.as_ref().map_or_else(
@@ -2382,78 +2396,75 @@ impl App {
             ),
         );
         let summary = self.command_summary.status();
-        add(
-            "Summaries",
-            if summary.enabled {
-                "enabled".to_string()
+        if summary.enabled {
+            add("Summaries", "enabled".to_string());
+            let is_http_mode = summary.mode.trim() == "http";
+            add("Summary mode", summary.mode);
+            if is_http_mode {
+                add(
+                    "Summary URL",
+                    summary.base_url.unwrap_or_else(|| "(not set)".to_string()),
+                );
+                add(
+                    "Summary model",
+                    summary.model.unwrap_or_else(|| "(default)".to_string()),
+                );
             } else {
-                "disabled".to_string()
-            },
-        );
-        let is_http_mode = summary.mode.trim() == "http";
-        add("Summary mode", summary.mode);
-        if is_http_mode {
+                add(
+                    "Summary model",
+                    summary
+                        .model_dir
+                        .as_ref()
+                        .map_or_else(|| "(not set)".to_string(), |p| p.display().to_string()),
+                );
+            }
             add(
-                "Summary URL",
-                summary.base_url.unwrap_or_else(|| "(not set)".to_string()),
+                "Summary socket",
+                summary
+                    .socket
+                    .as_ref()
+                    .map_or_else(|| "(not used)".to_string(), |p| p.display().to_string()),
             );
             add(
-                "Summary model",
-                summary.model.unwrap_or_else(|| "(default)".to_string()),
+                "Summary daemon",
+                if summary.socket_live {
+                    "connected/listening".to_string()
+                } else if summary.socket.is_some() {
+                    "not connected".to_string()
+                } else {
+                    "(n/a)".to_string()
+                },
+            );
+            add(
+                "Summary loaded",
+                if summary.loaded {
+                    "yes".to_string()
+                } else {
+                    "no".to_string()
+                },
+            );
+            add(
+                "Summary status",
+                if summary.failed {
+                    "disabled for session".to_string()
+                } else if let Some(remaining) = summary.paused_remaining {
+                    format!("paused ({} left)", humantime::format_duration(remaining))
+                } else {
+                    "ok".to_string()
+                },
+            );
+            add(
+                "Summary gate",
+                format!(
+                    "min command {} · slow {} · pause {}",
+                    humantime::format_duration(summary.min_command_duration),
+                    humantime::format_duration(summary.slow_inference),
+                    humantime::format_duration(summary.pause_after_slow)
+                ),
             );
         } else {
-            add(
-                "Summary model",
-                summary
-                    .model_dir
-                    .as_ref()
-                    .map_or_else(|| "(not set)".to_string(), |p| p.display().to_string()),
-            );
+            add("Summaries", "disabled".to_string());
         }
-        add(
-            "Summary socket",
-            summary
-                .socket
-                .as_ref()
-                .map_or_else(|| "(not used)".to_string(), |p| p.display().to_string()),
-        );
-        add(
-            "Summary daemon",
-            if summary.socket_live {
-                "connected/listening".to_string()
-            } else if summary.socket.is_some() {
-                "not connected".to_string()
-            } else {
-                "(n/a)".to_string()
-            },
-        );
-        add(
-            "Summary loaded",
-            if summary.loaded {
-                "yes".to_string()
-            } else {
-                "no".to_string()
-            },
-        );
-        add(
-            "Summary status",
-            if summary.failed {
-                "disabled for session".to_string()
-            } else if let Some(remaining) = summary.paused_remaining {
-                format!("paused ({} left)", humantime::format_duration(remaining))
-            } else {
-                "ok".to_string()
-            },
-        );
-        add(
-            "Summary gate",
-            format!(
-                "min command {} · slow {} · pause {}",
-                humantime::format_duration(summary.min_command_duration),
-                humantime::format_duration(summary.slow_inference),
-                humantime::format_duration(summary.pause_after_slow)
-            ),
-        );
         let columns = vec![
             BrowserColumn::fixed("Field", 14),
             BrowserColumn::fill("Value"),
@@ -9719,6 +9730,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn slash_info_opens_popup_with_current_session_details() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Arc::new(SessionStore::open(SessionStoreConfig {
@@ -9743,6 +9755,34 @@ mod tests {
         app.project_name = "info-project".into();
         app.project_path = PathBuf::from("/tmp/info-project");
         app.branch = "main".into();
+        app.on_event(Evt::ExtensionRefreshed(Box::new(
+            ante_protocol_shape::ExtensionRefreshed {
+                session_id: Id::ses(),
+                skills: Vec::new(),
+                subagents: Vec::new(),
+                mcp_servers: vec![
+                    McpServerInfo {
+                        name: "files".into(),
+                        command: "python3".into(),
+                        args: Vec::new(),
+                        url: None,
+                        tools: vec![ante_protocol_shape::McpToolInfo {
+                            name: "Read".into(),
+                            qualified_name: "mcp__files__read".into(),
+                            description: "Read a file".into(),
+                            parameters: Vec::new(),
+                        }],
+                    },
+                    McpServerInfo {
+                        name: "down".into(),
+                        command: "python3".into(),
+                        args: Vec::new(),
+                        url: None,
+                        tools: Vec::new(),
+                    },
+                ],
+            },
+        )));
 
         app.set_input("/info".into());
         let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -9784,6 +9824,8 @@ mod tests {
             "Directory: /tmp/info-project",
             "Branch: main",
             "Skills: 2",
+            "MCP servers: files",
+            "Summaries: disabled",
             &format!("Session store: {}", store.root().display()),
         ] {
             assert!(
@@ -9791,10 +9833,78 @@ mod tests {
                 "copied info missing {needle:?} in {text:?}"
             );
         }
+        assert!(!text.contains("MCP servers: files, down"));
+        assert!(!text.contains("Summary mode"));
+        assert!(!text.contains("Summary gate"));
         assert!(matches!(app.widget, Some(InteractiveWidget::Popup(_))));
 
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.widget.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn slash_info_skill_count_matches_loaded_catalog() -> Result<()> {
+        use crate::settings::SkillsSettings;
+        let temp = tempfile::TempDir::new()?;
+        for name in ["alpha", "beta"] {
+            let dir = temp.path().join(name);
+            fs::create_dir_all(&dir)?;
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name} skill\n---\nBody"),
+            )?;
+        }
+        let settings = SkillsSettings::builder()
+            .paths(vec![temp.path().to_path_buf()])
+            .build();
+        let catalog = Arc::new(SkillCatalog::load(&settings, temp.path()));
+        assert_eq!(catalog.len(), 2);
+        let mut app = test_app().with_skills(catalog);
+        app.set_input("/info".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        let Some(InteractiveWidget::Popup(popup)) = app.widget.as_ref() else {
+            bail!("expected info popup");
+        };
+        let skills = popup
+            .rows
+            .iter()
+            .find(|row| row.cells.first().map(String::as_str) == Some("Skills"))
+            .and_then(|row| row.cells.get(1))
+            .map(String::as_str);
+        assert_eq!(skills, Some("2"));
+        Ok(())
+    }
+
+    #[test]
+    fn slash_info_shows_summary_details_when_enabled() -> Result<()> {
+        let summary = crate::settings::CommandSummarySettings {
+            enabled: true,
+            mode: "http".into(),
+            base_url: Some("http://localhost:8080".into()),
+            ..Default::default()
+        };
+        let mut app = test_app().with_command_summary(Arc::new(
+            command_summary::CommandSummaryHandle::new(summary),
+        ));
+        app.set_input("/info".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        let Some(InteractiveWidget::Popup(popup)) = app.widget.as_ref() else {
+            bail!("expected info popup");
+        };
+        let rows: std::collections::HashMap<&str, &str> = popup
+            .rows
+            .iter()
+            .filter_map(|row| match (row.cells.first(), row.cells.get(1)) {
+                (Some(field), Some(value)) => Some((field.as_str(), value.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.get("Summaries"), Some(&"enabled"));
+        assert_eq!(rows.get("Summary mode"), Some(&"http"));
+        assert_eq!(rows.get("Summary URL"), Some(&"http://localhost:8080"));
         Ok(())
     }
 

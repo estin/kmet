@@ -580,7 +580,7 @@ exits non-zero.
 - `/queue` (or `/queued`): open the queued messages list, also available with `Ctrl+Q` or the `show_queue` keybinding command while a turn runs. Use `Up`/`Down` to move, `Enter` to view the full original text, `d`/`Delete` to remove the selected item, `Ctrl+X`/`Ctrl+D` or `Shift+D` to remove all, and `Esc` to close. Multiline, duplicate, long, or similar-prefix messages ask for confirmation before removal, and removing all always asks. Items are tracked by queue id, not by text, so duplicate text stays safe. A message already handed to the agent cannot be removed. The widget refreshes its count and closes when the queue becomes empty
 - `/rename <name>` (or `/name <name>`): rename the current session. It runs immediately even while a turn or tool call is running
 - `/resume [id]`: open the session browser without an id, or resume a saved session by id
-- `/info`: show current session id, model, effort, context usage, project, and branch. It opens immediately even while a turn or tool call is running. Press `y` in the popup to copy the info text
+- `/info`: show current session id, model, effort, context usage, project, branch, loaded skill count, connected MCP servers, session store, and command summary status. It opens immediately even while a turn or tool call is running. Press `y` in the popup to copy the info text
 - `/logs` (or `/log`): show recent session log lines and the absolute path to the session log file (`session.log` in the session directory) in a full-width viewer. It opens immediately even while a turn or tool call is running. Press `y` to copy the log file path
 - `/search <query>`: search session content
 - `/delete <id>`: delete a saved session
