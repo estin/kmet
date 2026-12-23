@@ -164,7 +164,7 @@ pub(crate) const COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "export",
         aliases: &[],
-        args_hint: "<id> <md|json|jsonl> [path]",
+        args_hint: "[id] [md|json|jsonl] [path]",
         description: "Export a session to a file or chat",
         takes_args: true,
     },

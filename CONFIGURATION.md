@@ -571,7 +571,7 @@ exits non-zero.
 - `/logs` (or `/log`): show recent session log lines and the absolute path to the session log file (`session.log` in the session directory) in a full-width viewer. It opens immediately even while a turn or tool call is running. Press `y` to copy the log file path
 - `/search <query>`: search session content
 - `/delete <id>`: delete a saved session
-- `/export <id> <md|json|jsonl> [path]`: export a session
+- `/export [id] [md|json|jsonl] [path]`: export a session; defaults to the current session, and infers the format from the path extension when omitted
 - `/skills`: list loaded skills in a read-only popup
 - `/skill <name> [args]`: use a loaded skill in the conversation
 - `/<name> [args]`: use a loaded skill directly

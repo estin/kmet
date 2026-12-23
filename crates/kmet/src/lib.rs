@@ -2857,50 +2857,25 @@ impl App {
             self.push_entry(EntryKind::Error("Session store is disabled.".into()));
             return;
         };
-        let rest = rest.trim();
-        let Some((id_raw, after_id)) = rest.split_once(char::is_whitespace) else {
-            self.push_entry(EntryKind::Error(
-                "Use /export <id> <md|json|jsonl> [path]".into(),
-            ));
-            return;
-        };
-        let after_id = after_id.trim_start();
-        let (format_raw, path) = match after_id.split_once(char::is_whitespace) {
-            Some((format_raw, path)) => (
-                format_raw,
-                Some(path.trim_start()).filter(|path| !path.is_empty()),
-            ),
-            None => (after_id, None),
-        };
-        if format_raw.is_empty() {
-            self.push_entry(EntryKind::Error(
-                "Use /export <id> <md|json|jsonl> [path]".into(),
-            ));
-            return;
-        }
-        let id = match id_raw.parse::<Id>() {
-            Ok(id) => id,
+        let args = match parse_export_args(rest) {
+            Ok(args) => args,
             Err(error) => {
-                self.push_entry(EntryKind::Error(format!("Invalid session id: {error}")));
+                self.push_entry(EntryKind::Error(error));
                 return;
             }
         };
-        let format = match format_raw {
-            "md" | "markdown" => ExportFormat::Markdown,
-            "json" => ExportFormat::Json,
-            "jsonl" => ExportFormat::Jsonl,
-            other => {
-                self.push_entry(EntryKind::Error(format!("Unknown export format: {other}")));
-                return;
-            }
+        let Some(id) = args.id.or(self.active_session) else {
+            self.push_entry(EntryKind::Error("No active session to export.".into()));
+            return;
         };
+        let format = args.format.unwrap_or(ExportFormat::Markdown);
         let mut output = Vec::new();
         if let Err(error) = store.export(&id, format, &mut output) {
             self.push_entry(EntryKind::Error(error.to_string()));
             return;
         }
-        if let Some(path) = path {
-            match fs::write(path, &output) {
+        if let Some(path) = args.path {
+            match fs::write(&path, &output) {
                 Ok(()) => self.push_entry(EntryKind::Info(format!("Exported {id} to {path}"))),
                 Err(error) => self.push_entry(EntryKind::Error(format!("Export failed: {error}"))),
             }
@@ -3775,6 +3750,75 @@ fn resume_op(base: &SessionRequest, session_id: Id, interactive: bool) -> Op {
         permission_mode: None,
         max_steps_per_turn: base.max_steps_per_turn,
     }
+}
+
+struct ExportArgs {
+    id: Option<Id>,
+    format: Option<ExportFormat>,
+    path: Option<String>,
+}
+
+fn export_format_from_name(raw: &str) -> Option<ExportFormat> {
+    match raw.to_ascii_lowercase().as_str() {
+        "md" | "markdown" => Some(ExportFormat::Markdown),
+        "json" => Some(ExportFormat::Json),
+        "jsonl" => Some(ExportFormat::Jsonl),
+        _ => None,
+    }
+}
+
+fn export_format_from_path(path: &str) -> Option<ExportFormat> {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .and_then(export_format_from_name)
+}
+
+fn split_export_word(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    match text.split_once(char::is_whitespace) {
+        Some((word, rest)) => (word, rest.trim_start()),
+        None => (text, ""),
+    }
+}
+
+fn parse_export_args(rest: &str) -> std::result::Result<ExportArgs, String> {
+    let mut rest = rest.trim();
+    let mut id = None;
+    let mut format = None;
+    let mut path = None;
+    if !rest.is_empty() {
+        let (word, after) = split_export_word(rest);
+        if let Ok(parsed) = word.parse::<Id>() {
+            id = Some(parsed);
+            rest = after;
+        }
+    }
+    if !rest.is_empty() {
+        let (word, after) = split_export_word(rest);
+        if let Some(parsed) = export_format_from_name(word) {
+            format = Some(parsed);
+            let after = after.trim();
+            if !after.is_empty() {
+                path = Some(after.to_string());
+            }
+        } else {
+            path = Some(rest.trim().to_string());
+        }
+    }
+    if format.is_none() {
+        if let Some(raw_path) = path.as_deref() {
+            format = export_format_from_path(raw_path);
+            if format.is_none() {
+                return Err(format!(
+                    "Cannot infer export format from path '{raw_path}': use .md, .json, or .jsonl, or pass md|json|jsonl"
+                ));
+            }
+        } else {
+            format = Some(ExportFormat::Markdown);
+        }
+    }
+    Ok(ExportArgs { id, format, path })
 }
 
 fn flush_assistant_range(
@@ -5160,6 +5204,79 @@ mod tests {
         let _ =
             app.handle_slash_command(&format!("export {missing} md {}", missing_target.display()));
         assert!(!missing_target.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn export_uses_current_session_and_infers_format_from_path() -> Result<()> {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().join("sessions")),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let current = Id::ses();
+        for (id, text) in [(current, "current hello"), (Id::ses(), "other hello")] {
+            store.create_session(session_store::SessionMeta {
+                id,
+                created_at: chrono::Utc::now(),
+                cwd: PathBuf::from("/tmp/project"),
+                git_branch: None,
+                provider: "p".into(),
+                model: "m".into(),
+                effort: None,
+                title: None,
+            })?;
+            store.append_messages(&id, &[Message::user_text(text.into())])?;
+        }
+        let other = store
+            .list_sessions(&ListFilter::default())?
+            .into_iter()
+            .map(|summary| summary.id)
+            .find(|id| *id != current)
+            .context("other session")?;
+        let mut app = test_app().with_store(Some(Arc::clone(&store)));
+        app.active_session = Some(current);
+
+        let _ = app.handle_slash_command("export");
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry { kind: EntryKind::Info(text) }) if text.contains("# Session") && text.contains("current hello")
+        ));
+
+        let _ = app.handle_slash_command("export json");
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry { kind: EntryKind::Info(text) }) if text.contains("\"role\"") && text.contains("current hello")
+        ));
+
+        let md_path = temp.path().join("current.md");
+        let _ = app.handle_slash_command(&format!("export {}", md_path.display()));
+        assert!(md_path.is_file());
+        assert!(fs::read_to_string(&md_path)?.contains("current hello"));
+
+        let json_path = temp.path().join("other.json");
+        let _ = app.handle_slash_command(&format!("export {other} {}", json_path.display()));
+        assert!(json_path.is_file());
+        assert!(fs::read_to_string(&json_path)?.contains("other hello"));
+
+        let bad_path = temp.path().join("other.txt");
+        let _ = app.handle_slash_command(&format!("export {other} {}", bad_path.display()));
+        assert!(!bad_path.exists());
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry { kind: EntryKind::Error(text) }) if text.contains("Cannot infer export format")
+        ));
+
+        let empty = test_app().with_store(Some(Arc::clone(&store)));
+        let mut empty = empty;
+        let _ = empty.handle_slash_command("export");
+        assert!(matches!(
+            empty.entries.last(),
+            Some(Entry { kind: EntryKind::Error(text) }) if text == "No active session to export."
+        ));
         Ok(())
     }
 
