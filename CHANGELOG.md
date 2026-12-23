@@ -2,6 +2,22 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.8.0 (2026-12-23)
+
+### Features
+
+- **nix:** Add reusable Kmet Home Manager module
+- **kmet:** State tool output limit in stable prefix
+- **nix:** Add declarative Kmet settings option
+
+### Bug Fixes
+
+- **kmet:** Align MCP output slicing and TUI folding
+
+### Refactoring
+
+- **kmet:** Remove command summary feature
+
 ## v0.7.0 (2026-12-23)
 
 ### Features
