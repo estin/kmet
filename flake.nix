@@ -26,12 +26,10 @@
         f:
         nixpkgs.lib.genAttrs systems (
           system:
-          f (
-            import nixpkgs {
-              inherit system;
-              overlays = [ (import rust-overlay) ];
-            }
-          ) system
+          f (import nixpkgs {
+            inherit system;
+            overlays = [ (import rust-overlay) ];
+          }) system
         );
       # Rust toolchain from rust-toolchain.toml.
       mkToolchain =
@@ -48,6 +46,19 @@
       packageVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
     in
     {
+      homeManagerModules = {
+        default = import ./nix/modules/kmet.nix;
+        kmet = import ./nix/modules/kmet.nix;
+      };
+
+      checks.x86_64-linux.kmet-home-manager = import ./nix/tests/kmet-home-manager.nix {
+        pkgs = import nixpkgs {
+          system = "x86_64-linux";
+          overlays = [ (import rust-overlay) ];
+        };
+        lib = nixpkgs.lib;
+      };
+
       packages = forAllSystems (
         pkgs: _system:
         let

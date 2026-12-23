@@ -51,6 +51,11 @@ release-binary target="x86_64-unknown-linux-gnu.2.28" target_dir="x86_64-unknown
     "$binary" --help >/dev/null
     echo "Verified glibc release binary: $binary"
 
+# Refresh the Nix binary release pin from GitHub's SHA256SUMS asset.
+[doc("Update nix/release-pin.json after the GitHub release is published")]
+update-nix-release-pin:
+    python3 scripts/update-nix-release-pin.py
+
 # Cut a release: bump the workspace version, run `ci` and the release binary build,
 # regenerate CHANGELOG.md with git-cliff (see cliff.toml), commit, and tag
 # `v<version>`. Usage: `just release` picks the next version from conventional
@@ -82,7 +87,7 @@ release VERSION="":
         git commit -m "chore(release): v$VER"
     fi
     git tag "v$VER"
-    echo "Tagged v$VER. Run 'just publish' to push the commit and tag."
+    echo "Tagged v$VER. After 'just publish', the release workflow updates the Nix pin; run 'just update-nix-release-pin' to retry manually."
 
 # Push the release commit and tag to trigger the GitHub release workflow.
 # HEAD must be the `v<version>` tag created by `release`.

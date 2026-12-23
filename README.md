@@ -16,7 +16,9 @@ There is no built-in delegation or subagent manager. Bash is the only built-in
 model tool. If you need more tools, you can connect local servers through the
 [Model Context Protocol (MCP)](CONFIGURATION.md#mcp). MCP is off by default.
 
-Bash runs with your account permissions, without a sandbox or approval prompts.
+Kmet itself runs Bash with your account permissions and does not provide
+approval prompts. The reusable Home Manager module can wrap Kmet in an optional
+systemd sandbox.
 
 ## Key features
 
@@ -39,6 +41,37 @@ kmet --provider openai --model gpt-4.1 -p "Explain the failing test"
 In the terminal interface, run `/help` for commands or `/model` to pick a model.
 See [CONFIGURATION.md](CONFIGURATION.md) for other providers, API keys, local
 servers, and settings. It also covers [keybindings](CONFIGURATION.md#keybindings).
+
+## Home Manager
+
+The flake exports a reusable Home Manager module at
+`inputs.kmet.homeManagerModules.default` (also available as
+`inputs.kmet.homeManagerModules.kmet`). The default package is the pinned
+GitHub release binary. Set `buildFromSource = true` to build the source tree
+instead. The release version and binary archive hash are stored together in
+`nix/release-pin.json`. After GitHub publishes a release, the release workflow
+updates that pin on the default branch from the generated `SHA256SUMS` asset.
+You can also run `just update-nix-release-pin` to refresh it manually.
+
+```nix
+imports = [ inputs.kmet.homeManagerModules.default ];
+
+programs.kmet = {
+  enable = true;
+  sandbox = {
+    enable = true;
+    readOnlyPaths = [ "~/ai-notes" ];
+    readWritePaths = [ "~/prj" ];
+    inaccessiblePaths = [ "~/secrets" ];
+  };
+};
+```
+
+The sandbox always allows writes to the current working directory and Kmet's
+XDG config, data, and cache directories. Extra paths accept absolute paths or
+`~/` paths. The three extra path lists default to empty. Kmet's required config, data,
+and cache directories and the working directory remain writable. Set
+`sandbox.enable = false` to install Kmet without the systemd wrapper.
 
 ## Credits and license
 

@@ -42,3 +42,25 @@ jobs:
             dist/SHA256SUMS \
             --title "Kmet $GITHUB_REF_NAME" \
             --notes-file CHANGELOG.md
+
+      - name: Update the Nix release pin
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sums_file="$RUNNER_TEMP/kmet-SHA256SUMS"
+          cp dist/SHA256SUMS "$sums_file"
+
+          git fetch origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          git checkout --force -B "$DEFAULT_BRANCH" "refs/remotes/origin/$DEFAULT_BRANCH"
+          python3 scripts/update-nix-release-pin.py \
+            --version "$version" \
+            --sha256sums "$sums_file"
+
+          if ! git diff --quiet -- nix/release-pin.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add nix/release-pin.json
+            git commit -m "chore(nix): pin kmet v$version release"
+            git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
+          fi
