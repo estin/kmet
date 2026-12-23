@@ -6997,6 +6997,70 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tool_output_honors_standard_focus_and_full_folding() -> Result<()> {
+        let mut app = test_app();
+        let output = (0..10)
+            .map(|index| format!("mcp line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for id in ["mcp-1", "mcp-2"] {
+            app.push_entry(EntryKind::Tool(ToolEntry {
+                id: id.into(),
+                name: "Search graph".into(),
+                command: "{\"query\":\"find symbols\"}".into(),
+                output: output.clone(),
+                status: ToolStatus::Completed,
+                duration: Some(Duration::from_secs(2)),
+                started: None,
+                expanded: None,
+            }));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 30))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let standard = buffer_text(terminal.backend().buffer());
+        assert!(standard.contains("Search graph"));
+        assert!(standard.contains("mcp line 0"));
+        assert!(standard.contains("+6 lines · ctrl+o for full"));
+        assert!(!standard.contains("mcp line 9"));
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let full = buffer_text(terminal.backend().buffer());
+        assert!(full.contains("mcp line 9"));
+        assert!(full.contains("ctrl+o collapse"));
+
+        let focus_settings = Settings {
+            output_mode: "focus".into(),
+            ..Settings::default()
+        };
+        let mut focus_app = App::new(
+            Path::new("/tmp/project"),
+            &focus_settings,
+            SessionRequest::default(),
+        );
+        for id in ["mcp-1", "mcp-2"] {
+            focus_app.push_entry(EntryKind::Tool(ToolEntry {
+                id: id.into(),
+                name: "Search graph".into(),
+                command: "{\"query\":\"find symbols\"}".into(),
+                output: output.clone(),
+                status: ToolStatus::Completed,
+                duration: Some(Duration::from_secs(2)),
+                started: None,
+                expanded: None,
+            }));
+        }
+        let mut focus_terminal = Terminal::new(TestBackend::new(120, 20))?;
+        focus_terminal.draw(|frame| ui::draw(frame, &mut focus_app))?;
+        let focused = buffer_text(focus_terminal.backend().buffer());
+        assert!(focused.contains("● Search graph: 2 calls · 4.0s"));
+        assert!(focused.contains("… ctrl+o for full"));
+        assert!(!focused.contains("mcp line 0"));
+        assert!(!focused.contains("mcp line 9"));
+        Ok(())
+    }
+
+    #[test]
     fn focus_output_mode_shows_running_command_status() -> Result<()> {
         let settings = Settings {
             output_mode: "focus".into(),

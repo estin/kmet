@@ -626,20 +626,40 @@ fn truncate_output(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }
-    let budget = if max_bytes > TRUNCATION_MARKER.len() {
-        max_bytes - TRUNCATION_MARKER.len()
-    } else {
-        max_bytes
-    };
-    let mut end = budget.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    let remaining = max_bytes.saturating_sub(TRUNCATION_MARKER.len());
+    if remaining < 2 {
+        let budget = if max_bytes > TRUNCATION_MARKER.len() {
+            remaining
+        } else {
+            max_bytes
+        };
+        let mut end = budget.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut output = text[..end].to_string();
+        if output.len() + TRUNCATION_MARKER.len() <= max_bytes {
+            output.push_str(TRUNCATION_MARKER);
+        }
+        return output;
     }
-    let mut output = text[..end].to_string();
-    if output.len() + TRUNCATION_MARKER.len() <= max_bytes {
-        output.push_str(TRUNCATION_MARKER);
+    let head_budget = remaining / 2;
+    let tail_budget = remaining - head_budget;
+    let mut head_end = head_budget;
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
     }
-    output
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail_start = tail_start.max(head_end);
+    format!(
+        "{}{}{}",
+        &text[..head_end],
+        TRUNCATION_MARKER,
+        &text[tail_start..]
+    )
 }
 
 #[cfg(test)]
@@ -1081,6 +1101,12 @@ for raw in sys.stdin:
         assert_eq!(marked.len(), 20);
         assert!(marked.ends_with("[output truncated]"));
         assert_eq!(truncate_output("short", 10), "short");
+        let long = format!("start-{}-end", "x".repeat(200));
+        let sliced = truncate_output(&long, 64);
+        assert!(sliced.len() <= 64);
+        assert!(sliced.starts_with("start-"));
+        assert!(sliced.ends_with("-end"));
+        assert!(sliced.contains("[output truncated]"));
     }
 
     #[tokio::test]

@@ -279,9 +279,10 @@ tools and the disconnect option; press `d`, `x`, or `Delete` to disconnect it.
 
 Text results from MCP tools are converted to tool results. Unsupported result
 content such as images or embedded resources returns a clear tool error. Calls
-are bounded by `timeout` and `max_output_bytes`. Kmet never executes MCP
-output as commands. Server processes are closed on session shutdown and
-cancellation.
+are bounded by `timeout` and `max_output_bytes`; larger results keep a head and
+tail around a truncation marker and follow the same standard/focus/full TUI
+folding and output-offload behavior as Bash. Kmet never executes MCP output as
+commands. Server processes are closed on session shutdown and cancellation.
 
 ## Retries
 
