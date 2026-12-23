@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "kmet"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aho-corasick",
  "ante-exec",
@@ -1619,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "kmet-command-summary"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "half",
  "hf-hub",
@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "kmet-mcp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ante-llm",
  "anyhow",

@@ -2,6 +2,19 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.7.0 (2026-12-23)
+
+### Features
+
+- **kmet:** Make export arguments optional
+- **kmet:** Make sessions read-only when active elsewhere
+- **kmet:** Open session list on startup with new session first
+- **kmet:** Add focus output mode
+
+### Bug Fixes
+
+- **kmet:** Improve info popup details
+
 ## v0.6.0 (2026-12-23)
 
 ### Features
