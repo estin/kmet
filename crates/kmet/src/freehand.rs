@@ -138,6 +138,15 @@ fn provider(id: &str, settings: &Settings) -> Result<Arc<dyn ChatClient>> {
 }
 
 /// Reuse the UI's event channel without starting or connecting to an Ante host.
+/// Command summaries are skipped in focus output mode, where only the
+/// grouped call count and timing are shown.
+pub(crate) fn command_summaries_enabled(settings: &Settings) -> bool {
+    !matches!(
+        crate::OutputMode::parse(&settings.output_mode),
+        Ok(crate::OutputMode::Focus)
+    )
+}
+
 pub fn start(
     request: &SessionRequest,
     settings: &Settings,
@@ -148,7 +157,7 @@ pub fn start(
     summaries: Arc<CommandSummaryHandle>,
 ) -> Result<Client> {
     let id = request.provider.as_deref().unwrap_or(&settings.provider);
-    let summaries = if request.terminal == Some(true) {
+    let summaries = if request.terminal == Some(true) && command_summaries_enabled(settings) {
         summaries
     } else {
         Arc::new(CommandSummaryHandle::new(
@@ -2622,6 +2631,20 @@ mod tests {
             skills: settings.skills.as_ref(),
         })?;
         Ok((settings, prefix))
+    }
+
+    #[test]
+    fn focus_output_mode_disables_command_summaries() {
+        let mut settings = Settings::default();
+        assert!(command_summaries_enabled(&settings));
+        settings.output_mode = "focus".into();
+        assert!(!command_summaries_enabled(&settings));
+        settings.output_mode = "minimal".into();
+        assert!(!command_summaries_enabled(&settings));
+        settings.output_mode = "full".into();
+        assert!(command_summaries_enabled(&settings));
+        settings.output_mode = "standard".into();
+        assert!(command_summaries_enabled(&settings));
     }
 
     #[tokio::test]

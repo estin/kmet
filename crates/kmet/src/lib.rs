@@ -96,6 +96,26 @@ impl ContextUsageDirection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputMode {
+    Standard,
+    Focus,
+    Full,
+}
+
+impl OutputMode {
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "standard" | "default" | "compact" | "normal" => Ok(Self::Standard),
+            "focus" | "minimal" | "min" => Ok(Self::Focus),
+            "full" | "expand" | "expanded" | "verbose" => Ok(Self::Full),
+            other => {
+                bail!("unknown output_mode '{other}'; expected 'standard', 'focus', or 'full'")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunState {
     Idle,
     Thinking,
@@ -370,6 +390,7 @@ pub(crate) struct App {
     pub(crate) usage: Option<Usage>,
     pub(crate) state: RunState,
     pub(crate) streaming: bool,
+    configured_output_mode: OutputMode,
     pub(crate) expanded_output: bool,
     pub(crate) input: String,
     pub(crate) cursor: usize,
@@ -390,7 +411,7 @@ pub(crate) struct App {
     pub(crate) selection: Option<TextSelection>,
     pub(crate) conversation_cells: Vec<Vec<String>>,
     pub(crate) conversation_rows: Vec<Option<(usize, usize)>>,
-    pub(crate) entry_heights: Vec<Option<(u16, bool, u64, usize)>>,
+    pub(crate) entry_heights: Vec<Option<(u16, OutputMode, u64, usize)>>,
     pub(crate) symbols: Symbols,
     themes: Vec<Theme>,
     theme_index: usize,
@@ -413,6 +434,7 @@ pub(crate) struct App {
 }
 
 impl App {
+    #[allow(clippy::too_many_lines)]
     fn new(project_path: &Path, settings: &Settings, base_request: SessionRequest) -> Self {
         let branch = git_branch_label(project_path);
         let project_name = project_path
@@ -436,6 +458,11 @@ impl App {
                 Ok(direction) => (direction, None),
                 Err(error) => (ContextUsageDirection::Used, Some(error)),
             };
+        let (configured_output_mode, output_mode_error) =
+            match OutputMode::parse(&settings.output_mode) {
+                Ok(mode) => (mode, None),
+                Err(error) => (OutputMode::Standard, Some(error)),
+            };
         let mut app = Self {
             base_request,
             project_path: project_path.to_path_buf(),
@@ -454,7 +481,8 @@ impl App {
             usage: None,
             state: RunState::Idle,
             streaming: false,
-            expanded_output: false,
+            configured_output_mode,
+            expanded_output: configured_output_mode == OutputMode::Full,
             input: String::new(),
             cursor: 0,
             queued_messages: VecDeque::new(),
@@ -508,6 +536,11 @@ impl App {
         if let Some(error) = context_usage_direction_error {
             app.push_entry(EntryKind::Error(format!(
                 "Context usage direction configuration: {error}"
+            )));
+        }
+        if let Some(error) = output_mode_error {
+            app.push_entry(EntryKind::Error(format!(
+                "Output mode configuration: {error}"
             )));
         }
         app
@@ -1026,6 +1059,17 @@ impl App {
 
     const MOUSE_SCROLL_LINES: usize = 3;
 
+    pub(crate) fn output_mode(&self) -> OutputMode {
+        if self.expanded_output {
+            OutputMode::Full
+        } else {
+            match self.configured_output_mode {
+                OutputMode::Full => OutputMode::Standard,
+                mode => mode,
+            }
+        }
+    }
+
     fn toggle_all_output(&mut self) {
         self.expanded_output = !self.expanded_output;
         for entry in &mut self.entries {
@@ -1036,6 +1080,10 @@ impl App {
     }
 
     fn toggle_tool_entry(&mut self, index: usize) {
+        if self.output_mode() == OutputMode::Focus {
+            self.toggle_all_output();
+            return;
+        }
         let global = self.expanded_output;
         if let Some(Entry {
             kind: EntryKind::Tool(tool),
@@ -4130,11 +4178,13 @@ pub async fn run() -> Result<()> {
     });
     let logger = SessionLogger::new();
     let command_summary = Arc::new(
-        command_summary::CommandSummaryHandle::new(if noninteractive {
-            crate::settings::CommandSummarySettings::default()
-        } else {
-            settings.command_summary.clone()
-        })
+        command_summary::CommandSummaryHandle::new(
+            if noninteractive || !freehand::command_summaries_enabled(&settings) {
+                crate::settings::CommandSummarySettings::default()
+            } else {
+                settings.command_summary.clone()
+            },
+        )
         .with_logger(logger.clone()),
     );
     let mut client = freehand::start(
@@ -7327,6 +7377,153 @@ mod tests {
                 .iter()
                 .all(|entry| !matches!(entry.kind, EntryKind::Assistant(_)))
         );
+    }
+
+    #[test]
+    fn focus_output_mode_groups_tool_calls_and_ctrl_o_shows_full_output() -> Result<()> {
+        let settings = Settings {
+            output_mode: "focus".into(),
+            ..Settings::default()
+        };
+        let mut app = App::new(
+            Path::new("/tmp/project"),
+            &settings,
+            SessionRequest::default(),
+        );
+        for n in 1..=3 {
+            app.push_entry(EntryKind::Tool(ToolEntry {
+                id: format!("t{n}"),
+                name: "Bash".into(),
+                command: format!("sleep 5s && echo \"{n} done\""),
+                summary: None,
+                output: format!("{n} done"),
+                status: ToolStatus::Completed,
+                duration: Some(Duration::from_secs(5)),
+                started: None,
+                expanded: None,
+            }));
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 20))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let focused = buffer_text(terminal.backend().buffer());
+        assert!(focused.contains("● Bash: 3 calls · 15.0s"));
+        assert!(focused.contains("… ctrl+o for full"));
+        assert!(!focused.contains("1 done"));
+        assert!(!focused.contains("$ sleep"));
+
+        // Ctrl+O switches from focus to full output.
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let full = buffer_text(terminal.backend().buffer());
+        assert!(full.contains("1 done"));
+        assert!(full.contains("3 done"));
+        assert!(!full.contains("3 calls"));
+
+        // Ctrl+O again returns to the configured focus mode.
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let focused_again = buffer_text(terminal.backend().buffer());
+        assert!(focused_again.contains("● Bash: 3 calls · 15.0s"));
+        Ok(())
+    }
+
+    #[test]
+    fn focus_output_mode_shows_running_command_status() -> Result<()> {
+        let settings = Settings {
+            output_mode: "focus".into(),
+            ..Settings::default()
+        };
+        let mut app = App::new(
+            Path::new("/tmp/project"),
+            &settings,
+            SessionRequest::default(),
+        );
+        for n in 1..=2 {
+            app.push_entry(EntryKind::Tool(ToolEntry {
+                id: format!("t{n}"),
+                name: "Bash".into(),
+                command: format!("sleep 5s && echo \"{n} done\""),
+                summary: None,
+                output: format!("{n} done"),
+                status: ToolStatus::Completed,
+                duration: Some(Duration::from_secs(5)),
+                started: None,
+                expanded: None,
+            }));
+        }
+        app.push_entry(EntryKind::Tool(ToolEntry {
+            id: "t3".into(),
+            name: "Bash".into(),
+            command: "sleep 5s && echo \"3 done\"".into(),
+            summary: None,
+            output: String::new(),
+            status: ToolStatus::Running,
+            duration: None,
+            started: Some(Instant::now()),
+            expanded: None,
+        }));
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 20))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("● Bash: 3 calls · 10."));
+        assert!(rendered.contains("· running 0."));
+        assert!(rendered.contains("└─ $ sleep 5s && echo \"3 done\""));
+        assert!(rendered.contains("… ctrl+o for full"));
+        Ok(())
+    }
+
+    #[test]
+    fn full_output_mode_setting_starts_expanded_and_invalid_mode_reports_error() -> Result<()> {
+        let mut settings = Settings {
+            output_mode: "full".into(),
+            ..Settings::default()
+        };
+        let mut app = App::new(
+            Path::new("/tmp/project"),
+            &settings,
+            SessionRequest::default(),
+        );
+        let output = (0..10)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.push_entry(EntryKind::Tool(ToolEntry {
+            id: "t1".into(),
+            name: "Bash".into(),
+            command: "cd /tmp".into(),
+            summary: None,
+            output,
+            status: ToolStatus::Completed,
+            duration: Some(Duration::from_secs(1)),
+            started: None,
+            expanded: None,
+        }));
+        let mut terminal = Terminal::new(TestBackend::new(100, 20))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let expanded = buffer_text(terminal.backend().buffer());
+        assert!(expanded.contains("line 9"));
+        assert!(!expanded.contains("3 calls"));
+
+        let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let collapsed = buffer_text(terminal.backend().buffer());
+        assert!(!collapsed.contains("line 9"));
+        assert!(collapsed.contains("+6 lines · ctrl+o for full"));
+
+        settings.output_mode = "sideways".into();
+        let invalid = App::new(
+            Path::new("/tmp/project"),
+            &settings,
+            SessionRequest::default(),
+        );
+        assert!(invalid.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Error(text)
+                if text.contains("Output mode configuration") && text.contains("sideways")
+        )));
+        Ok(())
     }
 
     #[test]

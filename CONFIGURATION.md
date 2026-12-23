@@ -82,8 +82,8 @@ selection. They override the settings for this process only.
 ## General settings
 
 Other settings include `effort`, `max_steps`, `context_limit`,
-`context_usage_direction`, `prompt_symbol`, `ascii_symbols`, `herdr`,
-`bash_timeout`, `bash_output_bytes`, `transcript_limit_bytes`,
+`context_usage_direction`, `output_mode`, `prompt_symbol`, `ascii_symbols`,
+`herdr`, `bash_timeout`, `bash_output_bytes`, `transcript_limit_bytes`,
 `system_prompt`, `skills`, `mcp`, and `retry`. Timeout and delay settings use
 humantime strings such as `"30s"`, `"2m"`, or `"1500ms"`.
 `context_limit` sets the fallback model context window used for the status
@@ -98,6 +98,12 @@ Before each request, Kmet estimates the input size and limits `max_tokens`
 when the estimate leaves enough room for a response. If the provider rejects
 the request because the context is too large, Kmet gives the model one chance
 to shorten `$FREEHAND_TRANSCRIPT` with Bash before retrying.
+`output_mode` selects how the conversation shows thinking and tool calls:
+`standard` (the default) shows each tool call with a short preview, `focus`
+folds consecutive calls to the same tool into one line with the call count,
+total time, and the currently running command, and `full` expands all thinking
+and tool output. `Ctrl+O` toggles between `full` and the configured mode. When
+`output_mode = "full"` is configured, `Ctrl+O` collapses to `standard`.
 `prompt_symbol` sets the prompt shown before input and user messages, defaulting
 to `❯`. It uses the active theme accent color.
 
@@ -296,6 +302,7 @@ max_retries = 3
 
 Kmet can add a short one-line summary to each Bash call and use the first
 valid summary as a fallback session title. The feature is off by default.
+Kmet also skips command summaries when `output_mode = "focus"`.
 The release binary supports `local`, `daemon`, and `http` modes.
 
 `local` and `daemon` modes also need a compatible ONNX Runtime native library
@@ -552,7 +559,7 @@ exits non-zero.
 - `Enter`: send the prompt
 - `Shift+Enter` or `Alt+Enter`: insert a newline
 - `Ctrl+G`: edit the draft prompt in `$VISUAL` or `$EDITOR`
-- `Ctrl+O`: expand or collapse thinking summaries and tool output
+- `Ctrl+O`: toggle full thinking and tool output, returning to the configured `output_mode`
 - Paste large text into the composer: 5 or more lines or 300 or more characters collapse to a token such as `[Pasted text #1 +8 lines]`, and submit expands the original text
 - `Ctrl+Q`: open the queued messages list while a turn runs
 - `Esc`: interrupt a running turn or clear the draft

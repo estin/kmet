@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use ratatui::text::{Line, Span, Text};
 
-use crate::ToolEntry;
 use crate::ui::components::tool_output;
 use crate::ui::styles::Styles;
 use crate::ui::symbols::Symbols;
 use crate::ui::{format_duration, truncate_to_width};
+use crate::{ToolEntry, ToolStatus};
 
 pub(crate) fn text(
     tool: &ToolEntry,
@@ -96,5 +96,65 @@ pub(crate) fn text(
     );
     lines.extend(output_lines);
 
+    Text::from(lines)
+}
+
+/// One-line summary for a run of consecutive tool calls in focus mode.
+pub(crate) fn focus_group(
+    tools: &[&ToolEntry],
+    styles: Styles,
+    symbols: &Symbols,
+) -> Text<'static> {
+    let mut total = Duration::ZERO;
+    let mut failed = 0usize;
+    let mut running: Option<(&ToolEntry, Duration)> = None;
+    for tool in tools {
+        let duration = tool.duration.unwrap_or_else(|| {
+            tool.started
+                .map_or(Duration::ZERO, |started| started.elapsed())
+        });
+        total += duration;
+        match tool.status {
+            ToolStatus::Running => {
+                if running.is_none() {
+                    running = Some((tool, duration));
+                }
+            }
+            ToolStatus::Failed => failed += 1,
+            ToolStatus::Completed => {}
+        }
+    }
+    let name = tools.first().map_or("Tool", |tool| tool.name.as_str());
+    let count = tools.len();
+    let call_word = if count == 1 { "call" } else { "calls" };
+    let mut header = vec![
+        Span::styled(format!("{} ", symbols.assistant), styles.assistant_prefix()),
+        Span::styled(format!("{name}: {count} {call_word}"), styles.primary()),
+        Span::styled(format!(" · {}", format_duration(total)), styles.muted()),
+    ];
+    if let Some((_, elapsed)) = running {
+        header.push(Span::styled(
+            format!(" · running {}", format_duration(elapsed)),
+            styles.muted(),
+        ));
+    }
+    if failed > 0 {
+        header.push(Span::styled(format!(" · {failed} failed"), styles.muted()));
+    }
+
+    let mut lines = vec![Line::from(header)];
+    if let Some((tool, _)) = running {
+        let first_line = tool.command.lines().next().unwrap_or_default().trim();
+        if !first_line.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!("  {} $ {first_line}", symbols.last_branch),
+                styles.tool(),
+            )));
+        }
+    }
+    lines.push(Line::from(Span::styled(
+        format!("  {} ctrl+o for full", symbols.collapsed),
+        styles.tool_output(),
+    )));
     Text::from(lines)
 }

@@ -2,11 +2,16 @@
 
 use std::time::Duration;
 
-use ratatui::{Frame, widgets::Block};
+use ratatui::{
+    Frame,
+    text::Text,
+    widgets::{Block, Paragraph, Wrap},
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::ui::symbols::Symbols;
 use crate::widget::{InteractiveWidget, WidgetPlacement};
-use crate::{App, CellPos, Entry, EntryKind, ToolStatus};
+use crate::{App, CellPos, Entry, EntryKind, OutputMode, ToolStatus};
 
 pub(crate) mod components;
 mod layout;
@@ -120,61 +125,84 @@ fn draw_conversation(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let expanded = app.expanded_output;
+    let mode = app.output_mode();
     let last_assistant = app
         .entries
         .iter()
         .rposition(|entry| matches!(entry.kind, EntryKind::Assistant(_)));
     let mut cache = std::mem::take(&mut app.entry_heights);
     cache.resize(app.entries.len(), None);
-    let mut layouts: Vec<(usize, usize)> = Vec::with_capacity(app.entries.len());
+    let blocks = conversation_blocks(&app.entries, mode);
+    let mut layouts: Vec<(Vec<usize>, usize)> = Vec::with_capacity(blocks.len());
     let mut total_height = 0usize;
-    for (index, entry) in app.entries.iter().enumerate() {
-        if matches!(&entry.kind, EntryKind::Assistant(text) if text.trim().is_empty()) {
-            cache[index] = None;
+    for block in blocks {
+        let first = block[0];
+        let last = *block.last().unwrap_or(&first);
+        if block.len() == 1
+            && matches!(&app.entries[first].kind, EntryKind::Assistant(text) if text.trim().is_empty())
+        {
+            cache[first] = None;
             continue;
         }
-        let live_thinking = app.live_thinking_elapsed(index);
-        let streaming = app.streaming && Some(index) == last_assistant;
-        let is_last = index + 1 == app.entries.len();
-        let height = if !is_last && live_thinking.is_none() {
-            let fingerprint = entry_fingerprint(entry);
-            if let Some((width, cached_expanded, cached_fingerprint, height)) = cache[index]
+        let live_thinking = if block.len() == 1 {
+            app.live_thinking_elapsed(first)
+        } else {
+            None
+        };
+        let streaming = app.streaming && Some(first) == last_assistant;
+        let is_last = last + 1 == app.entries.len();
+        let has_running_tool = block.iter().any(|&index| {
+            matches!(
+                &app.entries[index].kind,
+                EntryKind::Tool(tool) if tool.status == ToolStatus::Running
+            )
+        });
+        let cacheable = !is_last && live_thinking.is_none() && !has_running_tool;
+        let height = if cacheable {
+            let fingerprint = block_fingerprint(&app.entries, &block);
+            if let Some((width, cached_mode, cached_fingerprint, height)) = cache[first]
                 && width == inner.width
-                && cached_expanded == expanded
+                && cached_mode == mode
                 && cached_fingerprint == fingerprint
             {
                 height
             } else {
-                let (_, height) = components::entry_paragraph(
-                    entry,
+                let (_, height) = render_block(
+                    &app.entries,
+                    &block,
                     inner.width,
-                    expanded,
+                    mode,
                     live_thinking,
                     is_last,
                     streaming,
                     styles,
                     &app.symbols,
                 );
-                cache[index] = Some((inner.width, expanded, fingerprint, height));
+                cache[first] = Some((inner.width, mode, fingerprint, height));
                 height
             }
         } else {
-            let (_, height) = components::entry_paragraph(
-                entry,
+            let (_, height) = render_block(
+                &app.entries,
+                &block,
                 inner.width,
-                expanded,
+                mode,
                 live_thinking,
                 is_last,
                 streaming,
                 styles,
                 &app.symbols,
             );
-            cache[index] = None;
+            cache[first] = None;
             height
         };
+        for &index in &block {
+            if index != first {
+                cache[index] = None;
+            }
+        }
         total_height += height + 1;
-        layouts.push((index, height));
+        layouts.push((block, height));
     }
     app.entry_heights = cache;
     total_height = total_height.saturating_sub(1);
@@ -198,45 +226,137 @@ fn draw_conversation(
     let mut y = inner_top + isize::try_from(top_padding).unwrap_or(isize::MAX)
         - isize::try_from(offset).unwrap_or(isize::MAX);
     let mut visible_paragraphs = Vec::new();
-    for &(index, height) in &layouts {
-        let bottom = y + isize::try_from(height).unwrap_or(isize::MAX);
+    for (block, height) in &layouts {
+        let first = block[0];
+        let last = *block.last().unwrap_or(&first);
+        let bottom = y + isize::try_from(*height).unwrap_or(isize::MAX);
         if bottom > inner_top && y < inner_bottom {
             let visible_y = u16::try_from(y.max(inner_top)).unwrap_or(u16::MAX);
             let visible_bottom = u16::try_from(bottom.min(inner_bottom)).unwrap_or(u16::MAX);
             let skipped =
                 u16::try_from((isize::try_from(visible_y).unwrap_or(isize::MAX) - y).max(0))
                     .unwrap_or(u16::MAX);
-            let live_thinking = app.live_thinking_elapsed(index);
-            let streaming = app.streaming && Some(index) == last_assistant;
-            let is_last = index + 1 == app.entries.len();
-            let (paragraph, _) = components::entry_paragraph(
-                &app.entries[index],
+            let live_thinking = if block.len() == 1 {
+                app.live_thinking_elapsed(first)
+            } else {
+                None
+            };
+            let streaming = app.streaming && Some(first) == last_assistant;
+            let is_last = last + 1 == app.entries.len();
+            let (paragraph, _) = render_block(
+                &app.entries,
+                block,
                 inner.width,
-                expanded,
+                mode,
                 live_thinking,
                 is_last,
                 streaming,
                 styles,
                 &app.symbols,
             );
-            visible_paragraphs.push((index, paragraph, visible_y, visible_bottom, skipped));
+            visible_paragraphs.push((block.clone(), paragraph, visible_y, visible_bottom, skipped));
         }
         y = bottom + 1;
     }
-    for (index, paragraph, visible_y, visible_bottom, skipped) in visible_paragraphs {
+    for (block, paragraph, visible_y, visible_bottom, skipped) in visible_paragraphs {
         let visible_height = visible_bottom.saturating_sub(visible_y);
         let visible = ratatui::layout::Rect::new(inner.x, visible_y, inner.width, visible_height);
-        app.entry_bounds.push((index, visible_y, visible_bottom));
+        let anchor = block[0];
+        for &index in &block {
+            app.entry_bounds.push((index, visible_y, visible_bottom));
+        }
         for offset in 0..visible_height {
             let rel_row = usize::from(visible_y.saturating_add(offset).saturating_sub(inner.y));
             if let Some(slot) = app.conversation_rows.get_mut(rel_row) {
-                *slot = Some((index, usize::from(skipped.saturating_add(offset))));
+                *slot = Some((anchor, usize::from(skipped.saturating_add(offset))));
             }
         }
         frame.render_widget(paragraph.scroll((skipped, 0)), visible);
     }
 
     capture_conversation_cells(frame, inner, app, styles);
+}
+
+fn conversation_blocks(entries: &[Entry], mode: OutputMode) -> Vec<Vec<usize>> {
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < entries.len() {
+        if mode == OutputMode::Focus
+            && let EntryKind::Tool(tool) = &entries[index].kind
+        {
+            let mut block = vec![index];
+            let mut next = index + 1;
+            while let Some(Entry {
+                kind: EntryKind::Tool(other),
+            }) = entries.get(next)
+            {
+                if other.name != tool.name {
+                    break;
+                }
+                block.push(next);
+                next += 1;
+            }
+            index = next;
+            blocks.push(block);
+            continue;
+        }
+        blocks.push(vec![index]);
+        index += 1;
+    }
+    blocks
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_block(
+    entries: &[Entry],
+    block: &[usize],
+    width: u16,
+    mode: OutputMode,
+    live_thinking: Option<Duration>,
+    is_last: bool,
+    streaming: bool,
+    styles: Styles,
+    symbols: &Symbols,
+) -> (Paragraph<'static>, usize) {
+    let first = block[0];
+    if mode == OutputMode::Focus
+        && block
+            .iter()
+            .all(|&index| matches!(&entries[index].kind, EntryKind::Tool(_)))
+    {
+        let tools: Vec<&crate::ToolEntry> = block
+            .iter()
+            .filter_map(|&index| match &entries[index].kind {
+                EntryKind::Tool(tool) => Some(tool),
+                _ => None,
+            })
+            .collect();
+        let text: Text<'static> = components::tool_execution::focus_group(&tools, styles, symbols);
+        let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+        let height = paragraph.line_count(width.max(1)).max(1);
+        return (paragraph, height);
+    }
+    let expanded = mode == OutputMode::Full;
+    components::entry_paragraph(
+        &entries[first],
+        width,
+        expanded,
+        live_thinking,
+        is_last,
+        streaming,
+        styles,
+        symbols,
+    )
+}
+
+fn block_fingerprint(entries: &[Entry], block: &[usize]) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for &index in block {
+        entry_fingerprint(&entries[index]).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 fn entry_fingerprint(entry: &Entry) -> u64 {

@@ -51,6 +51,9 @@ pub struct Settings {
     /// Context usage direction in the TUI: `used` counts up from 0% to 100%, `remaining` counts down from 100% to 0%.
     #[builder(default = "used")]
     pub context_usage_direction: String,
+    /// Conversation output mode in the TUI: `standard`, `focus`, or `full`.
+    #[builder(default = "standard")]
+    pub output_mode: String,
     /// Bash timeout, using a humantime duration such as `"2m"` or `"120s"`.
     #[builder(default = Duration::from_secs(120))]
     #[serde(with = "humantime_serde")]
@@ -1029,6 +1032,16 @@ input_schema = '{"type":"object","properties":{"path":{"type":"string"}}}'
         assert_eq!(settings.context.tools.definitions.len(), 1);
         assert_eq!(settings.context.tools.definitions[0].name, "Read");
         assert!(!settings.context.environment.enabled);
+        Ok(())
+    }
+
+    #[test]
+    fn output_mode_defaults_and_override() -> bonfig::Result<()> {
+        let defaults = Settings::default();
+        assert_eq!(defaults.output_mode, "standard");
+
+        let settings = Settings::from_toml("model = \"m\"\noutput_mode = \"focus\"")?;
+        assert_eq!(settings.output_mode, "focus");
         Ok(())
     }
 
