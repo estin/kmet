@@ -2,6 +2,26 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.6.0 (2026-12-23)
+
+### Features
+
+- **kmet:** Offload large tool outputs to session files
+- Flash clipboard copy notices
+- Add named provider profiles
+
+### Bug Fixes
+
+- **kmet:** Dim inactive prompt symbol
+- **kmet:** Show slash suggestions while busy
+- **kmet:** Ignore stale session errors on resume
+- **kmet:** Restore session model and effort on resume
+- **kmet:** Align inline slash hint cursor
+
+### Documentation
+
+- Split the README and configuration guide
+
 ## v0.5.0 (2026-12-22)
 
 ### Features
