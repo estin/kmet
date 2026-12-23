@@ -492,10 +492,22 @@ impl SessionStore {
             "Transcript size limit reached"
         );
         let last_turn_at = last_turn_timestamp(&records, meta.created_at);
-        let last_error = records.iter().rev().find_map(|record| match record {
-            SessionRecord::Error { message, .. } => Some(message.clone()),
-            _ => None,
-        });
+        let error_begin = records
+            .iter()
+            .rposition(|record| {
+                matches!(
+                    record,
+                    SessionRecord::Append { .. } | SessionRecord::Replace { .. }
+                )
+            })
+            .map_or(0, |index| index + 1);
+        let last_error = records[error_begin..]
+            .iter()
+            .rev()
+            .find_map(|record| match record {
+                SessionRecord::Error { message, .. } => Some(message.clone()),
+                _ => None,
+            });
         Ok(LoadedSession {
             meta,
             last_turn_at,
@@ -1348,6 +1360,27 @@ mod tests {
         let raw = String::from_utf8(fs::read(&loaded.path)?)?;
         assert_eq!(raw.matches("\"type\":\"error\"").count(), 2);
         assert!(raw.contains("first failure"));
+        Ok(())
+    }
+
+    #[test]
+    fn errors_before_later_messages_are_not_current() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        store.create_session(meta)?;
+        store.append_messages(&id, &[Message::user_text("first".into())])?;
+        store.record_error(&id, "Stopped after 120 model calls")?;
+        store.append_messages(&id, &[Message::model("continued".into())])?;
+
+        let loaded = store.load_transcript(&id)?;
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.last_error, None);
+
+        store.record_error(&id, "current failure")?;
+        let loaded = store.load_transcript(&id)?;
+        assert_eq!(loaded.last_error.as_deref(), Some("current failure"));
         Ok(())
     }
 

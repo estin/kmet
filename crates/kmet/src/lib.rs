@@ -6464,6 +6464,63 @@ mod tests {
     }
 
     #[test]
+    fn restored_session_shows_prompts_and_tool_calls_without_stale_error() {
+        let mut app = test_app();
+        let call = ante_llm::types::ToolUse::new(
+            "call-restore",
+            "Bash",
+            serde_json::json!({"command": "git status"}),
+        );
+        let messages = vec![
+            Message::user_text("show my prompt".into()),
+            Message::new(
+                Role::Model,
+                ante_llm::types::Content::Parts(vec![ante_llm::types::ContentPart::ToolUse(call)]),
+            ),
+            Message::user(ante_llm::types::Content::Parts(vec![
+                ante_llm::types::ContentPart::ToolResult(ante_llm::types::ToolResult::ok(
+                    "call-restore".into(),
+                    ante_llm::types::Content::text("tool output".into()),
+                )),
+            ])),
+        ];
+        let loaded = session_store::LoadedSession {
+            meta: session_store::SessionMeta {
+                id: Id::ses(),
+                created_at: Utc::now(),
+                cwd: PathBuf::from("/tmp/kmet"),
+                git_branch: None,
+                provider: "openai".into(),
+                model: "m".into(),
+                effort: None,
+                title: None,
+            },
+            last_turn_at: Utc::now(),
+            title: None,
+            messages,
+            last_error: None,
+            path: PathBuf::from("/tmp/session.jsonl"),
+        };
+        app.restore_session(&loaded);
+        assert!(
+            app.entries.iter().any(
+                |entry| matches!(&entry.kind, EntryKind::User(text) if text == "show my prompt")
+            )
+        );
+        assert!(app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Tool(tool)
+                if tool.id == "call-restore"
+                    && tool.command == "git status"
+                    && tool.output == "tool output"
+        )));
+        assert!(!app.entries.iter().any(|entry| matches!(
+            &entry.kind,
+            EntryKind::Error(text) if text.contains("Stopped after")
+        )));
+    }
+
+    #[test]
     fn session_restore_keeps_estimate_when_resumed_model_differs_from_settings() -> Result<()> {
         let settings = Settings {
             model: "configured".into(),
