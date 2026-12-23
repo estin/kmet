@@ -36,6 +36,10 @@ let
             type = lib.types.listOf lib.types.anything;
             default = [ ];
           };
+          options.xdg.configFile = lib.mkOption {
+            type = lib.types.attrsOf lib.types.anything;
+            default = { };
+          };
           config.programs.kmet = {
             enable = true;
             package = fakeKmet;
@@ -59,6 +63,14 @@ let
   };
   defaults = evaluate { };
   unsandboxed = evaluate { sandbox.enable = false; };
+  configuredSettings = evaluate {
+    settings = {
+      provider = "openai-compatible";
+      model = "test-model";
+      context.offload_output_bytes = 4096;
+      keys."C-e" = "open_editor";
+    };
+  };
 in
 assert
   builtins.match "[0-9]+\\.[0-9]+\\.[0-9]+" (builtins.fromJSON (
@@ -68,6 +80,7 @@ assert lib.hasPrefix "sha256-" (builtins.fromJSON (builtins.readFile ../release-
 assert defaults.programs.kmet.sandbox.readOnlyPaths == [ ];
 assert defaults.programs.kmet.sandbox.readWritePaths == [ ];
 assert defaults.programs.kmet.sandbox.inaccessiblePaths == [ ];
+assert !(defaults.xdg.configFile ? "kmet/config.toml");
 pkgs.runCommand "kmet-home-manager-module-test" { } ''
   set -euo pipefail
   export HOME="$TMPDIR/home"
@@ -93,5 +106,10 @@ pkgs.runCommand "kmet-home-manager-module-test" { } ''
   grep -Fx -- "--property=ReadWritePaths=-$HOME/prj" "$KMET_SYSTEMD_ARGS"
   grep -Fx -- "--property=InaccessiblePaths=-$HOME/secrets" "$KMET_SYSTEMD_ARGS"
   grep -Fx -- "--property=InaccessiblePaths=-/run/user/1000/private.sock" "$KMET_SYSTEMD_ARGS"
+  config=${configuredSettings.xdg.configFile."kmet/config.toml".source}
+  grep -Fx 'provider = "openai-compatible"' "$config"
+  grep -Fx 'model = "test-model"' "$config"
+  grep -Fx 'offload_output_bytes = 4096' "$config"
+  grep -Fx 'C-e = "open_editor"' "$config"
   touch "$out"
 ''

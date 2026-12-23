@@ -58,6 +58,14 @@ imports = [ inputs.kmet.homeManagerModules.default ];
 
 programs.kmet = {
   enable = true;
+  settings = {
+    provider = "openai-compatible";
+    base_url = "http://127.0.0.1:8317/v1";
+    model = "opencodego-fx:deepseek-v4.1-flash";
+    context.offload_output_bytes = 8192;
+    mcp.enabled = true;
+    keys."C-e" = "open_editor";
+  };
   sandbox = {
     enable = true;
     readOnlyPaths = [ "~/ai-notes" ];
@@ -66,6 +74,11 @@ programs.kmet = {
   };
 };
 ```
+
+`programs.kmet.settings` is a free-form attrset rendered as
+`~/.config/kmet/config.toml`. It is omitted when empty. Do not put secrets such
+as `api_key` in it, because the generated file lives in the Nix store; use
+environment variables or a secret-managed file instead.
 
 The sandbox always allows writes to the current working directory and Kmet's
 XDG config, data, and cache directories. Extra paths accept absolute paths or

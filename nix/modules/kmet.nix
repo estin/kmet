@@ -8,6 +8,7 @@
 let
   cfg = config.programs.kmet;
   platform = pkgs.stdenv.hostPlatform;
+  tomlFormat = pkgs.formats.toml { };
   workspaceVersion =
     (builtins.fromTOML (builtins.readFile "${cfg.source}/Cargo.toml")).workspace.package.version;
   releasePin = builtins.fromJSON (builtins.readFile ../release-pin.json);
@@ -135,6 +136,27 @@ in
   options.programs.kmet = {
     enable = lib.mkEnableOption "Kmet terminal coding agent";
 
+    settings = lib.mkOption {
+      type = tomlFormat.type;
+      default = { };
+      example = {
+        provider = "openai-compatible";
+        base_url = "http://127.0.0.1:8317/v1";
+        model = "opencodego-fx:deepseek-v4.1-flash";
+        context = {
+          offload_output_bytes = 8192;
+          environment.enabled = true;
+        };
+        mcp.enabled = true;
+        keys."C-e" = "open_editor";
+      };
+      description = ''
+        Declarative contents of `~/.config/kmet/config.toml`. When empty, no
+        config file is installed. Do not put secrets such as `api_key` here;
+        use environment variables or a secret-managed file instead.
+      '';
+    };
+
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
@@ -219,5 +241,9 @@ in
     ];
 
     home.packages = [ (if cfg.sandbox.enable then sandbox else launcher) ];
+
+    xdg.configFile."kmet/config.toml" = lib.mkIf (cfg.settings != { }) {
+      source = tomlFormat.generate "kmet-config.toml" cfg.settings;
+    };
   };
 }
