@@ -401,6 +401,10 @@ pub struct SessionsSettings {
     /// Persist conversations to the session store.
     #[builder(default = true)]
     pub enabled: bool,
+    /// Show the session list on startup.
+    #[serde(alias = "startup_list", alias = "list_on_startup")]
+    #[builder(default = true)]
+    pub show_list_on_startup: bool,
     /// Override the session storage directory.
     pub dir: Option<PathBuf>,
     /// Optional maximum number of session files to keep.
@@ -1032,13 +1036,15 @@ input_schema = '{"type":"object","properties":{"path":{"type":"string"}}}'
     fn sessions_defaults_and_toml_overrides() -> bonfig::Result<()> {
         let defaults = Settings::default();
         assert!(defaults.sessions.enabled);
+        assert!(defaults.sessions.show_list_on_startup);
         assert!(defaults.sessions.dir.is_none());
         assert!(defaults.sessions.max_sessions.is_none());
 
         let settings = Settings::from_toml(
-            "model = \"m\"\n[sessions]\nenabled = false\ndir = \"/tmp/kmet-sessions\"\nmax_sessions = 25",
+            "model = \"m\"\n[sessions]\nenabled = false\nshow_list_on_startup = false\ndir = \"/tmp/kmet-sessions\"\nmax_sessions = 25",
         )?;
         assert!(!settings.sessions.enabled);
+        assert!(!settings.sessions.show_list_on_startup);
         assert_eq!(
             settings.sessions.dir.as_deref(),
             Some(std::path::Path::new("/tmp/kmet-sessions"))

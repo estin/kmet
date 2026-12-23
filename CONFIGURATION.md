@@ -392,6 +392,7 @@ session file, and resuming a session shows the last recorded error.
 ```toml
 [sessions]
 enabled = true
+show_list_on_startup = true # show the session list on startup with "<new session>" first
 # dir = "/custom/path/to/sessions"
 # max_sessions = 200
 ```
@@ -403,7 +404,9 @@ with `kmet --continue`. The session list shows rough ages in one unit such as
 `3h` or `2d`, and hovering a session shows its absolute created and last-turn
 dates at the bottom. In the session list, `Ctrl+A` or `Delete` asks to confirm
 archiving the selected session, then moves it into the `archive/` directory
-under the sessions directory. Only one Kmet instance can hold a session active
+under the sessions directory. By default, startup opens the session list with
+`<new session>` as the first item; set `show_list_on_startup = false` to start
+directly in a new session. Only one Kmet instance can hold a session active
 for writing at a time. Other instances that open the same session get a
 read-only copy: they can view and export it, but cannot send messages or change
 its title or model.

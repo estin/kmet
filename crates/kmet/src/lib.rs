@@ -204,6 +204,8 @@ pub(crate) struct QueueConfirm {
     pub(crate) question: String,
 }
 
+const NEW_SESSION_VALUE: &str = "<new session>";
+
 const QUEUE_CANCEL_STEER_PREFIX: &str = "\0kmet-cancel-steer:";
 const MCP_DISCONNECT_PREFIX: &str = "\0kmet-mcp-disconnect:";
 
@@ -1742,6 +1744,33 @@ impl App {
         }
     }
 
+    fn start_new_session(&mut self) -> Action {
+        self.entries.clear();
+        self.queued_messages.clear();
+        self.awaiting_queue_id = None;
+        self.queue_confirm = None;
+        self.clear_pending_keys();
+        self.widget = None;
+        self.session_name = None;
+        self.session_title_source = SessionTitleSource::None;
+        self.context = None;
+        self.usage = None;
+        self.streaming = false;
+        self.state = RunState::Idle;
+        self.scroll = 0;
+        self.follow_tail = true;
+        self.max_scroll = 0;
+        self.selection = None;
+        self.conversation_cells.clear();
+        self.conversation_rows.clear();
+        self.thinking_index = None;
+        self.thinking_started = None;
+        self.turn_started = None;
+        self.active_session = None;
+        self.session_read_only = None;
+        Action::send(Op::StartSession(self.base_request.clone()))
+    }
+
     fn handle_slash_command(&mut self, slash: &str) -> Action {
         let mut parts = slash.splitn(2, char::is_whitespace);
         let name = parts.next().unwrap_or_default().trim();
@@ -1753,33 +1782,7 @@ impl App {
         }
         match name {
             "exit" | "quit" => Action::Quit,
-            "clear" | "new" => {
-                self.entries.clear();
-                self.queued_messages.clear();
-                self.awaiting_queue_id = None;
-                self.queue_confirm = None;
-                self.clear_pending_keys();
-                if matches!(self.widget, Some(InteractiveWidget::Queue(_))) {
-                    self.widget = None;
-                }
-                self.session_name = None;
-                self.session_title_source = SessionTitleSource::None;
-                self.context = None;
-                self.usage = None;
-                self.streaming = false;
-                self.state = RunState::Idle;
-                self.scroll = 0;
-                self.follow_tail = true;
-                self.max_scroll = 0;
-                self.selection = None;
-                self.conversation_cells.clear();
-                self.conversation_rows.clear();
-                self.thinking_index = None;
-                self.thinking_started = None;
-                self.turn_started = None;
-                self.active_session = None;
-                Action::send(Op::StartSession(self.base_request.clone()))
-            }
+            "clear" | "new" => self.start_new_session(),
             "editor" | "edit" => Action::OpenEditor,
             "copy" => self.command_copy(),
             "model" | "models" => self.command_model(rest),
@@ -1917,6 +1920,9 @@ impl App {
                 self.select_model(value, context_limit, effort)
             }
             WidgetTarget::Session => {
+                if value == NEW_SESSION_VALUE {
+                    return self.start_new_session();
+                }
                 if let Ok(id) = value.parse::<Id>()
                     && self.active_session == Some(id)
                 {
@@ -1944,7 +1950,7 @@ impl App {
     }
 
     fn begin_archive(&mut self, target: WidgetTarget, value: &str) {
-        if target != WidgetTarget::Session {
+        if target != WidgetTarget::Session || value == NEW_SESSION_VALUE {
             return;
         }
         let id = match value.parse::<Id>() {
@@ -2106,10 +2112,12 @@ impl App {
             WidgetUpdate::Sessions(Ok(mut sessions)) => {
                 sort_session_summaries(&mut sessions);
                 let active_session = self.active_session;
-                let items = sessions
-                    .iter()
-                    .map(|summary| session_browser_item(summary, active_session, None))
-                    .collect();
+                let mut items = vec![new_session_browser_item()];
+                items.extend(
+                    sessions
+                        .iter()
+                        .map(|summary| session_browser_item(summary, active_session, None)),
+                );
                 let search_query = match self.widget.as_mut() {
                     Some(InteractiveWidget::Browser(browser))
                         if browser.target == WidgetTarget::Session =>
@@ -4281,6 +4289,14 @@ async fn run_ui(
         BRANCH_POLL_INTERVAL,
     );
     let (widget_tx, mut widget_rx) = tokio::sync::mpsc::unbounded_channel::<WidgetUpdate>();
+    open_startup_session_list(
+        &mut app,
+        settings,
+        initial_session.as_ref(),
+        client,
+        &widget_tx,
+        model_catalog.clone(),
+    );
     let mut herdr = herdr::Herdr::start(settings.herdr);
     let mut herdr_state = Some(herdr::State::Idle);
     herdr.report(herdr::State::Idle);
@@ -4391,6 +4407,29 @@ fn copy_text_feedback(app: &mut App, text: &str, label: &str) {
             text.chars().count()
         )),
         Err(error) => app.push_entry(EntryKind::Error(format!("Failed to copy {label}: {error}"))),
+    }
+}
+
+fn open_startup_session_list(
+    app: &mut App,
+    settings: &Settings,
+    initial_session: Option<&LoadedSession>,
+    client: &Client,
+    tx: &tokio::sync::mpsc::UnboundedSender<WidgetUpdate>,
+    catalog: models_dev::SharedCatalog,
+) {
+    if initial_session.is_some() || app.store.is_none() || !settings.sessions.show_list_on_startup {
+        return;
+    }
+    if let Action::LoadWidget(load) = app.command_sessions("") {
+        spawn_widget_load(
+            load,
+            client,
+            tx,
+            catalog,
+            app.store.clone(),
+            app.project_path.clone(),
+        );
     }
 }
 
@@ -4548,6 +4587,23 @@ fn format_rough_duration(duration: Duration) -> String {
     } else {
         let days = (secs + 43_200) / 86_400;
         format!("{days}d")
+    }
+}
+
+fn new_session_browser_item() -> BrowserItem {
+    BrowserItem {
+        value: NEW_SESSION_VALUE.into(),
+        cells: vec![
+            "<new session>".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ],
+        subtitle: None,
+        detail: Some("Start a new conversation".into()),
+        hover_detail: Some("Start a new conversation".into()),
+        search_text: "new session".into(),
+        active: false,
     }
 }
 
@@ -8248,7 +8304,7 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(100, 18))?;
         let rendered = render_buffer_text(&mut terminal, &mut app)?;
-        assert!(rendered.contains("Sessions (2/2)"));
+        assert!(rendered.contains("Sessions (3/3)"));
         assert!(rendered.contains("[Filter]"));
         assert!(rendered.contains("Name"));
         assert!(rendered.contains("Created"));
@@ -8328,6 +8384,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn session_browser_archives_after_named_confirmation() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Arc::new(SessionStore::open(SessionStoreConfig {
@@ -8366,9 +8423,12 @@ mod tests {
             cwd: Some(app.project_path.clone()),
         })?;
         let _ = app.apply_widget_update(WidgetUpdate::Sessions(Ok(sessions)), None);
+        let action = app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
 
         let mut terminal = Terminal::new(TestBackend::new(100, 24))?;
         let rendered = render_buffer_text(&mut terminal, &mut app)?;
+        assert!(rendered.contains("<new session>"));
         assert!(rendered.contains("Archive me"));
         assert!(rendered.contains("Ctrl+A archive"));
 
@@ -8426,7 +8486,14 @@ mod tests {
         assert!(sessions.is_empty());
         let _ = app.apply_widget_update(WidgetUpdate::Sessions(Ok(sessions)), None);
         if let Some(InteractiveWidget::Browser(browser)) = &app.widget {
-            assert_eq!(browser.visible_len(), 0);
+            assert_eq!(browser.visible_len(), 1);
+            assert_eq!(
+                browser
+                    .visible_item(0)
+                    .and_then(|item| item.cells.first())
+                    .map(String::as_str),
+                Some("<new session>")
+            );
         } else {
             anyhow::bail!("session browser closed after archive");
         }
@@ -9126,7 +9193,7 @@ mod tests {
             .iter()
             .filter_map(|item| item.cells.first().map(String::as_str))
             .collect();
-        assert_eq!(titles, vec!["Newer turn", "Older turn"]);
+        assert_eq!(titles, vec!["<new session>", "Newer turn", "Older turn"]);
 
         let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.input = "/resume".into();
@@ -9206,6 +9273,57 @@ mod tests {
         });
         assert!(matches!(action, Action::None));
         assert_eq!(app.session_read_only, None);
+    }
+
+    #[test]
+    fn session_browser_first_item_is_new_session_and_starts_one() -> Result<()> {
+        use tempfile::TempDir;
+
+        let temp = TempDir::new()?;
+        let store = Arc::new(SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?);
+        let mut app = test_app().with_store(Some(Arc::clone(&store)));
+        app.active_session = Some(Id::ses());
+        assert!(matches!(
+            app.command_sessions(""),
+            Action::LoadWidget(WidgetLoad::Sessions)
+        ));
+        let summary = SessionSummary {
+            id: Id::ses(),
+            created_at: chrono::DateTime::parse_from_rfc3339("2026-12-18T10:00:00Z")?
+                .with_timezone(&Utc),
+            last_turn_at: chrono::DateTime::parse_from_rfc3339("2026-12-19T10:00:00Z")?
+                .with_timezone(&Utc),
+            title: Some("Saved session".into()),
+            cwd: PathBuf::from("/tmp/project"),
+            git_branch: None,
+            provider: "openai".into(),
+            model: "gpt-4.1".into(),
+            path: PathBuf::from("/tmp/saved.jsonl"),
+        };
+        let _ = app.apply_widget_update(WidgetUpdate::Sessions(Ok(vec![summary])), None);
+        let Some(InteractiveWidget::Browser(browser)) = app.widget.as_ref() else {
+            bail!("expected session browser");
+        };
+        let first = browser.items.first().context("first session item")?;
+        assert_eq!(first.value, NEW_SESSION_VALUE);
+        assert_eq!(
+            first.cells.first().map(String::as_str),
+            Some("<new session>")
+        );
+        assert_eq!(browser.selected, 0);
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            action,
+            Action::Send(op) if matches!(op.as_ref(), Op::StartSession(_))
+        ));
+        assert!(app.widget.is_none());
+        assert!(app.active_session.is_none());
+        Ok(())
     }
 
     #[test]
