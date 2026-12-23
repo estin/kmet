@@ -542,6 +542,9 @@ impl App {
 
     fn restore_session(&mut self, session: &LoadedSession) {
         self.active_session = Some(session.meta.id);
+        self.model_id.clone_from(&session.meta.model);
+        self.base_request.model = Some(session.meta.model.clone());
+        self.base_request.effort = session.meta.effort;
         self.session_name = session.title.clone().or_else(|| {
             session.messages.iter().find_map(|message| {
                 if message.role != Role::User {
@@ -6538,7 +6541,7 @@ mod tests {
                 git_branch: None,
                 provider: "openai".into(),
                 model: "restored-model".into(),
-                effort: None,
+                effort: Some(Effort::High),
                 title: None,
             },
             last_turn_at: Utc::now(),
@@ -6548,8 +6551,11 @@ mod tests {
             path: PathBuf::from("/tmp/session.jsonl"),
         };
         app.restore_session(&loaded);
+        assert_eq!(app.model_id, "restored-model");
+        assert_eq!(app.effort(), Some(Effort::High));
         let mut info = SessionInfo::default();
         info.model.id = "restored-model".into();
+        info.model.effort = Some(Effort::High);
         info.model.context_limit = Some(30_000);
         app.on_event_with_parent(Evt::SessionStart(Box::new(info)), None);
         assert_eq!(app.model_id, "restored-model");

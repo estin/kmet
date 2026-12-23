@@ -311,6 +311,13 @@ async fn serve_session(
                     session_prefix = None;
                     is_new_session = false;
                     meter = Meter::default();
+                    info.model.context_limit = resolve_context_limit(
+                        backend.as_ref(),
+                        &info.model.id,
+                        default_context_limit,
+                    )
+                    .await;
+                    emit(&events, id, Evt::SessionUpdated(Box::new(info.clone())));
                     if matches!(
                         connect_mcp_with_ops(
                             &agent,
@@ -765,12 +772,20 @@ async fn update_session(
             emit(events, id, Evt::Error("Model id must not be empty.".into()));
             return;
         }
+        let context_limit = match model.context_limit.filter(|limit| *limit > 0) {
+            Some(limit) => Some(limit),
+            None => resolve_context_limit(backend, new_id, default_context_limit).await,
+        };
+        if session_persisted
+            && let Some(store) = store
+            && let Err(error) = store.set_model(&info.session_id, new_id, model.effort)
+        {
+            emit(events, id, Evt::Error(error.to_string().into()));
+            return;
+        }
         info.model.id = new_id.to_string();
         info.model.effort = model.effort;
-        info.model.context_limit = match model.context_limit.filter(|limit| *limit > 0) {
-            Some(limit) => Some(limit),
-            None => resolve_context_limit(backend, &info.model.id, default_context_limit).await,
-        };
+        info.model.context_limit = context_limit;
         changed = true;
     }
     if let Some(raw_title) = update.title {
@@ -1110,6 +1125,9 @@ fn resume_session(
         Ok(loaded) => {
             info.session_id = loaded.meta.id;
             info.title.clone_from(&loaded.title);
+            info.model.id.clone_from(&loaded.meta.model);
+            info.model.effort = loaded.meta.effort;
+            info.model.context_limit = None;
             let saved = store
                 .transcript_dir(&info.session_id)
                 .and_then(|dir| transcript.bind(dir))
@@ -2422,6 +2440,7 @@ async fn bash(
 mod tests {
     use super::*;
     use ante_llm::types::Role;
+    use ante_protocol_shape::Effort;
 
     fn empty_pending() -> Arc<Mutex<VecDeque<(Id, String)>>> {
         Arc::new(Mutex::new(VecDeque::new()))
@@ -4032,7 +4051,7 @@ for raw in sys.stdin:
             git_branch: Some("saved".into()),
             provider: "saved-provider".into(),
             model: "saved-model".into(),
-            effort: None,
+            effort: Some(Effort::High),
             title: Some("Saved title".into()),
         })?;
         store.append_messages(&saved_id, &[Message::user_text("saved prompt".into())])?;
@@ -4042,6 +4061,7 @@ for raw in sys.stdin:
         };
         info.provider.id = "active-provider".into();
         info.model.id = "active-model".into();
+        info.model.effort = Some(Effort::Low);
         let mut transcript = Transcript::new(1024 * 1024, 0)?;
         transcript.save(&[])?;
         let (events, _rx) = mpsc::unbounded_channel();
@@ -4059,7 +4079,8 @@ for raw in sys.stdin:
         assert_eq!(info.session_id, saved_id);
         assert_eq!(info.title.as_deref(), Some("Saved title"));
         assert_eq!(info.provider.id, "active-provider");
-        assert_eq!(info.model.id, "active-model");
+        assert_eq!(info.model.id, "saved-model");
+        assert_eq!(info.model.effort, Some(Effort::High));
         assert_eq!(info.cwd, PathBuf::from("/active/cwd"));
         assert_eq!(transcript.load()?[0].content.as_text(), "saved prompt");
         Ok(())
@@ -4382,6 +4403,62 @@ for raw in sys.stdin:
                 ..
             }) if updated.model.id == "new-model" && updated.model.context_limit == Some(256_000)
         ));
+    }
+
+    #[tokio::test]
+    async fn update_session_persists_model_and_effort_for_resume() -> Result<()> {
+        use crate::session_store::SessionStoreConfig;
+
+        let temp = TempDir::new()?;
+        let store = SessionStore::open(SessionStoreConfig {
+            dir: Some(temp.path().to_path_buf()),
+            max_sessions: None,
+            transcript_limit_bytes: 1024 * 1024,
+        })?;
+        let info = SessionInfo {
+            session_id: Id::ses(),
+            cwd: PathBuf::from("."),
+            ..SessionInfo::default()
+        };
+        store.create_session(SessionMeta {
+            id: info.session_id,
+            created_at: Utc::now(),
+            cwd: info.cwd.clone(),
+            git_branch: None,
+            provider: "p".into(),
+            model: "old-model".into(),
+            effort: None,
+            title: None,
+        })?;
+        let client = FakeModel {
+            command: String::new(),
+            requests: Mutex::default(),
+        };
+        let (events, _rx) = mpsc::unbounded_channel();
+        let mut info = info;
+        update_session(
+            SessionUpdate {
+                model: Some(ante_protocol_shape::ModelSpec {
+                    id: "new-model".into(),
+                    context_limit: Some(64_000),
+                    effort: Some(Effort::High),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &client,
+            None,
+            Some(&store),
+            true,
+            &mut info,
+            &events,
+            Id::op(),
+        )
+        .await;
+        let loaded = store.load_transcript(&info.session_id)?;
+        assert_eq!(loaded.meta.model, "new-model");
+        assert_eq!(loaded.meta.effort, Some(Effort::High));
+        Ok(())
     }
 
     #[tokio::test]

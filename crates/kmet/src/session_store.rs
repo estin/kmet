@@ -293,6 +293,25 @@ impl SessionStore {
         write_records_atomic(&path, &rewritten)
     }
 
+    /// Persist the active model and effort in the session metadata header.
+    pub fn set_model(&self, id: &Id, model: &str, effort: Option<Effort>) -> Result<()> {
+        let path = self.find_session_path(id)?;
+        let mut records = read_records(&path)?;
+        let Some((mut meta, _)) = summarize_records(&records) else {
+            bail!("Session file has no metadata: {}", path.display());
+        };
+        if meta.model == model && meta.effort == effort {
+            return Ok(());
+        }
+        meta.model = model.to_string();
+        meta.effort = effort;
+        let Some(SessionRecord::Meta(first)) = records.first_mut() else {
+            bail!("Session file has no metadata: {}", path.display());
+        };
+        *first = meta;
+        write_records_atomic(&path, &records)
+    }
+
     /// Append a title update record.
     pub fn set_title(&self, id: &Id, title: &str) -> Result<()> {
         let path = self.find_session_path(id)?;
@@ -1381,6 +1400,29 @@ mod tests {
         store.record_error(&id, "current failure")?;
         let loaded = store.load_transcript(&id)?;
         assert_eq!(loaded.last_error.as_deref(), Some("current failure"));
+        Ok(())
+    }
+
+    #[test]
+    fn set_model_updates_metadata_and_preserves_messages() -> Result<()> {
+        let temp = TempDir::new()?;
+        let store = store(temp.path(), None)?;
+        let meta = test_meta(Id::ses(), "/tmp", timestamp(2026, 12, 18)?);
+        let id = meta.id;
+        store.create_session(meta)?;
+        store.append_messages(&id, &[Message::user_text("hello".into())])?;
+        store.set_title(&id, "Keep title")?;
+        store.record_error(&id, "keep error")?;
+
+        store.set_model(&id, "changed-model", Some(Effort::High))?;
+        let loaded = store.load_transcript(&id)?;
+        assert_eq!(loaded.meta.model, "changed-model");
+        assert_eq!(loaded.meta.effort, Some(Effort::High));
+        assert_eq!(loaded.title.as_deref(), Some("Keep title"));
+        assert_eq!(loaded.last_error.as_deref(), Some("keep error"));
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.messages[0].content.as_text(), "hello");
+        assert_eq!(read_meta(&loaded.path)?.model, "changed-model");
         Ok(())
     }
 
