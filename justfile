@@ -70,11 +70,20 @@ release VERSION="":
         git pull --rebase --quiet
         git fetch --tags --quiet origin
     fi
+    CUR="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kmet") | .version')"
+    # After a rebase the local current-version tag can point at the pre-rebase
+    # release commit. Re-point it to the matching release commit in this history.
+    CURRENT_TAG="$(git rev-parse -q --verify "v$CUR^{commit}" || true)"
+    if [[ -n "$CURRENT_TAG" ]] && ! git merge-base --is-ancestor "$CURRENT_TAG" HEAD 2>/dev/null; then
+        RELEASE_COMMIT="$(git log --format='%H%x09%s' HEAD | awk -F '\t' -v msg="chore(release): v$CUR" '$2 == msg { print $1; exit }')"
+        if [[ -n "$RELEASE_COMMIT" ]]; then
+            git tag -f "v$CUR" "$RELEASE_COMMIT" >&2
+        fi
+    fi
     VER="{{VERSION}}"
     [[ -n "$VER" ]] || VER="$(git cliff --bumped-version 2>/dev/null)"
     VER="${VER#v}"
     [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a version: '$VER' (want X.Y.Z)" >&2; exit 1; }
-    CUR="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kmet") | .version')"
     # Equal is allowed: the current version may never have been tagged (the
     # tag check below is what stops re-releasing it).
     printf '%s\n%s\n' "$CUR" "$VER" | sort -VC || { echo "version $VER older than $CUR" >&2; exit 1; }
