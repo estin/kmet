@@ -68,7 +68,7 @@ release VERSION="":
     test -z "$(git status --porcelain)" || { echo "dirty tree: commit or stash first" >&2; exit 1; }
     if git remote get-url origin >/dev/null 2>&1; then
         git pull --rebase --quiet
-        git fetch --tags --quiet origin
+        git fetch --tags --force --quiet origin
     fi
     CUR="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kmet") | .version')"
     # After a rebase the local current-version tag can point at the pre-rebase
