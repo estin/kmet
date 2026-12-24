@@ -7142,6 +7142,9 @@ mod tests {
                 expanded: None,
             }));
         }
+        let running_started = Instant::now()
+            .checked_sub(Duration::from_secs(7))
+            .context("running tool start time")?;
         app.push_entry(EntryKind::Tool(ToolEntry {
             id: "t3".into(),
             name: "Bash".into(),
@@ -7149,17 +7152,33 @@ mod tests {
             output: String::new(),
             status: ToolStatus::Running,
             duration: None,
-            started: Some(Instant::now()),
+            started: Some(running_started),
             expanded: None,
         }));
 
         let mut terminal = Terminal::new(TestBackend::new(100, 20))?;
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let rendered = buffer_text(terminal.backend().buffer());
+        // The folded total stays at completed time until the running call ends.
         assert!(rendered.contains("● Bash: 3 calls · 10."));
-        assert!(rendered.contains("· running 0."));
+        assert!(!rendered.contains("· 17."));
+        assert!(rendered.contains("· running 7."));
         assert!(rendered.contains("└─ $ sleep 5s && echo \"3 done\""));
         assert!(rendered.contains("… ctrl+o for full"));
+
+        for entry in &mut app.entries {
+            if let EntryKind::Tool(tool) = &mut entry.kind
+                && tool.id == "t3"
+            {
+                tool.status = ToolStatus::Completed;
+                tool.duration = Some(Duration::from_secs(7));
+                tool.started = None;
+            }
+        }
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let completed = buffer_text(terminal.backend().buffer());
+        assert!(completed.contains("● Bash: 3 calls · 17."));
+        assert!(!completed.contains("· running "));
         Ok(())
     }
 

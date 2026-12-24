@@ -97,19 +97,21 @@ pub(crate) fn focus_group(
     let mut failed = 0usize;
     let mut running: Option<(&ToolEntry, Duration)> = None;
     for tool in tools {
-        let duration = tool.duration.unwrap_or_else(|| {
-            tool.started
-                .map_or(Duration::ZERO, |started| started.elapsed())
-        });
-        total += duration;
-        match tool.status {
-            ToolStatus::Running => {
-                if running.is_none() {
-                    running = Some((tool, duration));
-                }
+        if tool.status == ToolStatus::Running {
+            let elapsed = tool.duration.unwrap_or_else(|| {
+                tool.started
+                    .map_or(Duration::ZERO, |started| started.elapsed())
+            });
+            if running.is_none() {
+                running = Some((tool, elapsed));
             }
+            // Keep the aggregate timer stable until the running command ends.
+            continue;
+        }
+        total += tool.duration.unwrap_or(Duration::ZERO);
+        match tool.status {
             ToolStatus::Failed => failed += 1,
-            ToolStatus::Completed => {}
+            ToolStatus::Completed | ToolStatus::Running => {}
         }
     }
     let name = tools.first().map_or("Tool", |tool| tool.name.as_str());
