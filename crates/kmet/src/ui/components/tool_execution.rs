@@ -131,14 +131,17 @@ pub(crate) fn focus_group(
     }
 
     let mut lines = vec![Line::from(header)];
-    if let Some((tool, _)) = running {
+    // Keep the command row in both running and completed states so the
+    // focus group height does not change on every short tool call.
+    let command_tool = running
+        .map(|(tool, _)| tool)
+        .or_else(|| tools.last().copied());
+    if let Some(tool) = command_tool {
         let first_line = tool.command.lines().next().unwrap_or_default().trim();
-        if !first_line.is_empty() {
-            lines.push(Line::from(Span::styled(
-                format!("  {} $ {first_line}", symbols.last_branch),
-                styles.tool(),
-            )));
-        }
+        lines.push(Line::from(Span::styled(
+            format!("  {} $ {first_line}", symbols.last_branch),
+            styles.tool(),
+        )));
     }
     lines.push(Line::from(Span::styled(
         format!("  {} ctrl+o for full", symbols.collapsed),
