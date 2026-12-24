@@ -6978,7 +6978,7 @@ mod tests {
         assert!(focused.contains("● Bash: 3 calls · 15.0s"));
         assert!(focused.contains("… ctrl+o for full"));
         assert!(!focused.contains("1 done"));
-        assert!(!focused.contains("$ sleep"));
+        assert!(focused.contains("$ sleep 5s && echo \"3 done\""));
 
         // Ctrl+O switches from focus to full output.
         let _ = app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
@@ -6993,6 +6993,65 @@ mod tests {
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let focused_again = buffer_text(terminal.backend().buffer());
         assert!(focused_again.contains("● Bash: 3 calls · 15.0s"));
+        Ok(())
+    }
+
+    #[test]
+    fn focus_output_mode_keeps_layout_height_stable_while_tool_runs_and_completes() -> Result<()> {
+        let settings = Settings {
+            output_mode: "focus".into(),
+            ..Settings::default()
+        };
+        let mut app = App::new(
+            Path::new("/tmp/project"),
+            &settings,
+            SessionRequest::default(),
+        );
+        for n in 0..6 {
+            app.push_entry(EntryKind::Info(format!("separator {n}")));
+            app.push_entry(EntryKind::Tool(ToolEntry {
+                id: format!("done-{n}"),
+                name: "Bash".into(),
+                command: "echo done".into(),
+                output: "done".into(),
+                status: ToolStatus::Completed,
+                duration: Some(Duration::from_secs(1)),
+                started: None,
+                expanded: None,
+            }));
+        }
+        app.push_entry(EntryKind::Tool(ToolEntry {
+            id: "run".into(),
+            name: "Bash".into(),
+            command: "sleep 1".into(),
+            output: String::new(),
+            status: ToolStatus::Running,
+            duration: None,
+            started: Some(Instant::now()),
+            expanded: None,
+        }));
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 12))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let running_max_scroll = app.max_scroll;
+        let running_scroll = app.scroll;
+        assert!(running_max_scroll > 0);
+
+        for entry in &mut app.entries {
+            if let EntryKind::Tool(tool) = &mut entry.kind
+                && tool.id == "run"
+            {
+                tool.status = ToolStatus::Completed;
+                tool.duration = Some(Duration::from_millis(500));
+                tool.started = None;
+                tool.output = "done".into();
+            }
+        }
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        assert_eq!(app.max_scroll, running_max_scroll);
+        assert_eq!(app.scroll, running_scroll);
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(rendered.contains("$ sleep 1"));
         Ok(())
     }
 
