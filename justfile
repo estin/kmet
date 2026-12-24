@@ -66,7 +66,10 @@ release VERSION="":
     #!/usr/bin/env bash
     set -euo pipefail
     test -z "$(git status --porcelain)" || { echo "dirty tree: commit or stash first" >&2; exit 1; }
-    if git remote get-url origin >/dev/null 2>&1; then git fetch --tags --quiet origin; fi
+    if git remote get-url origin >/dev/null 2>&1; then
+        git pull --rebase --quiet
+        git fetch --tags --quiet origin
+    fi
     VER="{{VERSION}}"
     [[ -n "$VER" ]] || VER="$(git cliff --bumped-version 2>/dev/null)"
     VER="${VER#v}"
@@ -96,8 +99,19 @@ publish:
     set -euo pipefail
     test -z "$(git status --porcelain)" || { echo "dirty tree: commit or stash first" >&2; exit 1; }
     VER="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "kmet") | .version')"
-    [[ "$(git rev-parse HEAD)" == "$(git rev-parse -q --verify "v$VER^{commit}" || true)" ]] \
-        || { echo "HEAD is not tagged v$VER: run 'just release' first" >&2; exit 1; }
+    TAG_COMMIT="$(git rev-parse -q --verify "v$VER^{commit}" || true)"
+    if [[ "$(git rev-parse HEAD)" != "$TAG_COMMIT" ]]; then
+        if [[ "$(git log -1 --format=%s HEAD)" == "chore(release): v$VER" ]]; then
+            git tag -f "v$VER" HEAD
+        elif [[ -n "$TAG_COMMIT" ]] \
+            && git merge-base --is-ancestor "$TAG_COMMIT" HEAD \
+            && [[ "$(git log -1 --format=%s "$TAG_COMMIT")" == "chore(release): v$VER" ]]; then
+            :
+        else
+            echo "HEAD is not tagged v$VER: run 'just release' first" >&2
+            exit 1
+        fi
+    fi
     if git remote get-url origin >/dev/null 2>&1; then
         git push origin HEAD "v$VER"
     else
