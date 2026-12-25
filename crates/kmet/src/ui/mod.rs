@@ -14,7 +14,7 @@ use crate::widget::{InteractiveWidget, WidgetPlacement};
 use crate::{App, CellPos, Entry, EntryKind, OutputMode, ToolStatus};
 
 pub(crate) mod components;
-mod layout;
+pub(crate) mod layout;
 pub(crate) mod styles;
 pub(crate) mod symbols;
 pub(crate) mod theme;

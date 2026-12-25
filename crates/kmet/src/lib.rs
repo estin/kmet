@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
@@ -29,6 +29,7 @@ use crossterm::{
     terminal::{Clear as TerminalClear, ClearType},
 };
 use ratatui::{DefaultTerminal, layout::Rect};
+use unicode_width::UnicodeWidthStr;
 
 mod client;
 mod clipboard;
@@ -1355,6 +1356,10 @@ impl App {
         if had_pending && let Some(action) = self.handle_suggest_key(key) {
             return action;
         }
+        if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+            self.open_prompt_completion();
+            return Action::None;
+        }
         if !key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
             && let KeyCode::Char(ch) = key.code
@@ -1914,6 +1919,65 @@ impl App {
         }))
     }
 
+    fn open_prompt_completion(&mut self) {
+        if self.input.starts_with('/') {
+            return;
+        }
+        let Some(token) = prompt_completion_token(&self.input, self.cursor) else {
+            return;
+        };
+        let prefix = &self.input[token.start..self.cursor];
+        let current = &self.input[token.start..token.end];
+        let line_start = self.input[..token.start]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let prompt_width = self.symbols.prompt.width() + 1;
+        let prompt_indent = crate::ui::layout::HORIZONTAL_INSET
+            .saturating_add(u16::try_from(prompt_width).unwrap_or(u16::MAX))
+            .saturating_add(
+                u16::try_from(self.input[line_start..token.start].width()).unwrap_or(u16::MAX),
+            );
+        let mut seen = HashSet::new();
+        let items: Vec<_> = self
+            .entries
+            .iter()
+            .rev()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::User(text) | EntryKind::Assistant(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .flat_map(|text| text.split(|ch| !is_prompt_completion_char(ch)))
+            .map(|word| word.trim_end_matches('.'))
+            .filter(|word| {
+                word.len() <= 256
+                    && word.len() > prefix.len()
+                    && word.starts_with(prefix)
+                    && *word != current
+                    && seen.insert(*word)
+            })
+            .take(64)
+            .map(|word| PickerItem {
+                value: word.to_string(),
+                label: word.to_string(),
+                detail: None,
+                active: false,
+                supported_efforts: None,
+                effort: None,
+            })
+            .collect();
+        if !items.is_empty() {
+            self.widget = Some(InteractiveWidget::Picker(
+                Picker::ready(
+                    WidgetTarget::PromptCompletion,
+                    "Complete prompt",
+                    "No matches",
+                    items,
+                )
+                .with_prompt_indent(prompt_indent),
+            ));
+        }
+    }
+
     fn apply_widget_selection(
         &mut self,
         target: WidgetTarget,
@@ -1921,6 +1985,13 @@ impl App {
         effort: Option<Effort>,
     ) -> Action {
         match target {
+            WidgetTarget::PromptCompletion => {
+                if let Some(token) = prompt_completion_token(&self.input, self.cursor) {
+                    self.cursor = token.start + value.len();
+                    self.input.replace_range(token, value);
+                }
+                Action::None
+            }
             WidgetTarget::Model => {
                 let context_limit = self
                     .available_models
@@ -2059,7 +2130,7 @@ impl App {
 
     fn start_widget_search(&mut self, target: WidgetTarget, query: &str) -> Action {
         match target {
-            WidgetTarget::Model => Action::None,
+            WidgetTarget::Model | WidgetTarget::PromptCompletion => Action::None,
             WidgetTarget::Session => {
                 if self.store.is_none() {
                     if let Some(InteractiveWidget::Browser(browser)) = self.widget.as_mut() {
@@ -3651,6 +3722,27 @@ fn parse_export_args(rest: &str) -> std::result::Result<ExportArgs, String> {
         }
     }
     Ok(ExportArgs { id, format, path })
+}
+
+fn is_prompt_completion_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~')
+}
+
+fn prompt_completion_token(input: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
+    let before = input.get(..cursor)?;
+    let start = before
+        .char_indices()
+        .rfind(|&(_, ch)| !is_prompt_completion_char(ch))
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
+    if start == cursor {
+        return None;
+    }
+    let after = &input[cursor..];
+    let end = cursor
+        + after
+            .find(|ch| !is_prompt_completion_char(ch))
+            .unwrap_or(after.len());
+    Some(start..end)
 }
 
 fn exact_markdown_selection<'a>(
@@ -7535,6 +7627,66 @@ mod tests {
         assert!(matches!(action, Action::CopySelection(text) if text == "ol"));
         assert_eq!(app.entries.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn prompt_completion_offers_session_paths_and_replaces_only_the_token() -> Result<()> {
+        let mut app = test_app();
+        app.push_entry(EntryKind::Assistant(
+            "See `src/main.rs` and `src/other.rs`.".into(),
+        ));
+        app.set_input("open src/old then review".into());
+        app.cursor = "open src/".len();
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        let mut terminal = Terminal::new(TestBackend::new(80, 20))?;
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(!rendered.contains("Complete prompt"));
+        assert!(!rendered.contains("Filter:"));
+        assert!(rendered.contains("src/main.rs"));
+        assert!(rendered.contains("src/other.rs"));
+        let completion_lines: Vec<_> = rendered
+            .lines()
+            .filter(|line| {
+                (line.contains("src/main.rs") || line.contains("src/other.rs"))
+                    && !line.contains("See")
+            })
+            .collect();
+        assert_eq!(completion_lines.len(), 2);
+        let text_col = completion_lines[0]
+            .find("src/")
+            .map(|byte| completion_lines[0][..byte].chars().count())
+            .context("first completion column")?;
+        let second_col = completion_lines[1]
+            .find("src/")
+            .map(|byte| completion_lines[1][..byte].chars().count());
+        assert_eq!(second_col, Some(text_col));
+        let marker_col = completion_lines[0]
+            .find('❯')
+            .map(|byte| completion_lines[0][..byte].chars().count());
+        assert_eq!(marker_col, Some(text_col - 2));
+
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(app.widget.is_none());
+        assert_eq!(app.input, "open src/other.rs then review");
+        assert_eq!(app.cursor, "open src/other.rs".len());
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_completion_cancel_keeps_the_draft() {
+        let mut app = test_app();
+        app.push_entry(EntryKind::User("Try résumé.".into()));
+        app.set_input("ré".into());
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(app.widget, Some(InteractiveWidget::Picker(_))));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input, "ré");
+        assert!(app.widget.is_none());
     }
 
     #[test]
