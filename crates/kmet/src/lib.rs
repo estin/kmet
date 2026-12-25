@@ -1186,100 +1186,93 @@ impl App {
         let area = self.conversation_area;
         let start = selection.anchor.min(selection.focus);
         let end = selection.anchor.max(selection.focus);
-        let styles = crate::ui::styles::Styles::new(self.theme().palette);
+        let mut rows = (start.row..=end.row).peekable();
         let mut segments = Vec::new();
-        let mut active_assistant: Option<(usize, usize, usize)> = None;
-        let mut assistant_map: Option<(
-            usize,
-            Vec<Vec<Option<crate::ui::components::markdown::SourceRange>>>,
-        )> = None;
 
-        for row in start.row..=end.row {
+        while let Some(row) = rows.next() {
             let rel_row = usize::from(row.saturating_sub(area.y));
-            let row_entry = self.conversation_rows.get(rel_row).copied().flatten();
-            let start_col = if row == start.row {
-                start.col.saturating_sub(area.x)
-            } else {
-                0
-            };
-            let end_col = if row == end.row {
-                end.col.saturating_sub(area.x)
-            } else {
-                area.width.saturating_sub(1)
-            };
-
-            let Some((entry_index, local_line)) = row_entry else {
-                flush_assistant_range(&self.entries, &mut active_assistant, &mut segments);
+            let Some((index, local_line)) = self.conversation_rows.get(rel_row).copied().flatten()
+            else {
                 segments.push(String::new());
                 continue;
             };
-
-            let is_assistant = matches!(
-                self.entries.get(entry_index).map(|entry| &entry.kind),
-                Some(EntryKind::Assistant(_))
-            );
-            if is_assistant {
-                if active_assistant
-                    .as_ref()
-                    .is_none_or(|(index, _, _)| *index != entry_index)
-                {
-                    flush_assistant_range(&self.entries, &mut active_assistant, &mut segments);
-                    assistant_map =
-                        self.entries
-                            .get(entry_index)
-                            .and_then(|entry| match &entry.kind {
-                                EntryKind::Assistant(text) => Some((
-                                    entry_index,
-                                    crate::ui::components::markdown::source_columns(
-                                        text,
-                                        area.width,
-                                        &self.symbols,
-                                        styles,
-                                    ),
-                                )),
-                                _ => None,
-                            });
-                }
-                if let Some((index, map)) = assistant_map.as_ref()
-                    && *index == entry_index
-                    && end_col >= 2
-                {
-                    let content_start = usize::from(start_col).saturating_sub(2);
-                    let content_end = usize::from(end_col).saturating_sub(2);
-                    if let Some(columns) = map.get(local_line) {
-                        for col in content_start..=content_end {
-                            if let Some(Some(range)) = columns.get(col) {
-                                match &mut active_assistant {
-                                    Some((_, source_start, source_end)) => {
-                                        *source_start = (*source_start).min(range.start);
-                                        *source_end = (*source_end).max(range.end);
-                                    }
-                                    None => {
-                                        active_assistant =
-                                            Some((entry_index, range.start, range.end));
-                                    }
-                                }
-                            }
+            if let Some(Entry {
+                kind: EntryKind::Assistant(text),
+            }) = self.entries.get(index)
+            {
+                let mut last_row = row;
+                let mut last_line = local_line;
+                while let Some(&next) = rows.peek() {
+                    let next_rel = usize::from(next.saturating_sub(area.y));
+                    match self.conversation_rows.get(next_rel).copied().flatten() {
+                        Some((next_index, line)) if next_index == index => {
+                            rows.next();
+                            last_row = next;
+                            last_line = line;
                         }
+                        _ => break,
                     }
                 }
-                continue;
-            }
-
-            flush_assistant_range(&self.entries, &mut active_assistant, &mut segments);
-            let Some(cells) = self.conversation_cells.get(rel_row) else {
-                continue;
-            };
-            let mut line = String::new();
-            for col in start_col..=end_col {
-                if let Some(cell) = cells.get(usize::from(col)) {
-                    line.push_str(cell);
+                let columns = ui::components::markdown::source_columns(
+                    text,
+                    area.width,
+                    &self.symbols,
+                    ui::styles::Styles::new(self.theme().palette),
+                );
+                let first_col = if row == start.row {
+                    start.col.saturating_sub(area.x)
+                } else {
+                    0
+                };
+                let last_col = if last_row == end.row {
+                    end.col.saturating_sub(area.x)
+                } else {
+                    area.width.saturating_sub(1)
+                };
+                if let Some(source) = exact_markdown_selection(
+                    text,
+                    &columns,
+                    (local_line, first_col),
+                    (last_line, last_col),
+                ) {
+                    segments.push(source.to_string());
+                } else {
+                    segments.extend(
+                        (row..=last_row).map(|row| self.selected_rendered_row(row, start, end, 2)),
+                    );
                 }
+            } else {
+                segments.push(self.selected_rendered_row(row, start, end, 0));
             }
-            segments.push(line.trim_end().to_string());
         }
-        flush_assistant_range(&self.entries, &mut active_assistant, &mut segments);
         segments.join("\n").trim_end().to_string()
+    }
+
+    fn selected_rendered_row(&self, row: u16, start: CellPos, end: CellPos, gutter: u16) -> String {
+        let area = self.conversation_area;
+        let first = if row == start.row {
+            start.col.saturating_sub(area.x)
+        } else {
+            0
+        };
+        let last = if row == end.row {
+            end.col.saturating_sub(area.x)
+        } else {
+            area.width.saturating_sub(1)
+        };
+        self.conversation_cells
+            .get(usize::from(row.saturating_sub(area.y)))
+            .into_iter()
+            .flat_map(|cells| {
+                cells
+                    .iter()
+                    .take(usize::from(last) + 1)
+                    .skip(usize::from(first.max(gutter)))
+            })
+            .map(String::as_str)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
     }
 
     fn scroll_up(&mut self, lines: usize) {
@@ -3660,21 +3653,37 @@ fn parse_export_args(rest: &str) -> std::result::Result<ExportArgs, String> {
     Ok(ExportArgs { id, format, path })
 }
 
-fn flush_assistant_range(
-    entries: &[Entry],
-    active: &mut Option<(usize, usize, usize)>,
-    segments: &mut Vec<String>,
-) {
-    let Some((entry_index, source_start, source_end)) = active.take() else {
-        return;
+fn exact_markdown_selection<'a>(
+    text: &'a str,
+    columns: &[Vec<Option<ui::components::markdown::SourceRange>>],
+    start: (usize, u16),
+    end: (usize, u16),
+) -> Option<&'a str> {
+    let cells = || {
+        columns.iter().enumerate().flat_map(|(row, columns)| {
+            columns
+                .iter()
+                .enumerate()
+                .filter_map(move |(col, range)| range.as_ref().map(|range| ((row, col + 2), range)))
+        })
     };
-    if let Some(Entry {
-        kind: EntryKind::Assistant(text),
-    }) = entries.get(entry_index)
-        && let Some(slice) = text.get(source_start..source_end)
+    let selected = |(row, col)| {
+        (start.0, usize::from(start.1)) <= (row, col) && (row, col) <= (end.0, usize::from(end.1))
+    };
+    let mut ranges = cells()
+        .filter(|(cell, _)| selected(*cell))
+        .map(|(_, range)| range);
+    let slice = ranges.next()?.clone();
+    let slice = ranges.fold(slice, |slice, range| {
+        slice.start.min(range.start)..slice.end.max(range.end)
+    });
+    // Some rendered cells share a source range, such as lines in a fenced code block.
+    if cells()
+        .any(|(cell, range)| !selected(cell) && range.start < slice.end && slice.start < range.end)
     {
-        segments.push(slice.to_string());
+        return None;
     }
+    text.get(slice)
 }
 
 fn entries_from_messages(messages: &[Message]) -> Vec<Entry> {
@@ -7522,7 +7531,39 @@ mod tests {
         let code = pick("code")?;
         let action = select(&mut app, code, code + 3);
         assert!(matches!(action, Action::CopySelection(text) if text == "`code`"));
+        let action = select(&mut app, bold + 2, bold + 1);
+        assert!(matches!(action, Action::CopySelection(text) if text == "ol"));
         assert_eq!(app.entries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_inside_a_code_block_copies_only_the_selected_line() -> Result<()> {
+        let mut terminal = Terminal::new(TestBackend::new(80, 20))?;
+        let mut app = test_app();
+        app.push_entry(EntryKind::Assistant(
+            "```sh\necho first\necho second\n```".into(),
+        ));
+        terminal.draw(|frame| ui::draw(frame, &mut app))?;
+        let (row, col) = app
+            .conversation_cells
+            .iter()
+            .enumerate()
+            .find_map(|(row, cells)| {
+                cells
+                    .windows(5)
+                    .position(|cells| cells.concat() == "first")
+                    .map(|col| (row, col))
+            })
+            .context("first line missing")?;
+        let row = app.conversation_area.y + u16::try_from(row)?;
+        let col = app.conversation_area.x + u16::try_from(col)?;
+        let selection = TextSelection {
+            anchor: CellPos { row, col },
+            focus: CellPos { row, col: col + 4 },
+            dragging: false,
+        };
+        assert_eq!(app.selected_conversation_text(&selection), "first");
         Ok(())
     }
 
