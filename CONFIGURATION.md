@@ -482,7 +482,7 @@ exits non-zero.
 - `y` in a read-only popup: copy its content to the clipboard
 - `Alt+.` / `Alt+,`: increase or decrease model reasoning effort
 - `PgUp` / `PgDn`: scroll the conversation
-- `Drag in the conversation`: select text with the mouse and copy its Markdown source on release
+- `Drag in the conversation`: select text with the mouse and copy the selected text on release. Copies Markdown source when it matches the selection
 - `/editor`: edit the draft prompt
 - `/copy`: copy the last model output to the clipboard
 - `/clear`: start a fresh conversation
