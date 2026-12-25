@@ -12,6 +12,7 @@ use crate::session_store::{SearchHit, SearchQuery, SessionSummary};
 /// Identifies which command owns an interactive widget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WidgetTarget {
+    PromptCompletion,
     Model,
     Session,
 }
@@ -853,6 +854,8 @@ pub(crate) struct Picker {
     pub(crate) effort_slider_enabled: bool,
     pub(crate) effort_preferred: Option<Effort>,
     pub(crate) effort: Option<EffortSlider>,
+    /// Horizontal column where prompt completion text should start.
+    pub(crate) prompt_indent: u16,
     search_cache: Vec<SearchFields>,
 }
 
@@ -892,8 +895,14 @@ impl Picker {
             effort_slider_enabled: false,
             effort_preferred: None,
             effort: None,
+            prompt_indent: 0,
             search_cache: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_prompt_indent(mut self, indent: u16) -> Self {
+        self.prompt_indent = indent;
+        self
     }
 
     pub(crate) fn with_effort_slider(mut self, current: Option<Effort>) -> Self {
@@ -903,7 +912,6 @@ impl Picker {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn ready(
         target: WidgetTarget,
         title: impl Into<String>,
@@ -946,13 +954,23 @@ impl Picker {
     }
 
     pub(crate) fn desired_height(&self, max_height: u16) -> u16 {
-        let rows = match &self.state {
-            PickerState::Loading(_) | PickerState::Error(_) => 3,
-            PickerState::Ready => {
-                // Top border + header + filter line + list rows (at least 1 for empty message).
-                let list_rows = self.filtered.len().clamp(1, Self::MAX_VISIBLE_ROWS);
-                let slider = usize::from(self.effort.is_some());
-                u16::try_from(list_rows + 3 + slider).unwrap_or(u16::MAX)
+        let rows = if self.target == WidgetTarget::PromptCompletion {
+            match &self.state {
+                PickerState::Loading(_) | PickerState::Error(_) => 1,
+                PickerState::Ready => {
+                    u16::try_from(self.filtered.len().clamp(1, Self::MAX_VISIBLE_ROWS))
+                        .unwrap_or(u16::MAX)
+                }
+            }
+        } else {
+            match &self.state {
+                PickerState::Loading(_) | PickerState::Error(_) => 3,
+                PickerState::Ready => {
+                    // Top border + header + filter line + list rows (at least 1 for empty message).
+                    let list_rows = self.filtered.len().clamp(1, Self::MAX_VISIBLE_ROWS);
+                    let slider = usize::from(self.effort.is_some());
+                    u16::try_from(list_rows + 3 + slider).unwrap_or(u16::MAX)
+                }
             }
         };
         rows.min(max_height)

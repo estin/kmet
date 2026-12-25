@@ -483,6 +483,7 @@ exits non-zero.
 - `Alt+.` / `Alt+,`: increase or decrease model reasoning effort
 - `PgUp` / `PgDn`: scroll the conversation
 - `Drag in the conversation`: select text with the mouse and copy the selected text on release. Copies Markdown source when it matches the selection
+- `Tab`: suggest words and paths from the current conversation. Use Up or Down to choose, Enter to insert, or Esc to close
 - `/editor`: edit the draft prompt
 - `/copy`: copy the last model output to the clipboard
 - `/clear`: start a fresh conversation
