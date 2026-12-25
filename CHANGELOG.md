@@ -2,20 +2,21 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.8.3 (2026-12-25)
+
+### Maintenance
+
+- **nix:** Pin kmet v0.8.2 release
+
 ## v0.8.2 (2026-12-24)
-
-### Bug Fixes
-
-- Pull before release and recover stale publish tags
-- Repair stale release tag after rebase
-- Force-fetch tags during release
-
-## v0.8.1 (2026-12-24)
 
 ### Bug Fixes
 
 - **kmet:** Keep focus mode layout stable during tool calls
 - **kmet:** Keep focus total timer stable while tool runs
+- Pull before release and recover stale publish tags
+- Repair stale release tag after rebase
+- Force-fetch tags during release
 
 ### Maintenance
 
