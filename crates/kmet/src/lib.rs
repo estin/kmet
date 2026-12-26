@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fs,
     io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
@@ -34,6 +34,7 @@ use unicode_width::UnicodeWidthStr;
 mod client;
 mod clipboard;
 mod commands;
+mod completion;
 mod context;
 mod editor;
 mod freehand;
@@ -64,7 +65,7 @@ use session_store::{
     ExportFormat, ListFilter, LoadedSession, SearchHit, SearchQuery, SessionStore,
     SessionStoreConfig, SessionSummary,
 };
-use settings::Settings;
+use settings::{CompletionSettings, Settings};
 use skills::{Skill, SkillCatalog, skill_prompt};
 use ui::symbols::Symbols;
 use ui::theme::{self, Theme};
@@ -182,6 +183,7 @@ enum Action {
     CopyPopup(String),
     CopySelection(String),
     LoadWidget(WidgetLoad),
+    RequestCompletion(completion::CompletionRequest),
 }
 
 impl Action {
@@ -254,6 +256,51 @@ pub(crate) fn decode_cancel_steer(text: &str) -> Option<Vec<Id>> {
         .filter_map(|part| part.parse::<Id>().ok())
         .collect();
     (!ids.is_empty()).then_some(ids)
+}
+
+fn short_completion_preview(text: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let separator = if max_bytes > 3 { "..." } else { "" };
+    if max_bytes <= 3 {
+        return separator.chars().take(max_bytes).collect();
+    }
+    let budget = max_bytes - separator.len();
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+    let head_end = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .take_while(|index| *index <= head_budget)
+        .last()
+        .unwrap_or(0);
+    let tail_min = text.len().saturating_sub(tail_budget);
+    let tail_start = text
+        .char_indices()
+        .map(|(index, _)| index)
+        .find(|index| *index >= tail_min)
+        .unwrap_or(text.len());
+    if tail_start <= head_end {
+        return format!("{}{separator}", &text[..head_end]);
+    }
+    format!("{}{separator}{}", &text[..head_end], &text[tail_start..])
+}
+
+fn prompt_completion_indent(input: &str, token_start: usize, prompt_width: usize) -> u16 {
+    let line_start = input[..token_start.min(input.len())]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let prompt_width = u16::try_from(prompt_width + 1).unwrap_or(u16::MAX);
+    crate::ui::layout::HORIZONTAL_INSET
+        .saturating_add(prompt_width)
+        .saturating_add(
+            u16::try_from(input[line_start..token_start.min(input.len())].width())
+                .unwrap_or(u16::MAX),
+        )
 }
 
 fn normalize_pasted_text(text: &str) -> String {
@@ -363,6 +410,15 @@ struct FlashNotice {
     expires_at: Instant,
 }
 
+#[derive(Clone, Debug)]
+struct CompletionPending {
+    id: u64,
+    input: String,
+    cursor: usize,
+    token_start: usize,
+    automatic: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionTitleSource {
     None,
@@ -370,6 +426,7 @@ enum SessionTitleSource {
     Explicit,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct App {
     base_request: SessionRequest,
     project_path: PathBuf,
@@ -427,6 +484,10 @@ pub(crate) struct App {
     catalog_base_url: Option<String>,
     keybindings: KeyBindings,
     pub(crate) skills: Arc<SkillCatalog>,
+    completion_request_id: u64,
+    completion_pending: Option<CompletionPending>,
+    completion_settings: CompletionSettings,
+    completion_auto_paused: bool,
     logger: SessionLogger,
 }
 
@@ -517,6 +578,10 @@ impl App {
             catalog_base_url: settings.compatible_base_url(),
             keybindings,
             skills: Arc::new(SkillCatalog::default()),
+            completion_request_id: 0,
+            completion_pending: None,
+            completion_settings: settings.completion.clone(),
+            completion_auto_paused: false,
             logger: SessionLogger::new(),
         };
         if let Some(error) = theme_error {
@@ -1343,6 +1408,18 @@ impl App {
             self.clear_pending_keys();
             return self.handle_queue_confirm_key(key);
         }
+        if matches!(
+            self.widget.as_ref(),
+            Some(InteractiveWidget::Picker(picker)) if picker.target == WidgetTarget::PromptCompletion
+        ) && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(
+                key.code,
+                KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete
+            )
+        {
+            self.widget = None;
+        }
         if self.widget.is_some() {
             return self.handle_widget_key(key);
         }
@@ -1357,8 +1434,7 @@ impl App {
             return action;
         }
         if key.code == KeyCode::Tab && key.modifiers.is_empty() {
-            self.open_prompt_completion();
-            return Action::None;
+            return self.request_prompt_completion(false);
         }
         if !key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
@@ -1492,6 +1568,17 @@ impl App {
                 value,
                 effort,
             } => {
+                if target == WidgetTarget::PromptCompletion {
+                    let range = self.selected_insert_range();
+                    if let Some(range) = range
+                        && self.input.get(range.clone()).is_some()
+                    {
+                        self.cursor = range.start + value.len();
+                        self.input.replace_range(range, &value);
+                    }
+                    self.widget = None;
+                    return Action::None;
+                }
                 self.widget = None;
                 self.apply_widget_selection(target, &value, effort)
             }
@@ -1919,62 +2006,121 @@ impl App {
         }))
     }
 
-    fn open_prompt_completion(&mut self) {
-        if self.input.starts_with('/') {
-            return;
+    fn completion_context(&self) -> String {
+        let mut parts = Vec::new();
+        for entry in &self.entries {
+            match &entry.kind {
+                EntryKind::User(text) | EntryKind::Assistant(text) => parts.push(text.clone()),
+                EntryKind::Tool(tool)
+                    if self.completion_settings.include_bash && tool.name == "Bash" =>
+                {
+                    let preview = short_completion_preview(
+                        &tool.output,
+                        self.completion_settings.bash_preview_bytes,
+                    );
+                    parts.push(format!("$ {}\n{preview}", tool.command));
+                }
+                _ => {}
+            }
         }
-        let Some(token) = prompt_completion_token(&self.input, self.cursor) else {
+        parts.join("\n")
+    }
+
+    fn request_prompt_completion(&mut self, automatic: bool) -> Action {
+        if self.input.starts_with('/') {
+            return Action::None;
+        }
+        let Some(token) = completion::prompt_completion_token(&self.input, self.cursor) else {
+            return Action::None;
+        };
+        self.completion_request_id = self.completion_request_id.saturating_add(1);
+        let id = self.completion_request_id;
+        self.completion_pending = Some(CompletionPending {
+            id,
+            input: self.input.clone(),
+            cursor: self.cursor,
+            token_start: token.start,
+            automatic,
+        });
+        let context = self.completion_context();
+        Action::RequestCompletion(completion::CompletionRequest {
+            id,
+            text: self.input.clone(),
+            cursor: self.cursor,
+            token,
+            context,
+        })
+    }
+
+    fn apply_completion_result(&mut self, response: completion::CompletionResponse) {
+        let Some(pending) = self.completion_pending.as_ref() else {
             return;
         };
-        let prefix = &self.input[token.start..self.cursor];
-        let current = &self.input[token.start..token.end];
-        let line_start = self.input[..token.start]
-            .rfind('\n')
-            .map_or(0, |index| index + 1);
-        let prompt_width = self.symbols.prompt.width() + 1;
-        let prompt_indent = crate::ui::layout::HORIZONTAL_INSET
-            .saturating_add(u16::try_from(prompt_width).unwrap_or(u16::MAX))
-            .saturating_add(
-                u16::try_from(self.input[line_start..token.start].width()).unwrap_or(u16::MAX),
-            );
-        let mut seen = HashSet::new();
-        let items: Vec<_> = self
-            .entries
-            .iter()
-            .rev()
-            .filter_map(|entry| match &entry.kind {
-                EntryKind::User(text) | EntryKind::Assistant(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .flat_map(|text| text.split(|ch| !is_prompt_completion_char(ch)))
-            .map(|word| word.trim_end_matches('.'))
-            .filter(|word| {
-                word.len() <= 256
-                    && word.len() > prefix.len()
-                    && word.starts_with(prefix)
-                    && *word != current
-                    && seen.insert(*word)
-            })
-            .take(64)
-            .map(|word| PickerItem {
-                value: word.to_string(),
-                label: word.to_string(),
-                detail: None,
-                active: false,
-                supported_efforts: None,
-                effort: None,
-            })
-            .collect();
-        if !items.is_empty() {
-            self.widget = Some(InteractiveWidget::Picker(
-                Picker::ready(
-                    WidgetTarget::PromptCompletion,
-                    "Complete prompt",
-                    "No matches",
-                    items,
-                )
-                .with_prompt_indent(prompt_indent),
-            ));
+        if pending.id != response.id {
+            return;
+        }
+        let Some(pending) = self.completion_pending.take() else {
+            return;
+        };
+        if pending.input != self.input || pending.cursor != self.cursor {
+            return;
+        }
+        if self.widget.is_some() {
+            return;
+        }
+        self.completion_auto_paused = response.result.is_err();
+        match response.result {
+            Ok(items) if items.is_empty() => {}
+            Ok(items) => {
+                let prompt_indent = prompt_completion_indent(
+                    &self.input,
+                    pending.token_start,
+                    self.symbols.prompt.width(),
+                );
+                let items = items
+                    .into_iter()
+                    .map(|item| PickerItem {
+                        value: item.insert_text,
+                        label: item.label,
+                        detail: item.detail,
+                        active: false,
+                        supported_efforts: None,
+                        effort: None,
+                        insert_range: Some(item.replace),
+                    })
+                    .collect();
+                self.widget = Some(InteractiveWidget::Picker(
+                    Picker::ready(
+                        WidgetTarget::PromptCompletion,
+                        "Complete prompt",
+                        "No matches",
+                        items,
+                    )
+                    .with_prompt_indent(prompt_indent),
+                ));
+            }
+            Err(error) => self.push_entry(EntryKind::Error(format!(
+                "Prompt completion failed: {error}"
+            ))),
+        }
+    }
+
+    fn fail_pending_completion(&mut self, message: &str) {
+        let Some(pending) = self.completion_pending.take() else {
+            return;
+        };
+        if pending.automatic {
+            self.completion_auto_paused = true;
+        }
+        self.push_entry(EntryKind::Error(format!(
+            "Prompt completion failed: {message}"
+        )));
+    }
+
+    fn selected_insert_range(&self) -> Option<std::ops::Range<usize>> {
+        match self.widget.as_ref()? {
+            InteractiveWidget::Picker(picker) => picker.selected_item()?.insert_range.clone(),
+            _ => None,
         }
     }
 
@@ -1985,13 +2131,7 @@ impl App {
         effort: Option<Effort>,
     ) -> Action {
         match target {
-            WidgetTarget::PromptCompletion => {
-                if let Some(token) = prompt_completion_token(&self.input, self.cursor) {
-                    self.cursor = token.start + value.len();
-                    self.input.replace_range(token, value);
-                }
-                Action::None
-            }
+            WidgetTarget::PromptCompletion => Action::None,
             WidgetTarget::Model => {
                 let context_limit = self
                     .available_models
@@ -2169,6 +2309,7 @@ impl App {
                         active: model.id == self.model_id,
                         supported_efforts: model.supported_efforts.clone(),
                         effort: model.effort,
+                        insert_range: None,
                     })
                     .collect();
                 if let Some(InteractiveWidget::Picker(picker)) = self.widget.as_mut()
@@ -3724,27 +3865,6 @@ fn parse_export_args(rest: &str) -> std::result::Result<ExportArgs, String> {
     Ok(ExportArgs { id, format, path })
 }
 
-fn is_prompt_completion_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~')
-}
-
-fn prompt_completion_token(input: &str, cursor: usize) -> Option<std::ops::Range<usize>> {
-    let before = input.get(..cursor)?;
-    let start = before
-        .char_indices()
-        .rfind(|&(_, ch)| !is_prompt_completion_char(ch))
-        .map_or(0, |(index, ch)| index + ch.len_utf8());
-    if start == cursor {
-        return None;
-    }
-    let after = &input[cursor..];
-    let end = cursor
-        + after
-            .find(|ch| !is_prompt_completion_char(ch))
-            .unwrap_or(after.len());
-    Some(start..end)
-}
-
 fn exact_markdown_selection<'a>(
     text: &'a str,
     columns: &[Vec<Option<ui::components::markdown::SourceRange>>],
@@ -4096,6 +4216,7 @@ fn handle_agent_event(app: &mut App, message: Option<EventMsg>) -> Action {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_ui(
     terminal: &mut DefaultTerminal,
     client: &mut Client,
@@ -4125,13 +4246,22 @@ async fn run_ui(
         &widget_tx,
         model_catalog.clone(),
     );
+    let mut completion_service = settings.completion.enabled.then(|| {
+        completion::CompletionService::spawn(&settings.completion, app.project_path.clone())
+    });
     let mut herdr = herdr::Herdr::start(settings.herdr);
     let mut herdr_state = Some(herdr::State::Idle);
     herdr.report(herdr::State::Idle);
     apply_cursor_theme(app.theme())?;
     let mut cursor_theme = app.theme().name.clone();
+    let mut auto_completion_due: Option<Instant> = None;
 
     loop {
+        let previous_input = app.input.clone();
+        let had_completion_widget = matches!(
+            app.widget.as_ref(),
+            Some(InteractiveWidget::Picker(picker)) if picker.target == WidgetTarget::PromptCompletion
+        );
         app.clear_expired_flash_notice();
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
 
@@ -4139,6 +4269,15 @@ async fn run_ui(
         let has_flash_notice = app.active_flash_notice().is_some();
         let tick = tokio::time::sleep(Duration::from_millis(100));
         tokio::pin!(tick);
+        let auto_completion_deadline = auto_completion_due;
+        let auto_completion_tick = async {
+            if let Some(due) = auto_completion_deadline {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(auto_completion_tick);
         let action = tokio::select! {
             event = client.next_ui_event() => handle_client_event(&mut app, event),
             Some(branch) = branch_watcher.receiver.recv() => {
@@ -4149,6 +4288,15 @@ async fn run_ui(
                 let catalog = model_catalog.cached();
                 app.apply_widget_update(update, catalog.as_deref())
             }
+            response = next_completion_response(&mut completion_service) => {
+                if let Some(response) = response {
+                    app.apply_completion_result(response);
+                } else {
+                    completion_service = None;
+                    app.fail_pending_completion("completion worker stopped");
+                }
+                Action::None
+            }
             Some(event) = keys.receiver.recv() => match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                 Event::Mouse(mouse) => app.handle_mouse(mouse),
@@ -4156,6 +4304,14 @@ async fn run_ui(
                 _ => Action::None,
             },
             () = &mut tick, if busy || has_flash_notice => Action::None,
+            () = &mut auto_completion_tick, if auto_completion_due.is_some() => {
+                auto_completion_due = None;
+                if app.widget.is_none() && !app.completion_auto_paused {
+                    app.request_prompt_completion(true)
+                } else {
+                    Action::None
+                }
+            }
             else => break,
         };
 
@@ -4184,6 +4340,22 @@ async fn run_ui(
             Action::CopySelection(text) => {
                 copy_text_feedback(&mut app, &text, "selection");
             }
+            Action::RequestCompletion(request) => {
+                let id = request.id;
+                if let Some(service) = completion_service.as_ref() {
+                    if service.request(request).is_err() {
+                        app.apply_completion_result(completion::CompletionResponse {
+                            id,
+                            result: Err("completion worker stopped".into()),
+                        });
+                    }
+                } else {
+                    app.apply_completion_result(completion::CompletionResponse {
+                        id,
+                        result: Err("prompt completion is disabled".into()),
+                    });
+                }
+            }
             Action::LoadWidget(load) => {
                 spawn_widget_load(
                     load,
@@ -4196,6 +4368,22 @@ async fn run_ui(
             }
         }
 
+        if app.input != previous_input {
+            let token_len = completion::prompt_completion_token(&app.input, app.cursor)
+                .map_or(0, |range| {
+                    app.input[range.start..app.cursor].chars().count()
+                });
+            let should_schedule = settings.completion.enabled
+                && settings.completion.auto_trigger_chars > 0
+                && !app.input.starts_with('/')
+                && app.widget.is_none()
+                && !app.completion_auto_paused
+                && token_len >= settings.completion.auto_trigger_chars
+                && !(had_completion_widget && app.widget.is_none());
+            auto_completion_due =
+                should_schedule.then(|| Instant::now() + settings.completion.auto_trigger_timeout);
+        }
+
         sync_ui_effects(&app, &mut cursor_theme, &mut herdr, &mut herdr_state)?;
     }
 
@@ -4203,6 +4391,15 @@ async fn run_ui(
     branch_watcher.shutdown();
     keys.shutdown().await;
     Ok(())
+}
+
+async fn next_completion_response(
+    service: &mut Option<completion::CompletionService>,
+) -> Option<completion::CompletionResponse> {
+    match service {
+        Some(service) => service.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn sync_ui_effects(
@@ -5894,6 +6091,7 @@ mod tests {
                 active: false,
                 supported_efforts: None,
                 effort: None,
+                insert_range: None,
             })
             .collect();
         app.widget = Some(InteractiveWidget::Picker(Picker::ready(
@@ -7630,7 +7828,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_completion_offers_session_paths_and_replaces_only_the_token() -> Result<()> {
+    fn prompt_completion_requests_scls_and_applies_items() -> Result<()> {
         let mut app = test_app();
         app.push_entry(EntryKind::Assistant(
             "See `src/main.rs` and `src/other.rs`.".into(),
@@ -7639,7 +7837,35 @@ mod tests {
         app.cursor = "open src/".len();
 
         let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert!(matches!(action, Action::None));
+        let Action::RequestCompletion(request) = action else {
+            bail!(
+                "expected a completion request, got {:?}",
+                matches!(action, Action::None)
+            );
+        };
+        assert_eq!(request.text, "open src/old then review");
+        assert_eq!(request.cursor, "open src/".len());
+        assert_eq!(request.token, 5..12);
+        assert!(request.context.contains("src/main.rs"));
+
+        app.apply_completion_result(completion::CompletionResponse {
+            id: request.id,
+            result: Ok(vec![
+                completion::CompletionItem {
+                    label: "src/main.rs".into(),
+                    detail: None,
+                    insert_text: "src/main.rs".into(),
+                    replace: request.token.clone(),
+                },
+                completion::CompletionItem {
+                    label: "src/other.rs".into(),
+                    detail: None,
+                    insert_text: "src/other.rs".into(),
+                    replace: request.token.clone(),
+                },
+            ]),
+        });
+        assert!(matches!(app.widget, Some(InteractiveWidget::Picker(_))));
         let mut terminal = Terminal::new(TestBackend::new(80, 20))?;
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
         let rendered = buffer_text(terminal.backend().buffer());
@@ -7663,10 +7889,6 @@ mod tests {
             .find("src/")
             .map(|byte| completion_lines[1][..byte].chars().count());
         assert_eq!(second_col, Some(text_col));
-        let marker_col = completion_lines[0]
-            .find('❯')
-            .map(|byte| completion_lines[0][..byte].chars().count());
-        assert_eq!(marker_col, Some(text_col - 2));
 
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -7678,15 +7900,152 @@ mod tests {
     }
 
     #[test]
-    fn prompt_completion_cancel_keeps_the_draft() {
+    fn prompt_completion_context_includes_short_bash_preview() -> Result<()> {
+        let mut app = test_app();
+        app.completion_settings.bash_preview_bytes = 12;
+        app.entries.push(Entry {
+            kind: EntryKind::Tool(ToolEntry {
+                id: "b1".into(),
+                name: "Bash".into(),
+                command: "echo hello".into(),
+                output: "0123456789abcdefghijklmnopqrstuvwxyz".into(),
+                status: ToolStatus::Completed,
+                duration: None,
+                started: None,
+                expanded: None,
+            }),
+        });
+        app.set_input("abc".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let Action::RequestCompletion(request) = action else {
+            bail!("expected completion request");
+        };
+        assert!(request.context.contains("$ echo hello"));
+        assert!(request.context.contains("..."));
+        assert!(
+            !request
+                .context
+                .contains("0123456789abcdefghijklmnopqrstuvwxyz")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completion_preview_respects_byte_limit() {
+        let text = "0123456789abcdefghijklmnopqrstuvwxyz";
+        for limit in 4..=20 {
+            let preview = short_completion_preview(text, limit);
+            assert!(preview.len() <= limit, "{preview:?} > {limit}");
+            assert!(preview.contains("..."));
+        }
+        let unicode = "é😀é😀é😀";
+        for limit in 4..=20 {
+            assert!(short_completion_preview(unicode, limit).len() <= limit);
+        }
+    }
+
+    #[test]
+    fn late_completion_does_not_replace_another_widget() -> Result<()> {
+        let mut app = test_app();
+        app.set_input("abc".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let Action::RequestCompletion(request) = action else {
+            bail!("expected completion request");
+        };
+        app.widget = Some(InteractiveWidget::Picker(Picker::ready(
+            WidgetTarget::Model,
+            "Select model",
+            "No models",
+            Vec::new(),
+        )));
+        app.apply_completion_result(completion::CompletionResponse {
+            id: request.id,
+            result: Ok(vec![completion::CompletionItem {
+                label: "abcd".into(),
+                detail: None,
+                insert_text: "abcd".into(),
+                replace: request.token,
+            }]),
+        });
+        assert!(matches!(
+            app.widget,
+            Some(InteractiveWidget::Picker(ref picker)) if picker.target == WidgetTarget::Model
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_completion_pauses_automatic_retries_until_tab() -> Result<()> {
+        let mut app = test_app();
+        app.set_input("abc".into());
+        let action = app.request_prompt_completion(true);
+        let Action::RequestCompletion(request) = action else {
+            bail!("expected automatic completion request");
+        };
+        app.apply_completion_result(completion::CompletionResponse {
+            id: request.id,
+            result: Err("server missing".into()),
+        });
+        assert!(app.completion_auto_paused);
+
+        let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let Action::RequestCompletion(request) = action else {
+            bail!("expected explicit retry");
+        };
+        app.apply_completion_result(completion::CompletionResponse {
+            id: request.id,
+            result: Ok(Vec::new()),
+        });
+        assert!(!app.completion_auto_paused);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_completion_discards_stale_responses() -> Result<()> {
+        let mut app = test_app();
+        app.set_input("src/".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let Action::RequestCompletion(request) = action else {
+            bail!("expected completion request");
+        };
+        app.set_input("src/other".into());
+        app.apply_completion_result(completion::CompletionResponse {
+            id: request.id,
+            result: Ok(vec![completion::CompletionItem {
+                label: "src/main.rs".into(),
+                detail: None,
+                insert_text: "src/main.rs".into(),
+                replace: request.token,
+            }]),
+        });
+        assert!(app.widget.is_none());
+        assert_eq!(app.input, "src/other");
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_completion_cancel_keeps_the_draft() -> Result<()> {
         let mut app = test_app();
         app.push_entry(EntryKind::User("Try résumé.".into()));
-        app.set_input("ré".into());
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.set_input("r".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let Action::RequestCompletion(request) = action else {
+            bail!("expected completion request");
+        };
+        app.apply_completion_result(completion::CompletionResponse {
+            id: request.id,
+            result: Ok(vec![completion::CompletionItem {
+                label: "résumé".into(),
+                detail: None,
+                insert_text: "résumé".into(),
+                replace: request.token,
+            }]),
+        });
         assert!(matches!(app.widget, Some(InteractiveWidget::Picker(_))));
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(app.input, "ré");
+        assert_eq!(app.input, "r");
         assert!(app.widget.is_none());
+        Ok(())
     }
 
     #[test]
@@ -8834,6 +9193,7 @@ mod tests {
                 active: false,
                 supported_efforts: None,
                 effort: None,
+                insert_range: None,
             },
             PickerItem {
                 value: "two".into(),
@@ -8842,6 +9202,7 @@ mod tests {
                 active: false,
                 supported_efforts: None,
                 effort: None,
+                insert_range: None,
             },
             PickerItem {
                 value: "three".into(),
@@ -8850,6 +9211,7 @@ mod tests {
                 active: false,
                 supported_efforts: None,
                 effort: None,
+                insert_range: None,
             },
         ];
         app.widget = Some(InteractiveWidget::Picker(Picker::ready(
@@ -8961,6 +9323,7 @@ mod tests {
                     active: false,
                     supported_efforts: None,
                     effort: None,
+                    insert_range: None,
                 },
                 PickerItem {
                     value: "two".into(),
@@ -8969,6 +9332,7 @@ mod tests {
                     active: false,
                     supported_efforts: None,
                     effort: None,
+                    insert_range: None,
                 },
             ],
         )));

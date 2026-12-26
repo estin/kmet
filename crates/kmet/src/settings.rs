@@ -91,6 +91,9 @@ pub struct Settings {
     /// Local stdio MCP server opt-in settings.
     #[builder(default)]
     pub mcp: McpSettings,
+    /// Prompt completion using the simple-completion-language-server LSP.
+    #[builder(default)]
+    pub completion: CompletionSettings,
     /// Helix-style keybinding overrides mapping key notation to command(s).
     /// Keys can be context-qualified, for example `"picker:C-j"` or `"browser:C-a"`.
     #[builder(default)]
@@ -273,6 +276,39 @@ pub struct ToolDefinitionSettings {
     /// JSON Schema for tool arguments, serialized as a JSON string.
     #[builder(default = "{\"type\":\"object\"}")]
     pub input_schema: String,
+}
+
+/// Prompt completion settings.
+#[bonfig::settings]
+#[derive(Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionSettings {
+    /// Enable prompt completion through SCLS. No in-process fallback is used.
+    #[builder(default = false)]
+    pub enabled: bool,
+    /// SCLS executable name or path.
+    #[builder(default = "simple-completion-language-server")]
+    pub command: String,
+    /// Optional arguments passed to the SCLS executable.
+    #[builder(default)]
+    pub args: Vec<String>,
+    /// Include Bash tool commands and short output previews in SCLS context.
+    #[builder(default = true)]
+    pub include_bash: bool,
+    /// Maximum bytes of each Bash output preview included in SCLS context.
+    #[builder(default = 256)]
+    pub bash_preview_bytes: usize,
+    /// Minimum token prefix length before an idle completion request starts. Set to 0 to disable.
+    #[builder(default = 2)]
+    pub auto_trigger_chars: usize,
+    /// Idle duration after typing before an automatic completion request starts.
+    #[builder(default = Duration::from_millis(300))]
+    #[serde(with = "humantime_serde")]
+    pub auto_trigger_timeout: Duration,
+    /// Maximum time to start the SCLS server or answer one completion request.
+    #[builder(default = Duration::from_secs(2))]
+    #[serde(with = "humantime_serde")]
+    pub timeout: Duration,
 }
 
 /// Local stdio MCP server settings.
@@ -1079,6 +1115,50 @@ timeout = "1s 500ms"
         assert_eq!(settings.bash_timeout, Duration::from_secs(120));
         assert_eq!(settings.mcp.timeout, Duration::from_millis(1500));
         assert!(Settings::from_toml("model = \"m\"\nbash_timeout = \"banana\"").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn completion_defaults_and_toml_overrides() -> bonfig::Result<()> {
+        let defaults = Settings::default();
+        assert!(!defaults.completion.enabled);
+        assert_eq!(
+            defaults.completion.command,
+            "simple-completion-language-server"
+        );
+        assert!(defaults.completion.include_bash);
+        assert_eq!(defaults.completion.bash_preview_bytes, 256);
+        assert_eq!(defaults.completion.auto_trigger_chars, 2);
+        assert_eq!(
+            defaults.completion.auto_trigger_timeout,
+            Duration::from_millis(300)
+        );
+        assert_eq!(defaults.completion.timeout, Duration::from_secs(2));
+
+        let settings = Settings::from_toml(
+            r#"
+model = "m"
+[completion]
+enabled = true
+command = "my-scls"
+args = ["--stdio"]
+include_bash = false
+bash_preview_bytes = 64
+auto_trigger_chars = 4
+auto_trigger_timeout = "150ms"
+timeout = "750ms"
+"#,
+        )?;
+        assert_eq!(settings.completion.command, "my-scls");
+        assert_eq!(settings.completion.args, vec!["--stdio"]);
+        assert!(!settings.completion.include_bash);
+        assert_eq!(settings.completion.bash_preview_bytes, 64);
+        assert_eq!(settings.completion.auto_trigger_chars, 4);
+        assert_eq!(
+            settings.completion.auto_trigger_timeout,
+            Duration::from_millis(150)
+        );
+        assert_eq!(settings.completion.timeout, Duration::from_millis(750));
         Ok(())
     }
 
