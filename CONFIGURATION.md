@@ -124,6 +124,33 @@ When Kmet runs inside a Herdr pane (`HERDR_ENV=1`), it reports idle and
 working state to Herdr and releases the pane on exit. This is enabled by
 default; set `herdr = false` in the config or `KMET__HERDR=false` to disable it.
 
+## Prompt completion
+
+Prompt completion uses the [simple-completion-language-server](https://github.com/estin/simple-completion-language-server) (SCLS) over LSP. It is opt-in and disabled by default (set `completion.enabled = true` or enable the Home Manager SCLS option). It is the only completion provider. If the server is unavailable or disabled, Kmet shows an error and does not suggest local alternatives.
+
+```toml
+[completion]
+enabled = false
+command = "simple-completion-language-server"
+# args = []
+include_bash = true
+bash_preview_bytes = 256
+auto_trigger_chars = 2
+auto_trigger_timeout = "300ms"
+timeout = "2s"
+```
+
+Kmet starts SCLS on demand. It opens the current prompt as a document and opens one additional document with the current conversation so SCLS can suggest words from the session. It sends the current prompt with `textDocument/didChange`, requests `textDocument/completion`, and applies the returned `textEdit` ranges. When `include_bash` is true, the context document also contains each Bash tool command and a preview limited by `bash_preview_bytes`; the full Bash output is not sent. After typing at least `auto_trigger_chars` characters in a token, Kmet waits for `auto_trigger_timeout` of idle time and opens the completion popup automatically. Set `auto_trigger_chars = 0` to disable automatic completion. Typing while the popup is open closes the popup and continues normal input editing. A timed-out or failed automatic request pauses automatic retries; press `Tab` to retry explicitly after fixing the server. `timeout` limits startup and each completion reply; a timed-out server is restarted on the next request. SCLS advertises UTF-32 positions; Kmet supports UTF-32, UTF-16, and UTF-8 position encodings from the server capability.
+
+The server must be available on `PATH`, or `completion.command` must point to its executable. The flake exposes the server package as `packages.<system>.scls`. With Home Manager, enable it explicitly:
+
+```nix
+programs.kmet.scls.enable = true;
+programs.kmet.scls.package = inputs.kmet.packages.${system}.scls;
+```
+
+`programs.kmet.scls.enable` installs the package and enables `[completion]` in the generated configuration.
+
 ## Context
 
 Kmet splits each model request into three zones:
@@ -483,7 +510,7 @@ exits non-zero.
 - `Alt+.` / `Alt+,`: increase or decrease model reasoning effort
 - `PgUp` / `PgDn`: scroll the conversation
 - `Drag in the conversation`: select text with the mouse and copy the selected text on release. Copies Markdown source when it matches the selection
-- `Tab`: suggest words and paths from the current conversation. Use Up or Down to choose, Enter to insert, or Esc to close
+- `Tab`: request words and paths from the optional [simple-completion-language-server](#prompt-completion) (SCLS). Use Up or Down to choose, Enter to insert, or Esc to close. Kmet does not use a local fallback completion provider
 - `/editor`: edit the draft prompt
 - `/copy`: copy the last model output to the clipboard
 - `/clear`: start a fresh conversation

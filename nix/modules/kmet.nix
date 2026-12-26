@@ -163,6 +163,15 @@ in
       description = "Override the selected Kmet package before the runtime wrapper";
     };
 
+    scls = {
+      enable = lib.mkEnableOption "Install the simple-completion-language-server for prompt completion";
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.simple-completion-language-server;
+        description = "simple-completion-language-server package used by Kmet prompt completion";
+      };
+    };
+
     buildFromSource = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -240,10 +249,25 @@ in
       }
     ];
 
-    home.packages = [ (if cfg.sandbox.enable then sandbox else launcher) ];
+    home.packages =
+      [ (if cfg.sandbox.enable then sandbox else launcher) ]
+      ++ lib.optional cfg.scls.enable cfg.scls.package;
 
-    xdg.configFile."kmet/config.toml" = lib.mkIf (cfg.settings != { }) {
-      source = tomlFormat.generate "kmet-config.toml" cfg.settings;
-    };
+    xdg.configFile."kmet/config.toml" =
+      let
+        settings =
+          if cfg.scls.enable then
+            cfg.settings
+            // {
+              completion = (cfg.settings.completion or { }) // {
+                enabled = true;
+              };
+            }
+          else
+            cfg.settings;
+      in
+      lib.mkIf (settings != { }) {
+        source = tomlFormat.generate "kmet-config.toml" settings;
+      };
   };
 }

@@ -63,6 +63,9 @@ let
   };
   defaults = evaluate { };
   unsandboxed = evaluate { sandbox.enable = false; };
+  sclsConfigured = evaluate {
+    scls.enable = true;
+  };
   configuredSettings = evaluate {
     settings = {
       provider = "openai-compatible";
@@ -81,6 +84,10 @@ assert defaults.programs.kmet.sandbox.readOnlyPaths == [ ];
 assert defaults.programs.kmet.sandbox.readWritePaths == [ ];
 assert defaults.programs.kmet.sandbox.inaccessiblePaths == [ ];
 assert !(defaults.xdg.configFile ? "kmet/config.toml");
+assert sclsConfigured.xdg.configFile ? "kmet/config.toml";
+assert lib.any (
+  package: (package.pname or "") == "simple-completion-language-server"
+) sclsConfigured.home.packages;
 pkgs.runCommand "kmet-home-manager-module-test" { } ''
   set -euo pipefail
   export HOME="$TMPDIR/home"

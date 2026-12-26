@@ -64,7 +64,12 @@ programs.kmet = {
     model = "opencodego-fx:deepseek-v4.1-flash";
     context.offload_output_bytes = 8192;
     mcp.enabled = true;
+    completion.enabled = true;
     keys."C-e" = "open_editor";
+  };
+  scls = {
+    enable = true;
+    package = inputs.kmet.packages.${system}.scls;
   };
   sandbox = {
     enable = true;

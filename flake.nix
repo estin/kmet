@@ -7,6 +7,10 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    scls = {
+      url = "github:estin/simple-completion-language-server";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -14,6 +18,7 @@
       self,
       nixpkgs,
       rust-overlay,
+      scls,
     }:
     let
       systems = [
@@ -44,6 +49,27 @@
           }
         );
       packageVersion = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+      mkSclsPackage =
+        pkgs:
+        let
+          rustToolchain = mkToolchain pkgs;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = rustToolchain;
+            rustc = rustToolchain;
+          };
+        in
+        rustPlatform.buildRustPackage {
+          pname = "simple-completion-language-server";
+          version = "0.1.0";
+          src = scls;
+          cargoLock.lockFile = "${scls}/Cargo.lock";
+          meta = with pkgs.lib; {
+            description = "Simple completion language server for words and paths";
+            homepage = "https://github.com/estin/simple-completion-language-server";
+            mainProgram = "simple-completion-language-server";
+            license = licenses.mit;
+          };
+        };
     in
     {
       homeManagerModules = {
@@ -67,6 +93,7 @@
             cargo = rustToolchain;
             rustc = rustToolchain;
           };
+          sclsPackage = mkSclsPackage pkgs;
           kmet = rustPlatform.buildRustPackage {
             pname = "kmet";
             version = packageVersion;
@@ -87,6 +114,7 @@
         {
           default = kmet;
           inherit kmet;
+          scls = sclsPackage;
         }
       );
 
@@ -95,6 +123,7 @@
         pkgs: _system:
         let
           rustToolchain = mkToolchain pkgs;
+          sclsPackage = mkSclsPackage pkgs;
         in
         {
           default = pkgs.mkShell {
@@ -111,6 +140,7 @@
               pkgs.jq
               pkgs.just
               pkgs.zig_0_15
+              sclsPackage
             ];
             RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
           };

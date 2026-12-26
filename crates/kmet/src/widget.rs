@@ -54,6 +54,7 @@ pub(crate) enum WidgetUpdate {
 pub(crate) struct PickerItem {
     pub(crate) value: String,
     pub(crate) label: String,
+    pub(crate) insert_range: Option<std::ops::Range<usize>>,
     pub(crate) detail: Option<String>,
     pub(crate) active: bool,
     pub(crate) supported_efforts: Option<Vec<Effort>>,
@@ -222,7 +223,10 @@ impl InteractiveWidget {
     }
 
     pub(crate) fn accepts_text_input(&self) -> bool {
-        matches!(self, Self::Picker(_) | Self::Browser(_))
+        matches!(
+            self,
+            Self::Picker(picker) if picker.target != WidgetTarget::PromptCompletion
+        ) || matches!(self, Self::Browser(_))
     }
 
     pub(crate) fn apply_command(&mut self, command: &KeyCommand) -> WidgetEvent {
@@ -1586,6 +1590,7 @@ mod tests {
                 active: false,
                 supported_efforts: None,
                 effort: None,
+                insert_range: None,
             },
             PickerItem {
                 value: "claude-sonnet-4".into(),
@@ -1594,6 +1599,7 @@ mod tests {
                 active: true,
                 supported_efforts: None,
                 effort: None,
+                insert_range: None,
             },
             PickerItem {
                 value: "gemini-2.5-pro".into(),
@@ -1602,6 +1608,7 @@ mod tests {
                 active: false,
                 supported_efforts: None,
                 effort: None,
+                insert_range: None,
             },
         ]
     }
@@ -1637,6 +1644,7 @@ mod tests {
             active,
             supported_efforts: None,
             effort: None,
+            insert_range: None,
         }
     }
 
@@ -1880,6 +1888,7 @@ mod tests {
                 active: true,
                 supported_efforts: Some(vec![Effort::Low, Effort::High]),
                 effort: Some(Effort::Medium),
+                insert_range: None,
             },
             PickerItem {
                 value: "b".into(),
@@ -1888,6 +1897,7 @@ mod tests {
                 active: false,
                 supported_efforts: Some(Vec::new()),
                 effort: None,
+                insert_range: None,
             },
             PickerItem {
                 value: "c".into(),
@@ -1896,6 +1906,7 @@ mod tests {
                 active: false,
                 supported_efforts: Some(vec![Effort::Medium, Effort::High]),
                 effort: None,
+                insert_range: None,
             },
         ]);
         assert_eq!(
@@ -1972,6 +1983,7 @@ mod tests {
             active: true,
             supported_efforts: Some(vec![Effort::Medium, Effort::High]),
             effort: None,
+            insert_range: None,
         }]);
         assert_eq!(
             picker
