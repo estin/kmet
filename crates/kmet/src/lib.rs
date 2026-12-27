@@ -189,6 +189,13 @@ enum Action {
         command: String,
         add_to_context: bool,
     },
+    ShellDone(ShellResult),
+}
+
+struct ShellResult {
+    command: String,
+    add_to_context: bool,
+    result: std::result::Result<String, String>,
 }
 
 impl Action {
@@ -1859,6 +1866,12 @@ impl App {
         let command = command.trim();
         if command.is_empty() {
             self.push_entry(EntryKind::Error(format!("Usage: {usage}")));
+            return Action::None;
+        }
+        if add_to_context && self.is_busy() {
+            self.push_entry(EntryKind::Info(
+                "Shell context commands are not available while a turn is running.".into(),
+            ));
             return Action::None;
         }
         self.input.clear();
@@ -4274,6 +4287,7 @@ async fn run_ui(
     let mut completion_service = settings.completion.enabled.then(|| {
         completion::CompletionService::spawn(&settings.completion, app.project_path.clone())
     });
+    let (shell_tx, mut shell_rx) = tokio::sync::mpsc::unbounded_channel::<ShellResult>();
     let mut herdr = herdr::Herdr::start(settings.herdr);
     let mut herdr_state = Some(herdr::State::Idle);
     herdr.report(herdr::State::Idle);
@@ -4328,6 +4342,7 @@ async fn run_ui(
                 Event::Paste(text) => app.handle_paste(&text),
                 _ => Action::None,
             },
+            Some(shell_result) = shell_rx.recv() => Action::ShellDone(shell_result),
             () = &mut tick, if busy || has_flash_notice => Action::None,
             () = &mut auto_completion_tick, if auto_completion_due.is_some() => {
                 auto_completion_due = None;
@@ -4385,7 +4400,23 @@ async fn run_ui(
                 command,
                 add_to_context,
             } => {
-                handle_shell_action(&mut app, client, settings, command, add_to_context).await;
+                let tx = shell_tx.clone();
+                let cwd = app.project_path.clone();
+                let timeout = settings.bash_timeout;
+                let max_output_bytes = settings.bash_output_bytes;
+                tokio::spawn(async move {
+                    let result = run_shell_command(&cwd, &command, timeout, max_output_bytes)
+                        .await
+                        .map_err(|error| error.to_string());
+                    let _ = tx.send(ShellResult {
+                        command,
+                        add_to_context,
+                        result,
+                    });
+                });
+            }
+            Action::ShellDone(shell_result) => {
+                handle_shell_result(&mut app, client, shell_result).await;
             }
             Action::LoadWidget(load) => {
                 spawn_widget_load(
@@ -4433,30 +4464,17 @@ async fn next_completion_response(
     }
 }
 
-async fn handle_shell_action(
-    app: &mut App,
-    client: &mut Client,
-    settings: &Settings,
-    command: String,
-    add_to_context: bool,
-) {
-    match run_shell_command(
-        &app.project_path,
-        &command,
-        settings.bash_timeout,
-        settings.bash_output_bytes,
-    )
-    .await
-    {
-        Ok(output) if add_to_context => {
-            send_shell_result_to_agent(app, client, &command, output).await;
+async fn handle_shell_result(app: &mut App, client: &mut Client, shell: ShellResult) {
+    match shell.result {
+        Ok(output) if shell.add_to_context => {
+            send_shell_result_to_agent(app, client, &shell.command, output).await;
         }
         Ok(output) => app.push_entry(EntryKind::Info(output)),
-        Err(error) if add_to_context => {
+        Err(error) if shell.add_to_context => {
             send_shell_result_to_agent(
                 app,
                 client,
-                &command,
+                &shell.command,
                 format!("Shell command failed: {error}"),
             )
             .await;
@@ -4472,12 +4490,46 @@ async fn send_shell_result_to_agent(
     output: String,
 ) {
     let message = format!("$ {command}\n{output}");
+    if app.is_busy() {
+        let id = app.next_queued_id;
+        app.next_queued_id = app.next_queued_id.saturating_add(1);
+        app.queued_messages.push_back(QueuedMessage {
+            id,
+            text: message.clone(),
+            op_id: None,
+        });
+        app.awaiting_queue_id = Some(id);
+        app.push_entry(EntryKind::QueuedUser {
+            id,
+            text: message.clone(),
+        });
+        app.refresh_queue_widget();
+        if let Ok(op_id) = client.send(Op::Steer(message)).await {
+            app.attach_sent_op(op_id);
+        } else {
+            app.clear_awaiting_queue();
+            app.push_entry(EntryKind::Error("connection to the agent closed".into()));
+        }
+        return;
+    }
     app.push_entry(EntryKind::User(message.clone()));
     app.begin_turn();
     match client.send(Op::UserInput(message)).await {
         Ok(op_id) => app.attach_sent_op(op_id),
         Err(_) => app.push_entry(EntryKind::Error("connection to the agent closed".into())),
     }
+}
+
+fn shell_stream_text(bytes: &[u8], head_bytes: usize, omitted_bytes: usize) -> String {
+    let head = head_bytes.min(bytes.len());
+    if omitted_bytes == 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    format!(
+        "{}\n...[truncated {omitted_bytes} bytes]...\n{}",
+        String::from_utf8_lossy(&bytes[..head]),
+        String::from_utf8_lossy(&bytes[head..])
+    )
 }
 
 async fn run_shell_command(
@@ -4495,8 +4547,16 @@ async fn run_shell_command(
     )
     .await
     .context("run bash")?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = shell_stream_text(
+        &output.stdout,
+        output.stdout_head_bytes,
+        output.stdout_omitted_bytes,
+    );
+    let stderr = shell_stream_text(
+        &output.stderr,
+        output.stderr_head_bytes,
+        output.stderr_omitted_bytes,
+    );
     let mut result = String::new();
     if !stdout.is_empty() {
         result.push_str(&stdout);
@@ -8146,6 +8206,42 @@ mod tests {
         .await?;
         assert!(failed.contains("command exited with Some(7)"));
         assert!(failed.contains("failure"));
+        Ok(())
+    }
+
+    #[test]
+    fn shell_context_command_is_rejected_while_busy() {
+        let mut app = busy_app_with_turn();
+        app.set_input("!echo hi".into());
+        let action = app.submit_input();
+        assert!(matches!(action, Action::None));
+        assert!(matches!(
+            app.entries.last(),
+            Some(Entry { kind: EntryKind::Info(text) })
+                if text.contains("not available while a turn is running")
+        ));
+
+        app.set_input("!!echo hi".into());
+        let action = app.submit_input();
+        assert!(matches!(
+            action,
+            Action::Shell {
+                add_to_context: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn shell_command_reports_truncated_output() -> Result<()> {
+        let output = run_shell_command(
+            Path::new("/tmp"),
+            "printf '%s' 0123456789abcdefghijklmnopqrstuvwxyz",
+            Duration::from_secs(2),
+            8,
+        )
+        .await?;
+        assert!(output.contains("truncated"), "{output:?}");
         Ok(())
     }
 
