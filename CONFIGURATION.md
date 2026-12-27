@@ -135,14 +135,21 @@ command = "simple-completion-language-server"
 # args = []
 include_bash = true
 bash_preview_bytes = 256
-auto_trigger_chars = 2
-auto_trigger_timeout = "300ms"
+completion_trigger_len = 2
+completion_timeout = "250ms"
 timeout = "2s"
+
+[completion.env]
+# Extra environment variables for the SCLS process.
+RUST_LOG = "info"
+# SNIPPETS_PATH = "/path/to/snippets"
+# SCLS_CONFIG_SUBDIRECTORY = "kmet"
+# EXTERNAL_SNIPPETS_CONFIG = "/path/to/external-snippets.toml"
 ```
 
-Kmet starts SCLS on demand. It opens the current prompt as a document and opens one additional document with the current conversation so SCLS can suggest words from the session. It sends the current prompt with `textDocument/didChange`, requests `textDocument/completion`, and applies the returned `textEdit` ranges. When `include_bash` is true, the context document also contains each Bash tool command and a preview limited by `bash_preview_bytes`; the full Bash output is not sent. After typing at least `auto_trigger_chars` characters in a token, Kmet waits for `auto_trigger_timeout` of idle time and opens the completion popup automatically. Set `auto_trigger_chars = 0` to disable automatic completion. Typing while the popup is open closes the popup and continues normal input editing. A timed-out or failed automatic request pauses automatic retries; press `Tab` to retry explicitly after fixing the server. `timeout` limits startup and each completion reply; a timed-out server is restarted on the next request. SCLS advertises UTF-32 positions; Kmet supports UTF-32, UTF-16, and UTF-8 position encodings from the server capability.
+Kmet starts SCLS on demand. It opens the current prompt as a document and opens one additional document with the current conversation so SCLS can suggest words from the session. It sends the current prompt with `textDocument/didChange`, requests `textDocument/completion`, and applies the returned `textEdit` ranges. When `include_bash` is true, the context document also contains each Bash tool command and a preview limited by `bash_preview_bytes`; the full Bash output is not sent. After typing at least `completion_trigger_len` characters in a token, Kmet waits for `completion_timeout` of idle time and opens the completion popup automatically. Set `completion_trigger_len = 0` to disable automatic completion. Typing while the popup is open closes the popup and continues normal input editing. A timed-out or failed automatic request pauses automatic retries; press `Tab` to retry explicitly after fixing the server. `timeout` limits startup and each completion reply; a timed-out server is restarted on the next request. SCLS advertises UTF-32 positions; Kmet supports UTF-32, UTF-16, and UTF-8 position encodings from the server capability.
 
-The server must be available on `PATH`, or `completion.command` must point to its executable. The flake exposes the server package as `packages.<system>.scls`. With Home Manager, enable it explicitly:
+The server must be available on `PATH`, or `completion.command` must point to its executable. Use `[completion.env]` to set environment variables for the SCLS process, such as `RUST_LOG`, `SNIPPETS_PATH`, `SCLS_CONFIG_SUBDIRECTORY`, or `EXTERNAL_SNIPPETS_CONFIG`. The flake exposes the server package as `packages.<system>.scls`. With Home Manager, enable it explicitly:
 
 ```nix
 programs.kmet.scls.enable = true;
@@ -498,6 +505,8 @@ exits non-zero.
 ## Controls
 
 - `Enter`: send the prompt
+- `!<command>`: run Bash and send the command result to the agent
+- `!!<command>`: run Bash and show the result without sending it to the agent
 - `Shift+Enter` or `Alt+Enter`: insert a newline
 - `Ctrl+G`: edit the draft prompt in `$VISUAL` or `$EDITOR`
 - `Ctrl+O`: toggle full thinking and tool output, returning to the configured `output_mode`
@@ -510,7 +519,7 @@ exits non-zero.
 - `Alt+.` / `Alt+,`: increase or decrease model reasoning effort
 - `PgUp` / `PgDn`: scroll the conversation
 - `Drag in the conversation`: select text with the mouse and copy the selected text on release. Copies Markdown source when it matches the selection
-- `Tab`: request words and paths from the optional [simple-completion-language-server](#prompt-completion) (SCLS). Use Up or Down to choose, Enter to insert, or Esc to close. Kmet does not use a local fallback completion provider
+- `Tab`: request words and paths from the optional [simple-completion-language-server](#prompt-completion) (SCLS). Use Up or Down to choose, Enter to insert, or Esc to close. Kmet does not use a local fallback completion provider. Rebind `complete_prompt` in `[keys]`, for example `"composer:C-x" = "complete_prompt"`
 - `/editor`: edit the draft prompt
 - `/copy`: copy the last model output to the clipboard
 - `/clear`: start a fresh conversation

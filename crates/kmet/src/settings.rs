@@ -300,15 +300,18 @@ pub struct CompletionSettings {
     pub bash_preview_bytes: usize,
     /// Minimum token prefix length before an idle completion request starts. Set to 0 to disable.
     #[builder(default = 2)]
-    pub auto_trigger_chars: usize,
+    pub completion_trigger_len: usize,
     /// Idle duration after typing before an automatic completion request starts.
-    #[builder(default = Duration::from_millis(300))]
+    #[builder(default = Duration::from_millis(250))]
     #[serde(with = "humantime_serde")]
-    pub auto_trigger_timeout: Duration,
+    pub completion_timeout: Duration,
     /// Maximum time to start the SCLS server or answer one completion request.
     #[builder(default = Duration::from_secs(2))]
     #[serde(with = "humantime_serde")]
     pub timeout: Duration,
+    /// Extra environment variables passed to the SCLS process.
+    #[builder(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 /// Local stdio MCP server settings.
@@ -1128,12 +1131,13 @@ timeout = "1s 500ms"
         );
         assert!(defaults.completion.include_bash);
         assert_eq!(defaults.completion.bash_preview_bytes, 256);
-        assert_eq!(defaults.completion.auto_trigger_chars, 2);
+        assert_eq!(defaults.completion.completion_trigger_len, 2);
         assert_eq!(
-            defaults.completion.auto_trigger_timeout,
-            Duration::from_millis(300)
+            defaults.completion.completion_timeout,
+            Duration::from_millis(250)
         );
         assert_eq!(defaults.completion.timeout, Duration::from_secs(2));
+        assert!(defaults.completion.env.is_empty());
 
         let settings = Settings::from_toml(
             r#"
@@ -1144,21 +1148,36 @@ command = "my-scls"
 args = ["--stdio"]
 include_bash = false
 bash_preview_bytes = 64
-auto_trigger_chars = 4
-auto_trigger_timeout = "150ms"
+completion_trigger_len = 4
+completion_timeout = "150ms"
 timeout = "750ms"
+[completion.env]
+RUST_LOG = "info"
+SNIPPETS_PATH = "/tmp/snippets"
 "#,
         )?;
         assert_eq!(settings.completion.command, "my-scls");
         assert_eq!(settings.completion.args, vec!["--stdio"]);
         assert!(!settings.completion.include_bash);
         assert_eq!(settings.completion.bash_preview_bytes, 64);
-        assert_eq!(settings.completion.auto_trigger_chars, 4);
+        assert_eq!(settings.completion.completion_trigger_len, 4);
         assert_eq!(
-            settings.completion.auto_trigger_timeout,
+            settings.completion.completion_timeout,
             Duration::from_millis(150)
         );
         assert_eq!(settings.completion.timeout, Duration::from_millis(750));
+        assert_eq!(
+            settings.completion.env.get("RUST_LOG").map(String::as_str),
+            Some("info")
+        );
+        assert_eq!(
+            settings
+                .completion
+                .env
+                .get("SNIPPETS_PATH")
+                .map(String::as_str),
+            Some("/tmp/snippets")
+        );
         Ok(())
     }
 
