@@ -25,7 +25,7 @@ pub(crate) fn draw(
     symbols: &Symbols,
 ) {
     if picker.target == crate::widget::WidgetTarget::PromptCompletion {
-        draw_prompt_completion(frame, area, picker, styles, symbols);
+        draw_prompt_completion(frame, area, picker, styles);
         return;
     }
 
@@ -110,27 +110,29 @@ pub(crate) fn draw(
     }
 }
 
-fn draw_prompt_completion(
-    frame: &mut Frame,
-    area: Rect,
-    picker: &mut Picker,
-    styles: Styles,
-    symbols: &Symbols,
-) {
-    // Keep completion text under the word being completed. The selection marker
-    // occupies two columns, so start the popup two columns before that word.
-    let shift = picker.prompt_indent.saturating_sub(2).min(area.width);
-    let area = Rect::new(
-        area.x.saturating_add(shift),
-        area.y,
-        area.width.saturating_sub(shift),
-        area.height,
-    );
-    let width = usize::from(area.width);
-    let height = usize::from(area.height);
-    if width == 0 || height == 0 {
+fn draw_prompt_completion(frame: &mut Frame, area: Rect, picker: &mut Picker, styles: Styles) {
+    let shift = picker.prompt_indent.min(area.width);
+    let available = area.width.saturating_sub(shift);
+    if available == 0 || area.height == 0 {
         return;
     }
+    let content_width = match &picker.state {
+        PickerState::Ready => picker
+            .filtered
+            .iter()
+            .filter_map(|index| picker.items.get(*index))
+            .map(|item| item.label.width())
+            .max()
+            .unwrap_or(0)
+            .max(1),
+        PickerState::Loading(message) => message.width().max(1),
+        PickerState::Error(error) => error.width().max(1),
+    };
+    let width = to_u16(usize::from(available).min(content_width).max(1));
+    let area = Rect::new(area.x.saturating_add(shift), area.y, width, area.height);
+    frame.render_widget(ratatui::widgets::Clear, area);
+    let width = usize::from(area.width);
+    let height = usize::from(area.height);
     let lines = match &picker.state {
         PickerState::Loading(message) => vec![Line::from(Span::styled(
             truncate_to_width(message, width),
@@ -159,7 +161,6 @@ fn draw_prompt_completion(
                                 picker.scroll + offset == picker.selected,
                                 width,
                                 styles,
-                                symbols,
                             )
                         })
                     })
@@ -167,7 +168,7 @@ fn draw_prompt_completion(
             }
         }
     };
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(Paragraph::new(lines).style(styles.background()), area);
 }
 
 fn prompt_item_line(
@@ -175,33 +176,16 @@ fn prompt_item_line(
     selected: bool,
     width: usize,
     styles: Styles,
-    symbols: &Symbols,
 ) -> Line<'static> {
-    let marker = if selected {
-        format!("{} ", symbols.prompt)
-    } else {
-        "  ".to_string()
-    };
-    let available = width.saturating_sub(marker.width());
-    let label = truncate_to_width(&item.label, available);
-    Line::from(vec![
-        Span::styled(
-            marker,
-            if selected {
-                styles.accent()
-            } else {
-                styles.muted()
-            },
-        ),
-        Span::styled(
-            label,
-            if selected {
-                styles.primary()
-            } else {
-                styles.status_text()
-            },
-        ),
-    ])
+    let label = truncate_to_width(&item.label, width);
+    Line::from(Span::styled(
+        label,
+        if selected {
+            styles.accent()
+        } else {
+            styles.status_text()
+        },
+    ))
 }
 
 fn header_line(picker: &Picker, width: usize, styles: Styles) -> Line<'static> {

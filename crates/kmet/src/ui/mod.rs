@@ -22,6 +22,7 @@ pub(crate) mod theme;
 use layout::{HORIZONTAL_INSET, content_area};
 use styles::Styles;
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
     let palette = app.theme().palette;
     let styles = Styles::new(palette);
@@ -40,7 +41,17 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
         .widget
         .as_ref()
         .is_some_and(|widget| widget.placement() == WidgetPlacement::MainSection);
-    let regions = layout::split(frame.area(), input_lines, widget_height, app.is_busy());
+    let prompt_completion = matches!(
+        app.widget.as_ref(),
+        Some(InteractiveWidget::Picker(picker)) if picker.target == crate::widget::WidgetTarget::PromptCompletion
+    );
+    let layout_widget_height = if prompt_completion { 0 } else { widget_height };
+    let regions = layout::split(
+        frame.area(),
+        input_lines,
+        layout_widget_height,
+        app.is_busy(),
+    );
     if full_pane_widget {
         let symbols = &app.symbols;
         if let Some(InteractiveWidget::Browser(browser)) = app.widget.as_mut() {
@@ -57,7 +68,20 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
         components::action_line::draw(frame, area, app, styles);
     }
     components::composer::draw(frame, regions.composer, app, styles);
-    if let Some(area) = regions.widget {
+    if prompt_completion {
+        if let Some(InteractiveWidget::Picker(picker)) = app.widget.as_mut() {
+            let popup_height = widget_height.min(regions.composer.y.saturating_sub(frame.area().y));
+            if popup_height > 0 {
+                let completion_area = ratatui::layout::Rect::new(
+                    frame.area().x,
+                    regions.composer.y.saturating_sub(popup_height),
+                    frame.area().width,
+                    popup_height,
+                );
+                components::picker::draw(frame, completion_area, picker, styles, &app.symbols);
+            }
+        }
+    } else if let Some(area) = regions.widget {
         if let Some(widget) = app.widget.as_mut() {
             let symbols = &app.symbols;
             match widget {

@@ -125,14 +125,25 @@ impl CompletionService {
         let command = settings.command.clone();
         let args = settings.args.clone();
         let timeout = settings.timeout;
+        let env = settings.env.clone();
         let worker_slot = Arc::clone(&slot);
-        let spawn_error = match thread::Builder::new()
-            .name("kmet-completion".into())
-            .spawn(move || worker(&command, &args, &cwd, timeout, &worker_slot, &response_tx))
-        {
-            Ok(_) => None,
-            Err(error) => Some(format!("start completion worker: {error}")),
-        };
+        let spawn_error =
+            match thread::Builder::new()
+                .name("kmet-completion".into())
+                .spawn(move || {
+                    worker(
+                        &command,
+                        &args,
+                        &cwd,
+                        timeout,
+                        &env,
+                        &worker_slot,
+                        &response_tx,
+                    );
+                }) {
+                Ok(_) => None,
+                Err(error) => Some(format!("start completion worker: {error}")),
+            };
         Self {
             slot,
             responses: response_rx,
@@ -166,13 +177,14 @@ fn worker(
     args: &[String],
     cwd: &Path,
     timeout: Duration,
+    env: &std::collections::BTreeMap<String, String>,
     slot: &RequestSlot,
     responses: &tokio::sync::mpsc::UnboundedSender<CompletionResponse>,
 ) {
     let mut client: Option<LspClient> = None;
     while let Some(request) = slot.take() {
         if client.is_none() {
-            match LspClient::start(command, args, cwd, timeout) {
+            match LspClient::start(command, args, cwd, timeout, env) {
                 Ok(started) => client = Some(started),
                 Err(error) => {
                     let _ = responses.send(CompletionResponse {
@@ -249,9 +261,16 @@ impl Drop for LspClient {
 }
 
 impl LspClient {
-    fn start(command: &str, args: &[String], cwd: &Path, timeout: Duration) -> Result<Self> {
+    fn start(
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+        timeout: Duration,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
         let mut child = Command::new(command)
             .args(args)
+            .envs(env.iter())
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -657,9 +676,10 @@ mod tests {
             args: Vec::new(),
             include_bash: true,
             bash_preview_bytes: 256,
-            auto_trigger_chars: 2,
-            auto_trigger_timeout: Duration::from_millis(300),
+            completion_trigger_len: 2,
+            completion_timeout: Duration::from_millis(250),
             timeout: Duration::from_secs(2),
+            env: std::collections::BTreeMap::new(),
         };
         let mut service = CompletionService::spawn(&settings, temp.path().to_path_buf());
         let text = "open src/ma";

@@ -336,6 +336,7 @@ pub(crate) enum KeyCommand {
     Quit,
     QuitIfEmpty,
     OpenEditor,
+    CompletePrompt,
     ToggleOutput,
     NextTheme,
     IncreaseEffort,
@@ -405,6 +406,7 @@ impl KeyCommand {
             "quit" | "exit" | "exit_kmet" => Self::Quit,
             "quit_if_empty" => Self::QuitIfEmpty,
             "open_editor" => Self::OpenEditor,
+            "complete_prompt" | "complete" | "prompt_completion" => Self::CompletePrompt,
             "toggle_output" => Self::ToggleOutput,
             "next_theme" => Self::NextTheme,
             "increase_effort" => Self::IncreaseEffort,
@@ -462,6 +464,7 @@ impl KeyCommand {
             | Self::InterruptOrClear
             | Self::QuitIfEmpty
             | Self::OpenEditor
+            | Self::CompletePrompt
             | Self::MoveLineStart
             | Self::MoveLineEnd
             | Self::MoveUpOrScrollUp
@@ -529,6 +532,7 @@ impl KeyCommand {
             Self::Quit => "exit".into(),
             Self::QuitIfEmpty => "quit_if_empty".into(),
             Self::OpenEditor => "open_editor".into(),
+            Self::CompletePrompt => "complete_prompt".into(),
             Self::ToggleOutput => "toggle_output".into(),
             Self::NextTheme => "next_theme".into(),
             Self::IncreaseEffort => "increase_effort".into(),
@@ -601,6 +605,7 @@ impl KeyCommand {
                 Self::Quit => "Exit Kmet".into(),
                 Self::QuitIfEmpty => "Exit when idle and draft is empty".into(),
                 Self::OpenEditor => "Edit the draft in $VISUAL or $EDITOR".into(),
+                Self::CompletePrompt => "Request prompt completion".into(),
                 Self::ToggleOutput => "Expand or collapse thinking and tool output".into(),
                 Self::NextTheme => "Cycle Dark, Midnight, and Light themes".into(),
                 Self::IncreaseEffort => "Increase model reasoning effort".into(),
@@ -757,6 +762,7 @@ const DEFAULT_BINDINGS: &[(KeyContext, &str, &str)] = &[
     (KeyContext::Composer, "del", "delete_char_forward"),
     (KeyContext::Composer, "pageup", "scroll_up_page"),
     (KeyContext::Composer, "pagedown", "scroll_down_page"),
+    (KeyContext::Composer, "tab", "complete_prompt"),
     // Shared navigation for widgets. Widget-specific bindings override these.
     (KeyContext::Shared, "up", "move_up"),
     (KeyContext::Shared, "down", "move_down"),

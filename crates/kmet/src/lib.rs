@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ante_exec::{CommandOptions, run_with_timeout};
 use ante_llm::types::{ContentPart, Message, Role};
 use ante_protocol_shape::{
     ContextWindow, Effort, EventMsg, Evt, Id, McpServerInfo, ModelSpec, Op, SessionInfo,
@@ -184,6 +185,10 @@ enum Action {
     CopySelection(String),
     LoadWidget(WidgetLoad),
     RequestCompletion(completion::CompletionRequest),
+    Shell {
+        command: String,
+        add_to_context: bool,
+    },
 }
 
 impl Action {
@@ -1433,9 +1438,6 @@ impl App {
         if had_pending && let Some(action) = self.handle_suggest_key(key) {
             return action;
         }
-        if key.code == KeyCode::Tab && key.modifiers.is_empty() {
-            return self.request_prompt_completion(false);
-        }
         if !key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
             && let KeyCode::Char(ch) = key.code
@@ -1727,6 +1729,7 @@ impl App {
             | KeyCommand::Disconnect
             | KeyCommand::CopyPopup => {}
             KeyCommand::OpenEditor => return Action::OpenEditor,
+            KeyCommand::CompletePrompt => return self.request_prompt_completion(false),
             KeyCommand::ToggleOutput => self.toggle_all_output(),
             KeyCommand::NextTheme => self.next_theme(),
             KeyCommand::IncreaseEffort => return self.adjust_effort(true),
@@ -1803,6 +1806,12 @@ impl App {
                 return Action::None;
             }
         }
+        if let Some(command) = trimmed.strip_prefix("!!") {
+            return self.shell_action(command, false, "!!<bash command>");
+        }
+        if let Some(command) = trimmed.strip_prefix('!') {
+            return self.shell_action(command, true, "!<bash command>");
+        }
         self.history.push(&original);
         if let Some(slash) = trimmed.strip_prefix('/') {
             self.input.clear();
@@ -1843,6 +1852,22 @@ impl App {
             self.push_entry(EntryKind::User(original.clone()));
             self.begin_turn();
             Action::send(Op::UserInput(original))
+        }
+    }
+
+    fn shell_action(&mut self, command: &str, add_to_context: bool, usage: &str) -> Action {
+        let command = command.trim();
+        if command.is_empty() {
+            self.push_entry(EntryKind::Error(format!("Usage: {usage}")));
+            return Action::None;
+        }
+        self.input.clear();
+        self.cursor = 0;
+        self.reset_paste_state();
+        self.suggest.reset();
+        Action::Shell {
+            command: command.to_owned(),
+            add_to_context,
         }
     }
 
@@ -2027,7 +2052,7 @@ impl App {
     }
 
     fn request_prompt_completion(&mut self, automatic: bool) -> Action {
-        if self.input.starts_with('/') {
+        if !self.completion_settings.enabled || self.input.starts_with('/') {
             return Action::None;
         }
         let Some(token) = completion::prompt_completion_token(&self.input, self.cursor) else {
@@ -4356,6 +4381,12 @@ async fn run_ui(
                     });
                 }
             }
+            Action::Shell {
+                command,
+                add_to_context,
+            } => {
+                handle_shell_action(&mut app, client, settings, command, add_to_context).await;
+            }
             Action::LoadWidget(load) => {
                 spawn_widget_load(
                     load,
@@ -4374,14 +4405,14 @@ async fn run_ui(
                     app.input[range.start..app.cursor].chars().count()
                 });
             let should_schedule = settings.completion.enabled
-                && settings.completion.auto_trigger_chars > 0
+                && settings.completion.completion_trigger_len > 0
                 && !app.input.starts_with('/')
                 && app.widget.is_none()
                 && !app.completion_auto_paused
-                && token_len >= settings.completion.auto_trigger_chars
+                && token_len >= settings.completion.completion_trigger_len
                 && !(had_completion_widget && app.widget.is_none());
             auto_completion_due =
-                should_schedule.then(|| Instant::now() + settings.completion.auto_trigger_timeout);
+                should_schedule.then(|| Instant::now() + settings.completion.completion_timeout);
         }
 
         sync_ui_effects(&app, &mut cursor_theme, &mut herdr, &mut herdr_state)?;
@@ -4400,6 +4431,96 @@ async fn next_completion_response(
         Some(service) => service.recv().await,
         None => std::future::pending().await,
     }
+}
+
+async fn handle_shell_action(
+    app: &mut App,
+    client: &mut Client,
+    settings: &Settings,
+    command: String,
+    add_to_context: bool,
+) {
+    match run_shell_command(
+        &app.project_path,
+        &command,
+        settings.bash_timeout,
+        settings.bash_output_bytes,
+    )
+    .await
+    {
+        Ok(output) if add_to_context => {
+            send_shell_result_to_agent(app, client, &command, output).await;
+        }
+        Ok(output) => app.push_entry(EntryKind::Info(output)),
+        Err(error) if add_to_context => {
+            send_shell_result_to_agent(
+                app,
+                client,
+                &command,
+                format!("Shell command failed: {error}"),
+            )
+            .await;
+        }
+        Err(error) => app.push_entry(EntryKind::Error(format!("Shell command failed: {error}"))),
+    }
+}
+
+async fn send_shell_result_to_agent(
+    app: &mut App,
+    client: &mut Client,
+    command: &str,
+    output: String,
+) {
+    let message = format!("$ {command}\n{output}");
+    app.push_entry(EntryKind::User(message.clone()));
+    app.begin_turn();
+    match client.send(Op::UserInput(message)).await {
+        Ok(op_id) => app.attach_sent_op(op_id),
+        Err(_) => app.push_entry(EntryKind::Error("connection to the agent closed".into())),
+    }
+}
+
+async fn run_shell_command(
+    cwd: &Path,
+    command: &str,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<String> {
+    let output = run_with_timeout(
+        CommandOptions::new("bash", cwd)
+            .args(["-c", command])
+            .no_stdin(),
+        timeout,
+        max_output_bytes,
+    )
+    .await
+    .context("run bash")?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut result = String::new();
+    if !stdout.is_empty() {
+        result.push_str(&stdout);
+    }
+    if !stderr.is_empty() {
+        if !result.is_empty() && !result.ends_with('\n') {
+            result.push('\n');
+        }
+        result.push_str(&stderr);
+    }
+    let result = result.trim_end();
+    if output.timed_out {
+        return Ok(format!(
+            "command timed out after {}s\n{result}",
+            timeout.as_secs()
+        ));
+    }
+    if output.exit_code != Some(0) {
+        return Ok(format!(
+            "command exited with {:?}\n{result}",
+            output.exit_code
+        ));
+    }
+    Ok(result.to_owned())
 }
 
 fn sync_ui_effects(
@@ -7830,6 +7951,7 @@ mod tests {
     #[test]
     fn prompt_completion_requests_scls_and_applies_items() -> Result<()> {
         let mut app = test_app();
+        app.completion_settings.enabled = true;
         app.push_entry(EntryKind::Assistant(
             "See `src/main.rs` and `src/other.rs`.".into(),
         ));
@@ -7889,6 +8011,40 @@ mod tests {
             .find("src/")
             .map(|byte| completion_lines[1][..byte].chars().count());
         assert_eq!(second_col, Some(text_col));
+        assert_eq!(
+            completion_lines[0].trim_start(),
+            completion_lines[0].trim_start()
+        );
+        assert_eq!(
+            completion_lines[0]
+                .chars()
+                .take_while(|ch| *ch == ' ')
+                .count(),
+            text_col
+        );
+        assert_eq!(
+            completion_lines[1]
+                .chars()
+                .take_while(|ch| *ch == ' ')
+                .count(),
+            text_col
+        );
+        let prompt_row = rendered
+            .lines()
+            .position(|line| line.contains("open src/old"))
+            .context("prompt row")?;
+        let menu_row = rendered
+            .lines()
+            .position(|line| line.contains("src/main.rs") && !line.contains("See"))
+            .context("menu row")?;
+        assert!(menu_row < prompt_row);
+        let bottom_border = rendered
+            .lines()
+            .enumerate()
+            .skip(menu_row + 1)
+            .find(|(_, line)| line.contains("──"))
+            .map(|(row, _)| row);
+        assert!(bottom_border.is_some());
 
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         let action = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -7900,8 +8056,32 @@ mod tests {
     }
 
     #[test]
+    fn disabled_completion_ignores_tab_without_error() {
+        let mut app = test_app();
+        app.set_input("abc".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert!(app.entries.is_empty());
+    }
+
+    #[test]
+    fn completion_trigger_is_configurable_through_keybindings() {
+        let mut settings = Settings::default();
+        settings.completion.enabled = true;
+        settings.keys.insert(
+            "composer:C-x".into(),
+            settings::KeyActionSpec::One("complete_prompt".into()),
+        );
+        let mut app = App::new(Path::new("/tmp/kmet"), &settings, SessionRequest::default());
+        app.set_input("abc".into());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(matches!(action, Action::RequestCompletion(_)));
+    }
+
+    #[test]
     fn prompt_completion_context_includes_short_bash_preview() -> Result<()> {
         let mut app = test_app();
+        app.completion_settings.enabled = true;
         app.completion_settings.bash_preview_bytes = 12;
         app.entries.push(Entry {
             kind: EntryKind::Tool(ToolEntry {
@@ -7931,6 +8111,45 @@ mod tests {
     }
 
     #[test]
+    fn bang_submission_runs_shell_command_modes() {
+        let mut app = test_app();
+        app.set_input("!printf hello".into());
+        let action = app.submit_input();
+        assert!(
+            matches!(action, Action::Shell { command, add_to_context: true } if command == "printf hello")
+        );
+
+        let mut app = test_app();
+        app.set_input("!!printf hello".into());
+        let action = app.submit_input();
+        assert!(
+            matches!(action, Action::Shell { command, add_to_context: false } if command == "printf hello")
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_command_returns_stdout_and_stderr() -> Result<()> {
+        let output = run_shell_command(
+            Path::new("/tmp"),
+            "printf out; printf err >&2",
+            Duration::from_secs(2),
+            1024,
+        )
+        .await?;
+        assert_eq!(output, "out\nerr");
+        let failed = run_shell_command(
+            Path::new("/tmp"),
+            "printf failure >&2; exit 7",
+            Duration::from_secs(2),
+            1024,
+        )
+        .await?;
+        assert!(failed.contains("command exited with Some(7)"));
+        assert!(failed.contains("failure"));
+        Ok(())
+    }
+
+    #[test]
     fn completion_preview_respects_byte_limit() {
         let text = "0123456789abcdefghijklmnopqrstuvwxyz";
         for limit in 4..=20 {
@@ -7947,6 +8166,7 @@ mod tests {
     #[test]
     fn late_completion_does_not_replace_another_widget() -> Result<()> {
         let mut app = test_app();
+        app.completion_settings.enabled = true;
         app.set_input("abc".into());
         let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         let Action::RequestCompletion(request) = action else {
@@ -7977,6 +8197,7 @@ mod tests {
     #[test]
     fn failed_completion_pauses_automatic_retries_until_tab() -> Result<()> {
         let mut app = test_app();
+        app.completion_settings.enabled = true;
         app.set_input("abc".into());
         let action = app.request_prompt_completion(true);
         let Action::RequestCompletion(request) = action else {
@@ -8003,6 +8224,7 @@ mod tests {
     #[test]
     fn prompt_completion_discards_stale_responses() -> Result<()> {
         let mut app = test_app();
+        app.completion_settings.enabled = true;
         app.set_input("src/".into());
         let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         let Action::RequestCompletion(request) = action else {
@@ -8026,6 +8248,7 @@ mod tests {
     #[test]
     fn prompt_completion_cancel_keeps_the_draft() -> Result<()> {
         let mut app = test_app();
+        app.completion_settings.enabled = true;
         app.push_entry(EntryKind::User("Try résumé.".into()));
         app.set_input("r".into());
         let action = app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
