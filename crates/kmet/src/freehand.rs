@@ -2550,65 +2550,60 @@ mod tests {
         Ok((settings, prefix))
     }
 
-    const MCP_FAKE_SERVER: &str = r#"
-import json
-import os
-import sys
-import time
-
-pid_file = os.environ.get("FAKE_PID_FILE")
-if pid_file:
-    with open(pid_file, "w", encoding="utf-8") as handle:
-        handle.write(str(os.getpid()))
-if os.environ.get("FAKE_MODE") == "hang_init":
-    time.sleep(30)
-    raise SystemExit(0)
-tool_names = [name for name in os.environ.get("FAKE_TOOLS", "echo,error").split(",") if name]
-tools = [
-    {
-        "name": name,
-        "description": "Fake " + name,
-        "inputSchema": {
-            "type": "object",
-            "properties": {"text": {"type": "string", "description": "Text to echo"}},
-            "required": ["text"],
-        },
-    }
-    for name in tool_names
-]
-
-def send(value):
-    sys.stdout.write(json.dumps(value) + "\n")
-    sys.stdout.flush()
-
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    try:
-        msg = json.loads(raw)
-    except Exception:
-        continue
-    method = msg.get("method")
-    msg_id = msg.get("id")
-    if method == "initialize":
-        protocol = msg.get("params", {}).get("protocolVersion", "2025-06-18")
-        send({"jsonrpc": "2.0", "id": msg_id, "result": {"protocolVersion": protocol, "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1"}}})
-    elif method == "notifications/initialized":
-        pass
-    elif method == "tools/list":
-        send({"jsonrpc": "2.0", "id": msg_id, "result": {"tools": tools}})
-    elif method == "tools/call":
-        params = msg.get("params", {})
-        name = params.get("name")
-        arguments = params.get("arguments") or {}
-        if name == "error":
-            send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": "boom"}], "isError": True}})
-            continue
-        text = "echo:" + str(arguments.get("text", ""))
-        send({"jsonrpc": "2.0", "id": msg_id, "result": {"content": [{"type": "text", "text": text}], "isError": False}})
-    elif msg_id is not None:
-        send({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+    const MCP_FAKE_SERVER: &str = r#"set -u
+if [[ -n "${FAKE_PID_FILE:-}" ]]; then printf '%s' "$$" > "$FAKE_PID_FILE"; fi
+if [[ "${FAKE_MODE:-normal}" == "hang_init" ]]; then sleep 30; exit 0; fi
+if [[ -n "${FAKE_INIT_DELAY_MS:-}" && "${FAKE_INIT_DELAY_MS}" != "0" ]]; then
+  sleep "$(printf '0.%03d' "$FAKE_INIT_DELAY_MS")"
+fi
+IFS=',' read -r -a tool_names <<< "${FAKE_TOOLS:-echo,error,image,big,structured,slow}"
+tools=""
+for name in "${tool_names[@]}"; do
+  [[ -z "$name" ]] && continue
+  title="Fake ${name^}"
+  item="{\"name\":\"$name\",\"title\":\"$title\",\"description\":\"Fake $name\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"Text to echo\"}},\"required\":[\"text\"]}}"
+  tools="${tools:+$tools,}$item"
+done
+list_delay="${FAKE_LIST_DELAY_MS:-0}"
+while IFS= read -r line || [[ -n "$line" ]]; do
+  [[ -z "${line//[[:space:]]/}" ]] && continue
+  id=""
+  if [[ $line =~ \"id\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then id="${BASH_REMATCH[1]}"; fi
+  method=""
+  if [[ $line =~ \"method\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then method="${BASH_REMATCH[1]}"; fi
+  case "$method" in
+    initialize)
+      protocol="2025-06-18"
+      if [[ $line =~ \"protocolVersion\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then protocol="${BASH_REMATCH[1]}"; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"%s","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" "$protocol"
+      ;;
+    notifications/initialized) ;;
+    tools/list)
+      if [[ "$list_delay" != "0" ]]; then sleep "$(printf '0.%03d' "$list_delay")"; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[%s]}}\n' "$id" "$tools"
+      ;;
+    tools/call)
+      name=""
+      if [[ $line =~ .*\"name\"[[:space:]]*:[[:space:]]*\"([^\"]+)\" ]]; then name="${BASH_REMATCH[1]}"; fi
+      arg=""
+      if [[ $line =~ \"text\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then arg="${BASH_REMATCH[1]}"; fi
+      case "$name" in
+        slow) sleep 30; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"late"}],"isError":false}}\n' "$id" ;;
+        error) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"boom"}],"isError":true}}\n' "$id" ;;
+        image) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"image","data":"YWJj","mimeType":"image/png"}],"isError":false}}\n' "$id" ;;
+        structured) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[],"structuredContent":{"ok":true}}}\n' "$id" ;;
+        big)
+          spaces="$(printf '%500s' '')"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$id" "${spaces// /x}"
+          ;;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"echo:%s"}],"isError":false}}\n' "$id" "$arg" ;;
+      esac
+      ;;
+    *)
+      if [[ -n "$id" ]]; then printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"; fi
+      ;;
+  esac
+done
 "#;
 
     fn write_fake_mcp_script(dir: &Path) -> Result<PathBuf> {
@@ -2703,7 +2698,7 @@ for raw in sys.stdin:
             temp.path(),
             &json!({
                 "fake": {
-                    "command": "python3",
+                    "command": "bash",
                     "args": [script.display().to_string()],
                     "env": {"FAKE_PID_FILE": pid_file.display().to_string()}
                 }
@@ -2767,7 +2762,7 @@ for raw in sys.stdin:
             temp.path(),
             &json!({
                 "fake": {
-                    "command": "python3",
+                    "command": "bash",
                     "args": [script.display().to_string()],
                     "env": {
                         "FAKE_TOOLS": "echo,error",
@@ -2775,7 +2770,7 @@ for raw in sys.stdin:
                     }
                 },
                 "off": {
-                    "command": "python3",
+                    "command": "bash",
                     "args": [script.display().to_string()],
                     "disabled": true
                 }
@@ -2964,7 +2959,7 @@ for raw in sys.stdin:
             temp.path(),
             &json!({
                 "fake": {
-                    "command": "python3",
+                    "command": "bash",
                     "args": [script.display().to_string()],
                     "env": {"FAKE_TOOLS": "echo"}
                 }
@@ -3056,7 +3051,7 @@ for raw in sys.stdin:
                 temp.path(),
                 &json!({
                     "hang": {
-                        "command": "python3",
+                        "command": "bash",
                         "args": [script.display().to_string()],
                         "env": {
                             "FAKE_MODE": "hang_init",
@@ -3137,7 +3132,7 @@ for raw in sys.stdin:
             temp.path(),
             &json!({
                 "fake": {
-                    "command": "python3",
+                    "command": "bash",
                     "args": [script.display().to_string()],
                     "env": {
                         "FAKE_TOOLS": "echo",
@@ -3222,7 +3217,7 @@ for raw in sys.stdin:
                     "args": []
                 },
                 "good": {
-                    "command": "python3",
+                    "command": "bash",
                     "args": [script.display().to_string()],
                     "env": {"FAKE_TOOLS": "echo"}
                 }
@@ -5439,7 +5434,7 @@ for raw in sys.stdin:
             temp.path(),
             &json!({
                 "fake": {
-                    "command": "python3",
+                    "command": "bash",
                     "args": [script.display().to_string()]
                 }
             }),
