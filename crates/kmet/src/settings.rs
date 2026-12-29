@@ -312,6 +312,9 @@ pub struct CompletionSettings {
     /// Extra environment variables passed to the SCLS process.
     #[builder(default)]
     pub env: BTreeMap<String, String>,
+    /// Maximum bytes of recent conversation sent to SCLS as completion context.
+    #[builder(default = 32_768)]
+    pub recent_context_bytes: usize,
 }
 
 /// Local stdio MCP server settings.
@@ -1138,6 +1141,7 @@ timeout = "1s 500ms"
         );
         assert_eq!(defaults.completion.timeout, Duration::from_secs(2));
         assert!(defaults.completion.env.is_empty());
+        assert_eq!(defaults.completion.recent_context_bytes, 32_768);
 
         let settings = Settings::from_toml(
             r#"
@@ -1151,6 +1155,7 @@ bash_preview_bytes = 64
 completion_trigger_len = 4
 completion_timeout = "150ms"
 timeout = "750ms"
+recent_context_bytes = 4096
 [completion.env]
 RUST_LOG = "info"
 SNIPPETS_PATH = "/tmp/snippets"

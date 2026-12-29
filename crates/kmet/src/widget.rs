@@ -853,6 +853,7 @@ pub(crate) struct Picker {
     pub(crate) items: Vec<PickerItem>,
     pub(crate) filtered: Vec<usize>,
     pub(crate) selected: usize,
+    pub(crate) selection_active: bool,
     pub(crate) scroll: usize,
     pub(crate) state: PickerState,
     pub(crate) effort_slider_enabled: bool,
@@ -894,6 +895,7 @@ impl Picker {
             items: Vec::new(),
             filtered: Vec::new(),
             selected: 0,
+            selection_active: true,
             scroll: 0,
             state: PickerState::Loading(loading_message.into()),
             effort_slider_enabled: false,
@@ -906,6 +908,11 @@ impl Picker {
 
     pub(crate) fn with_prompt_indent(mut self, indent: u16) -> Self {
         self.prompt_indent = indent;
+        self
+    }
+
+    pub(crate) fn without_initial_selection(mut self) -> Self {
+        self.selection_active = false;
         self
     }
 
