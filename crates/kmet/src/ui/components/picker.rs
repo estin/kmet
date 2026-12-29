@@ -111,9 +111,9 @@ pub(crate) fn draw(
 }
 
 fn draw_prompt_completion(frame: &mut Frame, area: Rect, picker: &mut Picker, styles: Styles) {
-    let shift = picker.prompt_indent.min(area.width);
-    let available = area.width.saturating_sub(shift);
-    if available == 0 || area.height == 0 {
+    let outer_shift = picker.prompt_indent.saturating_sub(1).min(area.width);
+    let available = area.width.saturating_sub(outer_shift);
+    if available < 2 || area.height < 2 {
         return;
     }
     let content_width = match &picker.state {
@@ -128,11 +128,29 @@ fn draw_prompt_completion(frame: &mut Frame, area: Rect, picker: &mut Picker, st
         PickerState::Loading(message) => message.width().max(1),
         PickerState::Error(error) => error.width().max(1),
     };
-    let width = to_u16(usize::from(available).min(content_width).max(1));
-    let area = Rect::new(area.x.saturating_add(shift), area.y, width, area.height);
+    let width = to_u16(
+        usize::from(available)
+            .min(content_width.saturating_add(2))
+            .max(2),
+    );
+    let area = Rect::new(
+        area.x.saturating_add(outer_shift),
+        area.y,
+        width,
+        area.height,
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(styles.border())
+        .style(styles.background());
+    let inner = block.inner(area);
     frame.render_widget(ratatui::widgets::Clear, area);
-    let width = usize::from(area.width);
-    let height = usize::from(area.height);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
     let lines = match &picker.state {
         PickerState::Loading(message) => vec![Line::from(Span::styled(
             truncate_to_width(message, width),
@@ -158,7 +176,8 @@ fn draw_prompt_completion(frame: &mut Frame, area: Rect, picker: &mut Picker, st
                         picker.items.get(index).map(|item| {
                             prompt_item_line(
                                 item,
-                                picker.scroll + offset == picker.selected,
+                                picker.selection_active
+                                    && picker.scroll + offset == picker.selected,
                                 width,
                                 styles,
                             )
@@ -168,7 +187,7 @@ fn draw_prompt_completion(frame: &mut Frame, area: Rect, picker: &mut Picker, st
             }
         }
     };
-    frame.render_widget(Paragraph::new(lines).style(styles.background()), area);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn prompt_item_line(
