@@ -2,6 +2,29 @@
 
 All notable changes to Kmet are documented here.
 
+## v0.9.0 (2026-12-29)
+
+### Features
+
+- Fix copying partial conversation selections
+- Add aligned prompt completion popup
+- Add SCLS prompt completion
+- Improve prompt completion controls and overlay
+- Refine prompt completion navigation and context window
+- Add border to completion popup
+
+### Bug Fixes
+
+- Make shell mode safe during active turns
+
+### Testing
+
+- Replace Python MCP fixtures with Bash
+
+### Maintenance
+
+- **nix:** Pin kmet v0.8.3 release
+
 ## v0.8.3 (2026-12-25)
 
 ### Maintenance
