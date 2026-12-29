@@ -139,6 +139,8 @@ completion_trigger_len = 2
 completion_timeout = "250ms"
 timeout = "2s"
 
+recent_context_bytes = 32768
+
 [completion.env]
 # Extra environment variables for the SCLS process.
 RUST_LOG = "info"
@@ -147,7 +149,7 @@ RUST_LOG = "info"
 # EXTERNAL_SNIPPETS_CONFIG = "/path/to/external-snippets.toml"
 ```
 
-Kmet starts SCLS on demand. It opens the current prompt as a document and opens one additional document with the current conversation so SCLS can suggest words from the session. It sends the current prompt with `textDocument/didChange`, requests `textDocument/completion`, and applies the returned `textEdit` ranges. When `include_bash` is true, the context document also contains each Bash tool command and a preview limited by `bash_preview_bytes`; the full Bash output is not sent. After typing at least `completion_trigger_len` characters in a token, Kmet waits for `completion_timeout` of idle time and opens the completion popup automatically. Set `completion_trigger_len = 0` to disable automatic completion. Typing while the popup is open closes the popup and continues normal input editing. A timed-out or failed automatic request pauses automatic retries; press `Tab` to retry explicitly after fixing the server. `timeout` limits startup and each completion reply; a timed-out server is restarted on the next request. SCLS advertises UTF-32 positions; Kmet supports UTF-32, UTF-16, and UTF-8 position encodings from the server capability.
+Kmet starts SCLS on demand. It opens the current prompt as a document and opens one additional document with the current conversation so SCLS can suggest words from the session. It sends the current prompt with `textDocument/didChange`, requests `textDocument/completion`, and applies the returned `textEdit` ranges. The conversation document is limited to the most recent `recent_context_bytes` bytes (32 KiB by default) and is not resent when unchanged. When `include_bash` is true, the context document also contains each Bash tool command and a preview limited by `bash_preview_bytes`; the full Bash output is not sent. After typing at least `completion_trigger_len` characters in a token, Kmet waits for `completion_timeout` of idle time and opens the completion popup automatically. Set `completion_trigger_len = 0` to disable automatic completion. Typing while the popup is open closes the popup and continues normal input editing. A timed-out or failed automatic request pauses automatic retries; press `Tab` to retry explicitly after fixing the server. `timeout` limits startup and each completion reply; a timed-out server is restarted on the next request. SCLS advertises UTF-32 positions; Kmet supports UTF-32, UTF-16, and UTF-8 position encodings from the server capability.
 
 The server must be available on `PATH`, or `completion.command` must point to its executable. Use `[completion.env]` to set environment variables for the SCLS process, such as `RUST_LOG`, `SNIPPETS_PATH`, `SCLS_CONFIG_SUBDIRECTORY`, or `EXTERNAL_SNIPPETS_CONFIG`. The flake exposes the server package as `packages.<system>.scls`. With Home Manager, enable it explicitly:
 

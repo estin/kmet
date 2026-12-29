@@ -248,6 +248,8 @@ struct LspClient {
     context_version: u64,
     main_open: bool,
     context_open: bool,
+    last_main_text: String,
+    last_context_text: String,
 }
 
 impl Drop for LspClient {
@@ -310,6 +312,8 @@ impl LspClient {
             context_version: 0,
             main_open: false,
             context_open: false,
+            last_main_text: String::new(),
+            last_context_text: String::new(),
         };
         let params = json!({
             "processId": Value::Null,
@@ -362,6 +366,10 @@ impl LspClient {
     }
 
     fn update_main_document(&mut self, text: &str) -> Result<()> {
+        if self.main_open && self.last_main_text == text {
+            return Ok(());
+        }
+        text.clone_into(&mut self.last_main_text);
         self.main_version = self.main_version.saturating_add(1);
         if self.main_open {
             self.notify(
@@ -389,6 +397,10 @@ impl LspClient {
     }
 
     fn update_context_document(&mut self, text: &str) -> Result<()> {
+        if self.context_open && self.last_context_text == text {
+            return Ok(());
+        }
+        text.clone_into(&mut self.last_context_text);
         self.context_version = self.context_version.saturating_add(1);
         if self.context_open {
             self.notify(
@@ -680,6 +692,7 @@ mod tests {
             completion_timeout: Duration::from_millis(250),
             timeout: Duration::from_secs(2),
             env: std::collections::BTreeMap::new(),
+            recent_context_bytes: 32_768,
         };
         let mut service = CompletionService::spawn(&settings, temp.path().to_path_buf());
         let text = "open src/ma";
