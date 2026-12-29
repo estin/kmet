@@ -967,10 +967,10 @@ impl Picker {
     pub(crate) fn desired_height(&self, max_height: u16) -> u16 {
         let rows = if self.target == WidgetTarget::PromptCompletion {
             match &self.state {
-                PickerState::Loading(_) | PickerState::Error(_) => 1,
+                PickerState::Loading(_) | PickerState::Error(_) => 3,
                 PickerState::Ready => {
-                    u16::try_from(self.filtered.len().clamp(1, Self::MAX_VISIBLE_ROWS))
-                        .unwrap_or(u16::MAX)
+                    let list_rows = self.filtered.len().clamp(1, Self::MAX_VISIBLE_ROWS);
+                    u16::try_from(list_rows.saturating_add(2)).unwrap_or(u16::MAX)
                 }
             }
         } else {

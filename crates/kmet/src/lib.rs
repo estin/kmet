@@ -8194,19 +8194,18 @@ mod tests {
             completion_lines[0].trim_start(),
             completion_lines[0].trim_start()
         );
+        assert!(completion_lines[0].contains('│'));
         assert_eq!(
             completion_lines[0]
-                .chars()
-                .take_while(|ch| *ch == ' ')
-                .count(),
-            text_col
+                .find("src/")
+                .map(|byte| completion_lines[0][..byte].chars().count()),
+            Some(text_col)
         );
         assert_eq!(
             completion_lines[1]
-                .chars()
-                .take_while(|ch| *ch == ' ')
-                .count(),
-            text_col
+                .find("src/")
+                .map(|byte| completion_lines[1][..byte].chars().count()),
+            Some(text_col)
         );
         let prompt_row = rendered
             .lines()
