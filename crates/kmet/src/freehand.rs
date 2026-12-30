@@ -67,7 +67,6 @@ struct McpAgentSettings {
     notices_emitted: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[derive(Clone)]
 struct AgentSettings {
     base_url: Option<String>,
     provider_kind: String,
@@ -82,6 +81,22 @@ struct AgentSettings {
     mcp: McpAgentSettings,
     logger: SessionLogger,
     notices: mpsc::UnboundedSender<Notice>,
+    dialogs: Option<mpsc::Sender<crate::dialog::Dialog>>,
+    dialog_socket: Option<crate::dialog::Socket>,
+}
+
+impl AgentSettings {
+    fn reset_dialog_socket(&mut self) {
+        self.dialog_socket = None;
+        if let Some(tx) = &self.dialogs {
+            match crate::dialog::Socket::start(tx.clone()) {
+                Ok(socket) => self.dialog_socket = Some(socket),
+                Err(error) => self
+                    .logger
+                    .warn("dialog", format!("Cannot open dialog socket: {error}")),
+            }
+        }
+    }
 }
 
 fn emit(events: &Events, id: Id, event: Evt) {
@@ -142,6 +157,7 @@ pub fn start(
     skills: Arc<SkillCatalog>,
     model_catalog: SharedCatalog,
     logger: SessionLogger,
+    dialogs: Option<mpsc::Sender<crate::dialog::Dialog>>,
 ) -> Result<Client> {
     let id = request.provider.as_deref().unwrap_or(&settings.provider);
     let model = match request.model.as_deref().map(str::trim) {
@@ -196,6 +212,8 @@ pub fn start(
         },
         logger,
         notices: notice_tx,
+        dialogs,
+        dialog_socket: None,
     };
     let (sender, ops) = mpsc::channel::<OpMsg>(16);
     let (events, receiver) = mpsc::unbounded_channel();
@@ -221,7 +239,7 @@ async fn serve_session(
     mut info: SessionInfo,
     default_context_limit: Option<u32>,
     mut transcript: Transcript,
-    agent: AgentSettings,
+    mut agent: AgentSettings,
     model_catalog: SharedCatalog,
     events: Events,
     mut ops: mpsc::Receiver<OpMsg>,
@@ -268,6 +286,7 @@ async fn serve_session(
         let is_steer = matches!(&msg.op, Op::Steer(_));
         match msg.op {
             Op::StartSession(_) => {
+                agent.reset_dialog_socket();
                 _active_lock = None;
                 read_only = None;
                 start_session(
@@ -340,6 +359,7 @@ async fn serve_session(
                 .await;
             }
             Op::ResumeSession { session_id, .. } => {
+                let previous_session = info.session_id;
                 match resume_session(
                     session_id,
                     &mut info,
@@ -350,6 +370,9 @@ async fn serve_session(
                     id,
                 ) {
                     ResumeOutcome::Writable(lock) => {
+                        if previous_session != info.session_id || agent.dialog_socket.is_none() {
+                            agent.reset_dialog_socket();
+                        }
                         _active_lock = Some(lock);
                         read_only = None;
                         session_persisted = true;
@@ -383,6 +406,7 @@ async fn serve_session(
                         }
                     }
                     ResumeOutcome::ReadOnly => {
+                        agent.dialog_socket = None;
                         _active_lock = None;
                         read_only = Some(info.session_id);
                         session_persisted = false;
@@ -2454,8 +2478,24 @@ async fn bash(
     } else {
         cwd
     };
+    let socket = settings.dialog_socket.as_ref();
+    let dialog_path = socket.map(crate::dialog::Socket::path);
+    let dialog_call = socket.map(crate::dialog::Socket::begin_call);
     let output = run_with_timeout(
         CommandOptions::new("bash", cwd)
+            .env(
+                crate::dialog::ENV,
+                dialog_path
+                    .as_deref()
+                    .unwrap_or(Path::new(""))
+                    .to_string_lossy(),
+            )
+            .env(
+                crate::dialog::CALL_ENV,
+                dialog_call
+                    .as_ref()
+                    .map_or_else(String::new, |call| call.id.to_string()),
+            )
             .args(["-c", command])
             .env("FREEHAND_TRANSCRIPT", transcript.path().to_string_lossy())
             .env(
@@ -2467,6 +2507,7 @@ async fn bash(
         settings.bash_output_bytes,
     )
     .await;
+    drop(dialog_call);
     let output = output?;
     let text = format_bash_output(&output);
     if output.timed_out {
@@ -2539,6 +2580,8 @@ mod tests {
             },
             logger: SessionLogger::new(),
             notices: mpsc::unbounded_channel().0,
+            dialogs: None,
+            dialog_socket: None,
         };
         let prefix = StablePrefix::build(&PrefixInputs {
             cwd: Path::new("."),

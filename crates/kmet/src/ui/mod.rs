@@ -129,6 +129,9 @@ pub(crate) fn draw(frame: &mut Frame, app: &mut App) {
             styles,
         );
     }
+    if let Some(dialog) = app.dialog.as_mut() {
+        components::dialog::draw(frame, dialog, styles);
+    }
     if let Some(hints) = app.pending_key_hints() {
         components::key_hints::draw(frame, frame.area(), &hints, styles);
     }

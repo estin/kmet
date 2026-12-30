@@ -16,7 +16,7 @@ use ante_protocol_shape::{
     ContextWindow, Effort, EventMsg, Evt, Id, McpServerInfo, ModelSpec, Op, SessionInfo,
     SessionRequest, SessionUpdate, ToolEnd, ToolUpdate, ToolUse, TurnEndStatus, Usage,
 };
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use crossterm::{
     cursor::{MoveTo, SetCursorStyle},
     event::{
@@ -37,6 +37,7 @@ mod clipboard;
 mod commands;
 mod completion;
 mod context;
+mod dialog;
 mod editor;
 mod freehand;
 mod fuzzy;
@@ -507,6 +508,7 @@ pub(crate) struct App {
     pub(crate) session_read_only: Option<Id>,
     pub(crate) archive_confirm: Option<ArchiveConfirm>,
     pub(crate) widget: Option<InteractiveWidget>,
+    pub(crate) dialog: Option<dialog::Dialog>,
     pub(crate) suggest: SlashSuggest,
     history: PromptHistory,
     available_models: Vec<ModelSpec>,
@@ -603,6 +605,7 @@ impl App {
             session_read_only: None,
             archive_confirm: None,
             widget: None,
+            dialog: None,
             suggest: SlashSuggest::default(),
             history: PromptHistory::new(),
             available_models: Vec::new(),
@@ -1433,6 +1436,18 @@ impl App {
 
     fn handle_key(&mut self, key: KeyEvent) -> Action {
         self.selection = None;
+        if let Some(dialog) = self.dialog.as_mut() {
+            if dialog.is_closed() {
+                self.dialog = None;
+            } else if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+                return Action::send(Op::Interrupt);
+            } else if let Some(reply) = dialog.key(key)
+                && let Some(dialog) = self.dialog.take()
+            {
+                dialog.finish(reply);
+            }
+            return Action::None;
+        }
         if self.archive_confirm.is_some() {
             self.clear_pending_keys();
             return self.handle_archive_confirm_key(key);
@@ -3469,6 +3484,9 @@ impl App {
 
     /// Insert terminal bracketed-paste text. Large multiline pastes collapse to a token.
     pub(crate) fn handle_paste(&mut self, text: &str) -> Action {
+        if self.dialog.is_some() {
+            return Action::None;
+        }
         self.clear_pending_keys();
         if text.is_empty() || self.widget.is_some() {
             return Action::None;
@@ -3777,6 +3795,7 @@ Kmet - terminal coding agent
 Usage:
   kmet [options] [prompt]
   kmet -p [options] [prompt]
+  kmet dialog                  Read a dialog request as JSON from stdin
 
 Options:
   -p, --print                  Run one prompt without the TUI
@@ -4178,7 +4197,12 @@ fn session_request(
 /// Run Kmet, using the TUI by default or one-shot mode with `-p`/`--print`.
 #[allow(clippy::too_many_lines)]
 pub async fn run() -> Result<()> {
-    let cli = parse_cli(std::env::args().skip(1))?;
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "dialog") {
+        ensure!(args.count() == 1, "kmet dialog takes no arguments");
+        return dialog::run_cli();
+    }
+    let cli = parse_cli(args)?;
     if cli.version {
         let mut stdout = std::io::stdout();
         writeln!(stdout, "kmet {}", env!("CARGO_PKG_VERSION"))?;
@@ -4248,6 +4272,7 @@ pub async fn run() -> Result<()> {
         let _ = models_dev::load_shared(&catalog_target).await;
     });
     let logger = SessionLogger::new();
+    let (dialog_tx, dialog_rx) = tokio::sync::mpsc::channel(1);
     let mut client = freehand::start(
         &request,
         &settings,
@@ -4255,6 +4280,7 @@ pub async fn run() -> Result<()> {
         Arc::clone(&skills),
         model_catalog.clone(),
         logger.clone(),
+        (!noninteractive).then_some(dialog_tx),
     )?;
     let initial_session = match async {
         if let Some(id) = resume_id {
@@ -4302,6 +4328,7 @@ pub async fn run() -> Result<()> {
         &settings,
         initial_session,
         model_catalog,
+        dialog_rx,
     )
     .await;
     let _ = execute!(
@@ -4374,7 +4401,7 @@ fn handle_agent_event(app: &mut App, message: Option<EventMsg>) -> Action {
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run_ui(
     terminal: &mut DefaultTerminal,
     client: &mut Client,
@@ -4382,6 +4409,7 @@ async fn run_ui(
     settings: &Settings,
     initial_session: Option<LoadedSession>,
     model_catalog: models_dev::SharedCatalog,
+    mut dialog_rx: tokio::sync::mpsc::Receiver<dialog::Dialog>,
 ) -> Result<()> {
     let history =
         PromptHistory::default_path().map_or_else(PromptHistory::new, PromptHistory::load);
@@ -4416,6 +4444,9 @@ async fn run_ui(
     let mut auto_completion_due: Option<Instant> = None;
 
     loop {
+        if app.dialog.as_ref().is_some_and(dialog::Dialog::is_closed) {
+            app.dialog = None;
+        }
         let previous_input = app.input.clone();
         app.clear_expired_flash_notice();
         terminal.draw(|frame| ui::draw(frame, &mut app))?;
@@ -4435,6 +4466,19 @@ async fn run_ui(
         tokio::pin!(auto_completion_tick);
         let action = tokio::select! {
             event = client.next_ui_event() => handle_client_event(&mut app, event),
+            Some(dialog) = dialog_rx.recv() => {
+                if !dialog.is_closed() {
+                    if app.dialog.is_some() || app.widget.is_some()
+                        || app.archive_confirm.is_some() || app.queue_confirm.is_some()
+                    {
+                        dialog.reject();
+                    } else {
+                        app.clear_pending_keys();
+                        app.dialog = Some(dialog);
+                    }
+                }
+                Action::None
+            }
             Some(branch) = branch_watcher.receiver.recv() => {
                 app.set_branch(branch);
                 Action::None
@@ -4454,15 +4498,15 @@ async fn run_ui(
             }
             Some(event) = keys.receiver.recv() => match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
-                Event::Mouse(mouse) => app.handle_mouse(mouse),
+                Event::Mouse(mouse) if app.dialog.is_none() => app.handle_mouse(mouse),
                 Event::Paste(text) => app.handle_paste(&text),
                 _ => Action::None,
             },
             Some(shell_result) = shell_rx.recv() => Action::ShellDone(shell_result),
-            () = &mut tick, if busy || has_flash_notice => Action::None,
+            () = &mut tick, if busy || has_flash_notice || app.dialog.is_some() => Action::None,
             () = &mut auto_completion_tick, if auto_completion_due.is_some() => {
                 auto_completion_due = None;
-                if app.widget.is_none() && !app.completion_auto_paused {
+                if app.widget.is_none() && app.dialog.is_none() && !app.completion_auto_paused {
                     app.request_prompt_completion(true)
                 } else {
                     Action::None

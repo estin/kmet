@@ -267,6 +267,21 @@ Built-in commands win when a skill has the same name. For example, `/model`
 stays the built-in command when a skill is also named `model`, and
 `/skill model` still invokes that skill.
 
+## Learning dialogs
+
+From a Bash tool call in the TUI, `kmet dialog` reads one JSON request from
+stdin and waits for the user's reply. It is not a separate model tool. The
+helper needs `kmet` on `PATH`. Each live TUI session shares one local socket
+across Bash calls. The dialog closes when its Bash call ends, so it shares
+that call's timeout. Switching sessions closes the old socket.
+
+- `choice`: provide a `question` and two to eight `options`, each with a unique `id` and a `label`. The reply is `{"status":"selected","id":"..."}`
+- `flashcard`: provide `front` and `back` text. Enter reveals the back. The reply is `{"status":"rated","rating":"again"}` or `{"status":"rated","rating":"good"}`
+- Escape returns `{"status":"cancelled"}`. Invalid requests and unavailable dialogs report an error on stderr and exit with a nonzero status
+
+For a working example, copy [dialog-study](examples/skills/dialog-study)
+into a skill root, restart Kmet, and run `/skill dialog-study <topic>`.
+
 ## MCP
 
 Kmet can connect to local stdio MCP servers and expose their tools to the model.

@@ -10,6 +10,7 @@ pub(crate) mod action_line;
 pub(crate) mod browser;
 pub(crate) mod composer;
 pub(crate) mod confirm;
+pub(crate) mod dialog;
 pub(crate) mod key_hints;
 pub(crate) mod logs;
 pub(crate) mod markdown;
